@@ -15,14 +15,10 @@ checks:
       - {connector: 5, signal: 3, return: 7}
       - {connector: 5, signal: 4, return: 8}
     voltage_point_tu: 3.2.1.6.3
-    scale: {min_v: -6, max_v: 6, min_code: 20, max_code: 1003, tolerance_percent: 1}
-    # Временная инженерная сетка точек: внешние воздействия задаёт оператор.
-    # Если методика задаёт иную сетку, редактируется YAML, а не измерительный код.
-    point_targets_v: [0, 5]
-    # Стендовые воздействия только 0 и +5 В; отрицательных точек нет.
-    hardware_point_targets_v: [0, 5]
-    point_target_window_v: 0.5
-    note: Многоточечная сверка ПОС1–ПОС4 с В7 по стендовой шкале ±6 В; точки настраиваются в YAML.
+    scale: {min_v: 0, max_v: 3.3, min_code: 0, max_code: 1023, tolerance_percent: 1}
+    point_targets_v: [0, 3.3]
+    point_target_window_v: 0.033
+    note: Сверка ПОС1–ПОС4 с В7 в диапазоне 0–3,3 В. Пересчёт по 10-битному полю M16 не подтверждает разрядность преобразования по ТУ.
   - number: 2
     title: ПНА
     tu: 3.2.1.6.7–3.2.1.6.8
@@ -40,7 +36,9 @@ checks:
     addresses: [M16P1A10B60C11T01]
     isd_relay_routes: [{connector: 5, signal: 9, return: 13}]
     scale: {min_v: 0, max_v: 40, min_code: 0, max_code: 1023, tolerance_percent: 1}
-    note: Сравнение одной точки с В7. Шкала кода из РЭ. Разрядность и фактическая частота опроса требуют отдельных проверок.
+    point_targets_v: [0, 20, 40]
+    point_target_window_v: 0.4
+    note: Сравнение с В7 в точках 0, 20 и 40 В. Разрядность и частота опроса требуют отдельных проверок.
   - number: 4
     title: ББ ПР
     tu: 3.2.1.7.1–3.2.1.7.3
@@ -49,7 +47,9 @@ checks:
     addresses: [M16P1A10B60C21T01]
     isd_relay_routes: [{connector: 5, signal: 10, return: 14}]
     scale: {min_v: 0, max_v: 40, min_code: 0, max_code: 1023, tolerance_percent: 1}
-    note: Сравнение одной точки с В7 по шкале кода из РЭ.
+    point_targets_v: [0, 20, 40]
+    point_target_window_v: 0.4
+    note: Сравнение с В7 в точках 0, 20 и 40 В.
   - number: 5
     title: Ептм
     tu: 3.2.1.7.1–3.2.1.7.3
@@ -59,7 +59,9 @@ checks:
     # ЯГР-4: Ch7 / 0V6.
     isd_relay_routes: [{connector: 6, signal: 41, return: 45}]
     scale: {min_v: 0, max_v: 40, min_code: 0, max_code: 1023, tolerance_percent: 1}
-    note: Сравнение одной точки с В7 по шкале кода из РЭ.
+    point_targets_v: [0, 20, 40]
+    point_target_window_v: 0.4
+    note: Сравнение с В7 в точках 0, 20 и 40 В.
   - number: 6
     title: Команда 1
     tu: 3.2.1.8.1–3.2.1.8.2

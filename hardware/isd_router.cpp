@@ -233,16 +233,16 @@ struct IsdRouter::Impl
     }
 
     QByteArray getWithRetries(const QString& path, bool requireAck,
-                              unsigned timeoutMilliseconds = 0)
+                              unsigned timeoutMilliseconds = 0, bool repeatableOff = false)
     {
         for (unsigned attempt = 1;; ++attempt) {
             try {
                 return getOnce(path, requireAck, timeoutMilliseconds);
             } catch (const IsdNoResponse&) {
-                // A timeout on a mutation is ambiguous: the relay might already
-                // have changed state. Only connectivity probes may be retried.
-                // Recovery of outputs requires operator-confirmed ISD restart.
-                if (path != QStringLiteral("/") || attempt >= config.requestAttempts) throw;
+                // Повтор OFF только снимает воздействие. Для ON потеря ACK
+                // не даёт права отправить команду второй раз.
+                if ((!repeatableOff && path != QStringLiteral("/"))
+                    || attempt >= config.requestAttempts) throw;
                 std::this_thread::sleep_for(
                     std::chrono::milliseconds(config.retryDelayMilliseconds));
             }
@@ -270,11 +270,11 @@ struct IsdRouter::Impl
     }
 
     QByteArray get(const QString& path, bool requireAck,
-                   unsigned timeoutMilliseconds = 0)
+                   unsigned timeoutMilliseconds = 0, bool repeatableOff = false)
     {
         const std::lock_guard<std::recursive_mutex> lock(requestMutex);
         try {
-            auto response = getWithRetries(path, requireAck, timeoutMilliseconds);
+            auto response = getWithRetries(path, requireAck, timeoutMilliseconds, repeatableOff);
             recoveryEnabled = true;
             return response;
         } catch (const IsdNoResponse& firstError) {
@@ -288,7 +288,7 @@ struct IsdRouter::Impl
                 try {
                     getWithRetries(QStringLiteral("/"), false, config.serviceTimeoutMilliseconds);
                     restoreConfirmedState();
-                    auto response = getWithRetries(path, requireAck, timeoutMilliseconds);
+                    auto response = getWithRetries(path, requireAck, timeoutMilliseconds, repeatableOff);
                     recoveryEnabled = true;
                     if (recoveryRestoredSink) recoveryRestoredSink();
                     return response;
@@ -315,13 +315,13 @@ struct IsdRouter::Impl
     void switchRaw(unsigned type, unsigned channel, bool enabled)
     {
         get(QStringLiteral("/type=%1num=%2val=%3")
-            .arg(type).arg(channel).arg(enabled ? 1 : 0), true);
+            .arg(type).arg(channel).arg(enabled ? 1 : 0), true, 0, !enabled);
     }
 
     void analogRaw(unsigned channel, unsigned value, bool enabled)
     {
         get(QStringLiteral("/type=1num=%1val=%2work=%3")
-            .arg(channel).arg(value).arg(enabled ? 1 : 0), true);
+            .arg(channel).arg(value).arg(enabled ? 1 : 0), true, 0, !enabled);
     }
 
     void yalkOnRaw(unsigned channel, double volts)

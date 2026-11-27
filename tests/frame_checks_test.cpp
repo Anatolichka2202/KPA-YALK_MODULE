@@ -141,12 +141,14 @@ int main(int argc, char** argv)
         const auto drift = compareVoltage(*byNumber(3).scale, codes, 20.02, 20.51);
         require(drift.maximumErrorVolts > *drift.toleranceVolts,
                 "V7 drift must affect the comparison");
-        require(byNumber(1).scale->minVolts == -6.0 && byNumber(1).scale->maxVolts == 6.0
+        require(byNumber(1).scale->minVolts == 0.0 && byNumber(1).scale->maxVolts == 3.3
                 && byNumber(1).scale->tolerancePercent
-                && byNumber(1).pointTargets == std::vector<double>{0.0, 5.0}
-                && byNumber(1).hardwarePointTargets == std::vector<double>{0.0, 5.0}
-                && std::abs(byNumber(1).targetWindowVolts - 0.5) < 1e-9,
-                "POS four channels must use the configured multi-point ±6 V sweep");
+                && byNumber(1).pointTargets == std::vector<double>{0.0, 3.3}
+                && std::abs(byNumber(1).targetWindowVolts - 0.033) < 1e-9,
+                "POS must use the TU range 0 to 3.3 V");
+        for (const int row : {3, 4, 5})
+            require(byNumber(row).pointTargets == std::vector<double>{0.0, 20.0, 40.0},
+                    "0 to 40 V channels must measure both endpoints and midpoint");
         const auto requireRelayRoute = [&](int row, std::size_t channel, unsigned connector,
                                            unsigned signal, unsigned returnRelay) {
             const auto& route = byNumber(row).relayRoutes.at(channel);

@@ -12,6 +12,7 @@
 #include <QStackedWidget>
 #include <QStyle>
 #include <QVBoxLayout>
+#include <limits>
 
 using namespace brp::ui;
 
@@ -289,6 +290,22 @@ struct TestPage::Impl {
         plot->setObjectName(QStringLiteral("tuStageHistory"));
         stagePageLayout->addWidget(plot, 1);
 
+        auto* powerPlots = new QHBoxLayout;
+        powerVoltage = new HistoryPlot(stagePage);
+        powerVoltage->setObjectName(QStringLiteral("brpPowerVoltagePlot"));
+        powerVoltage->configure(QStringLiteral("АКИП · напряжение"), QStringLiteral("В"),
+                               QStringLiteral("Основной"), QStringLiteral("Активный"));
+        powerCurrent = new HistoryPlot(stagePage);
+        powerCurrent->setObjectName(QStringLiteral("brpPowerCurrentPlot"));
+        powerCurrent->configure(QStringLiteral("АКИП · ток"), QStringLiteral("А"),
+                               QStringLiteral("Основной"), QStringLiteral("Активный"));
+        powerPlots->addWidget(powerVoltage, 1);
+        powerPlots->addWidget(powerCurrent, 1);
+        stagePageLayout->addLayout(powerPlots);
+        powerDetail = muted({}, stagePage);
+        powerDetail->setTextFormat(Qt::PlainText);
+        stagePageLayout->addWidget(powerDetail);
+
         confirm = new QPushButton(QStringLiteral("Точка готова · измерить"), stagePage);
         confirm->setObjectName(QStringLiteral("brpMeasureAction"));
         confirm->setProperty("brpPointAction", true);
@@ -396,6 +413,9 @@ struct TestPage::Impl {
     QVBoxLayout* tuRequirementLayout = nullptr;
     QVector<TuRequirementRow> tuRows;
     HistoryPlot* plot = nullptr;
+    HistoryPlot *powerVoltage = nullptr, *powerCurrent = nullptr;
+    QLabel* powerDetail = nullptr;
+    QVector<double> mainVoltage, stimulusVoltage, mainCurrent, stimulusCurrent;
     RunJournalOverlay* journal = nullptr;
     int activeStage = -1;
 };
@@ -429,6 +449,13 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
     impl_->stopButton->setEnabled(true);
     impl_->pages->setCurrentWidget(impl_->runtimePageWidget);
     impl_->journal->beginRun();
+    impl_->mainVoltage.clear();
+    impl_->stimulusVoltage.clear();
+    impl_->mainCurrent.clear();
+    impl_->stimulusCurrent.clear();
+    impl_->powerVoltage->clear();
+    impl_->powerCurrent->clear();
+    impl_->powerDetail->setText(QStringLiteral("Ожидание показаний АКИП"));
 }
 
 void TestPage::setStage(int index, const QString& title, const QString& graphTitle,
@@ -497,6 +524,31 @@ void TestPage::setSeries(const QVector<double>& first, const QVector<double>& se
 void TestPage::setBoardTime(const QString& text)
 {
     if (impl_->boardTime->text() != text) impl_->boardTime->setText(text);
+}
+
+void TestPage::appendPowerSample(const std::optional<tu::hardware::PowerState>& main,
+                                 const std::optional<tu::hardware::PowerState>& stimulus,
+                                 const QString& mainError, const QString& stimulusError)
+{
+    const auto append = [](QVector<double>& values, double value) {
+        if (values.size() == 120) values.removeFirst();
+        values.append(value);
+    };
+    const auto gap = std::numeric_limits<double>::quiet_NaN();
+    append(impl_->mainVoltage, main ? main->measuredVoltageV : gap);
+    append(impl_->mainCurrent, main ? main->measuredCurrentA : gap);
+    append(impl_->stimulusVoltage, stimulus ? stimulus->measuredVoltageV : gap);
+    append(impl_->stimulusCurrent, stimulus ? stimulus->measuredCurrentA : gap);
+    impl_->powerVoltage->setSeries(impl_->mainVoltage, impl_->stimulusVoltage);
+    impl_->powerCurrent->setSeries(impl_->mainCurrent, impl_->stimulusCurrent);
+    const auto describe = [](const auto& state, const QString& error) {
+        if (!state) return error.isEmpty() ? QStringLiteral("ожидание") : error;
+        return QStringLiteral("%1 · %2 В · %3 А")
+            .arg(state->outputEnabled ? QStringLiteral("ON") : QStringLiteral("OFF"))
+            .arg(state->measuredVoltageV, 0, 'f', 3).arg(state->measuredCurrentA, 0, 'f', 3);
+    };
+    impl_->powerDetail->setText(QStringLiteral("Основной: %1     Активный: %2")
+        .arg(describe(main, mainError), describe(stimulus, stimulusError)));
 }
 
 void TestPage::setVoltage(const QString& before, const QString& after, const QString& error)

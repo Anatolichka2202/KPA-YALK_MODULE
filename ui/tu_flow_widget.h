@@ -62,6 +62,7 @@ private:
     QLineEdit* completionOperator_ = nullptr;
     QPushButton* buildReport_ = nullptr;
     QLabel* reportError_ = nullptr;
+    QLabel* completionCause_ = nullptr;
     QLabel* reportSerial_ = nullptr;
     QLabel* reportOperator_ = nullptr;
     QLabel* reportDate_ = nullptr;

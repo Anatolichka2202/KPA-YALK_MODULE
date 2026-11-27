@@ -62,6 +62,7 @@ void testIsdPreparation()
     require(server.listen(QHostAddress::LocalHost, 0), "loopback ISD could not start");
     QStringList paths;
     bool reject = false;
+    bool timeoutFirst = false;
     QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
         auto* socket = server.nextPendingConnection();
         QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
@@ -71,6 +72,7 @@ void testIsdPreparation()
             const auto fields = request.left(request.indexOf("\r\n")).split(' ');
             if (fields.size() < 2) return;
             paths.append(QString::fromLatin1(fields[1]));
+            if (std::exchange(timeoutFirst, false)) return;
             const QByteArray body = reject && paths.size() == 2 ? "FAIL" : "OK";
             socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
                           + QByteArray::number(body.size()) + "\r\n\r\n" + body);
@@ -102,6 +104,27 @@ void testIsdPreparation()
     const QStringList expected{"/type=3num=1val=0", "/type=3num=2val=0",
         "/type=2num=1val=0", "/type=1num=1val=0work=0", "/type=1num=2val=0work=0"};
     require(paths == expected, "ISD used the wrong baseline commands");
+
+    paths.clear();
+    timeoutFirst = true;
+    auto repeatOff = QtConcurrent::run(run);
+    require(waitUntil([&] { return repeatOff.isFinished(); }) && repeatOff.result() == 5
+        && paths.size() == 6 && paths[0] == expected[0] && paths.sliced(1) == expected,
+        "ISD did not safely repeat an OFF with lost acknowledgement");
+
+    paths.clear();
+    timeoutFirst = true;
+    auto singleOn = QtConcurrent::run([port = server.serverPort()] {
+        tu::hardware::IsdRouter isd({"127.0.0.1", port, 250});
+        try {
+            isd.setSwitch(2, 1, true);
+            return false;
+        } catch (const std::exception&) {
+            return true;
+        }
+    });
+    require(waitUntil([&] { return singleOn.isFinished(); }) && singleOn.result()
+        && paths == QStringList{"/type=2num=1val=1"}, "ISD repeated an ON with lost acknowledgement");
 
     paths.clear();
     auto fullContactRange = QtConcurrent::run([port = server.serverPort()] {
@@ -299,6 +322,9 @@ void testWindow()
     require(waitUntil([&] {
         return status->text().contains(QStringLiteral("M16P1A10B60C11T01 = 512"));
     }), "passive M16 monitor did not show the decoded BRP address");
+    auto* frameCapture = window.findChild<QPushButton*>("brpCapture");
+    require(frameCapture && frameCapture->isVisible() && frameCapture->isEnabled(),
+            "manual M16 monitor requires the interface test before capturing a parameter");
     require(waitUntil([&] {
         return status->text().contains(QStringLiteral("два периода 0–1023 ПОДТВЕРЖДЕНЫ"));
     }, 12000), "M16 monitor did not validate returned RS485 counter");
@@ -503,12 +529,15 @@ void testScenarioAndReport()
         "interface, ISD preparation or M16 coverage stage is wrong");
     require(window.findChild<QLabel*>("brpStageHeading")->text() == QStringLiteral("M16P1A10B20T01"),
         "active POS stage is missing its address");
+    require(window.findChild<QWidget*>("brpPowerVoltagePlot")->isVisible()
+        && window.findChild<QWidget*>("brpPowerCurrentPlot")->isVisible(),
+        "runtime lost the AKIP voltage or current graph");
 
     measure->click();
     require(!measure->isVisible() && skip->isEnabled(),
             "measurement must not be restarted while Ctrl+Shift+Q remains available");
     require(waitUntil([&] { return measure->isVisible(); }), "scenario did not advance after first V7 comparison");
-    // This is the +5 V point; the default simulator supplies only 0 V,
+    // This is the +3.3 V point; the default simulator supplies only 0 V,
     // so this point is intentionally INCOMPLETE and must not be force-passed.
     measure->click();
     require(waitUntil([&] { return measure->isVisible(); }),
@@ -517,9 +546,8 @@ void testScenarioAndReport()
     require(skip->isVisible(), "skip action did not reveal");
     skip->click();
     measure->click(); // POS2 zero point: valid measurement with audited forced OK.
-    // Four POS channels x two nonnegative points, plus BB SU/PR/Eptm: 11 total.
-    // Three measurements were triggered above; complete the remaining 8.
-    for (int point = 3; point < 11; ++point) {
+    // Four POS channels by two points and three 40 V channels by three points.
+    for (int point = 3; point < 17; ++point) {
         require(waitUntil([&] { return measure->isVisible(); }, 12000),
                 "scenario did not reach the next multi-point measurement");
         measure->click();
@@ -562,7 +590,7 @@ void testScenarioAndReport()
             reportHasForcedOk = true;
             break;
         }
-    if (rows->rowCount() != 30 || stageResult(2) != QStringLiteral("НОРМА")
+    if (rows->rowCount() != 36 || stageResult(2) != QStringLiteral("НОРМА")
         || !reportHasForcedOk) {
         QStringList verdicts;
         for (int row = 0; row < rows->rowCount(); ++row) {
@@ -595,7 +623,7 @@ void testScenarioAndReport()
         && txt.contains(QStringLiteral("Имитация")) && txt.contains(QStringLiteral("ПРИНУДИТЕЛЬНЫЙ ОК"))
         && html.contains(QStringLiteral("M16P1A10B60C31T01"))
         && txt.contains(QStringLiteral("M16P1A10B60C31T01"))
-        && csv.contains(QStringLiteral("v7_before_v=20.020"))
+        && csv.contains(QStringLiteral("v7_before_v=20.000"))
         && csv.contains(QStringLiteral("ПРИНУДИТЕЛЬНЫЙ ОК"))
         && csv.contains(QStringLiteral(".attempt_2"))
         && csv.contains(QStringLiteral("Итог прогона"))
@@ -685,10 +713,10 @@ void testPosVoltageSweep()
 
     bool failCentre = true;
     BrpTuWindow::SimulatedVoltageSource sweep = [&](const std::string&, double target) -> std::optional<Point> {
-        // Фиксированные коды из шкалы −6…+6 В при кодах 20…1003.
-        if (target ==  5.0) return Point{921,  5.0,  5.01};
-        if (std::exchange(failCentre, false)) return Point{540, 0.0, 0.01};
-        return Point{512, 0.0, 0.01};
+        // Проверяем оба конца шкалы 0–3,3 В с независимыми показаниями В7.
+        if (target == 3.3) return Point{1023, 3.3, 3.299};
+        if (std::exchange(failCentre, false)) return Point{40, 0.0, 0.001};
+        return Point{0, 0.0, 0.001};
     };
     BrpTuWindow window(std::move(sweep));
     startHistoryRun(window, QStringLiteral("BRP-POS-SWEEP"));
@@ -719,7 +747,7 @@ void testPosVoltageSweep()
     const auto steps = saved();
     const std::array<QString, 4> addresses{
         "M16P1A10B20T01", "M16P1A10B30T01", "M16P1A10B40T01", "M16P1A10B50T01"};
-    const std::array<QString, 2> codes{"512", "921"};
+    const std::array<QString, 2> codes{"0", "1023"};
     for (int i = 0; i < 8; ++i) {
         const auto step = steps.at(3 + i).toObject();
         require(step.value("verdict").toString() == "OK", "confirmed POS point did not pass");
@@ -741,7 +769,7 @@ void testPosVoltageSweep()
             "completed sweep did not stop");
 
     BrpTuWindow::SimulatedVoltageSource fault = [](const std::string&, double) -> std::optional<Point> {
-        return Point{512, 0.0, std::nullopt};
+        return Point{0, 0.0, std::nullopt};
     };
     BrpTuWindow failure(std::move(fault));
     startHistoryRun(failure, QStringLiteral("BRP-V7-FAIL"));
@@ -750,6 +778,8 @@ void testPosVoltageSweep()
     faultMeasure->click();
     require(waitUntil([&] { return failure.findChild<QLineEdit*>("tuCompletionOperator")->isVisible(); }, 20000),
             "V7 fault did not stop the scenario");
+    require(failure.findChild<QLabel*>("brpCompletionCause")->text().contains(QStringLiteral("Ошибка В7")),
+            "operator completion screen hid the concrete equipment failure");
     QJsonObject faultRun;
     for (const auto& file : listTuCheckpoints()) {
         const auto run = readTuCheckpoint(file.filePath());

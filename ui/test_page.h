@@ -1,11 +1,13 @@
 #pragma once
 
 #include "model/run_types.h"
+#include "hardware/akip1160.h"
 
 #include <QVector>
 #include <QWidget>
 
 #include <memory>
+#include <optional>
 
 class TuFlowWidget;
 
@@ -30,6 +32,9 @@ public:
     void setSeries(const QVector<double>& first, const QVector<double>& second = {});
     void setBoardTime(const QString& text);
     void setVoltage(const QString& before, const QString& after, const QString& error);
+    void appendPowerSample(const std::optional<tu::hardware::PowerState>& main,
+                          const std::optional<tu::hardware::PowerState>& stimulus,
+                          const QString& mainError = {}, const QString& stimulusError = {});
     void appendRunEvent(const tu::RunEvent& event);
     void finishRun(const tu::ScenarioRunResult& result);
 

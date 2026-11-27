@@ -349,6 +349,10 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     operatorLayout->setContentsMargins(30, 28, 30, 28);
     operatorLayout->setSpacing(14);
     operatorLayout->addWidget(title(QStringLiteral("Проверка завершена"), 24, operatorCard));
+    completionCause_ = muted({}, operatorCard);
+    completionCause_->setObjectName(QStringLiteral("brpCompletionCause"));
+    completionCause_->setTextFormat(Qt::PlainText);
+    operatorLayout->addWidget(completionCause_);
     operatorLayout->addWidget(muted(
         QStringLiteral("Введите оператора перед формированием итогового протокола ТУ."), operatorCard));
     auto* operatorCaption = new QLabel(QStringLiteral("Оператор"), operatorCard);
@@ -643,6 +647,16 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
 {
     result_ = result;
     finalVerdict_ = verdictText(result.verdict);
+    QString cause;
+    const auto appendCause = [&cause](const std::string& message) {
+        if (!cause.isEmpty()) cause += QLatin1Char('\n');
+        cause += QString::fromStdString(message);
+    };
+    for (const auto& step : result.steps)
+        if (step.verdict == tu::RunVerdict::Error) appendCause(step.message);
+    for (const auto& event : result.events)
+        if (event.nodeId == "akip" && event.verdict == tu::RunVerdict::Error) appendCause(event.message);
+    completionCause_->setText(cause.isEmpty() ? finalVerdict_ : finalVerdict_ + QLatin1Char('\n') + cause);
     populateReportRows(result);
     showOperatorEntry();
 }

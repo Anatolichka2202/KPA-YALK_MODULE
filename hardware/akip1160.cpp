@@ -166,12 +166,18 @@ std::string Akip1160::probe() const
 
 PowerState Akip1160::readState() const
 {
-    PowerState state;
-    state.measuredVoltageV = serial_->measuredVoltage();
-    state.measuredCurrentA = serial_->measuredCurrent();
+    auto state = readOutput();
     state.voltageSetpointV = serial_->voltageSetpoint();
     state.overvoltageLimitV = serial_->overvoltageLimit();
     state.currentSetpointA = serial_->currentSetpoint();
+    return state;
+}
+
+PowerState Akip1160::readOutput() const
+{
+    PowerState state;
+    state.measuredVoltageV = serial_->measuredVoltage();
+    state.measuredCurrentA = serial_->measuredCurrent();
     state.outputEnabled = serial_->outputEnabled();
     return state;
 }
