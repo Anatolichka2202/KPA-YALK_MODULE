@@ -21,6 +21,7 @@
 #include <QHostAddress>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLockFile>
 #include <QInputDialog>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
@@ -132,6 +133,31 @@ void testIsdPreparation()
     });
     require(waitUntil([&] { return singleOn.isFinished(); }) && singleOn.result()
         && paths == QStringList{"/type=2num=1val=1"}, "ISD repeated an ON with lost acknowledgement");
+
+    std::atomic_bool cancelPulse{false};
+    const auto pulse = [port = server.serverPort(), &cancelPulse] {
+        tu::hardware::IsdRouter isd({"127.0.0.1", port, 250});
+        try {
+            return isd.pulseSwitch(2, 1, 5000, cancelPulse);
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    paths.clear();
+    auto cancelled = QtConcurrent::run(pulse);
+    require(waitUntil([&] { return paths.size() == 1; }), "pulse never sent ON");
+    cancelPulse.store(true);
+    require(waitUntil([&] { return cancelled.isFinished(); }, 1500) && cancelled.result()
+        && paths == QStringList{"/type=2num=1val=1", "/type=2num=1val=0"},
+        "cancelled pulse did not confirm an immediate OFF");
+
+    paths.clear();
+    cancelPulse.store(false);
+    timeoutFirst = true;
+    auto lostOn = QtConcurrent::run(pulse);
+    require(waitUntil([&] { return lostOn.isFinished(); }) && !lostOn.result()
+        && paths == QStringList{"/type=2num=1val=1", "/type=2num=1val=0"},
+        "pulse with unknown ON state was not dismantled with OFF");
 
     paths.clear();
     auto fullContactRange = QtConcurrent::run([port = server.serverPort()] {
@@ -775,16 +801,33 @@ void testPosVoltageSweep()
     require(waitUntil([&] { return window.findChild<QLineEdit*>("tuCompletionOperator")->isVisible(); }, 20000),
             "completed sweep did not stop");
 
-    BrpTuWindow::SimulatedVoltageSource fault = [](const std::string&, double) -> std::optional<Point> {
-        return Point{0, 0.0, std::nullopt};
+    unsigned meterAttempts = 0;
+    BrpTuWindow::SimulatedVoltageSource fault = [&](const std::string&, double target) -> std::optional<Point> {
+        if (++meterAttempts == 2) return Point{0, 0.0, 0.001};
+        return Point{target == 0 ? 0u : 1023u, target, std::nullopt};
     };
     BrpTuWindow failure(std::move(fault));
     startHistoryRun(failure, QStringLiteral("BRP-V7-FAIL"));
     auto* faultMeasure = action(failure, "brpPointAction");
+    auto* faultRetry = failure.findChild<QPushButton*>("brpRetryStage");
+    auto* faultContinue = failure.findChild<QPushButton*>("brpContinueStage");
+    require(faultRetry && faultContinue, "equipment recovery controls are missing");
     require(waitUntil([&] { return faultMeasure->isVisible(); }, 20000), "V7 fault fixture never reached capture");
     faultMeasure->click();
+    require(waitUntil([&] { return faultRetry->isVisible(); }, 20000)
+        && !faultContinue->isVisible() && !faultMeasure->isVisible(),
+        "V7 fault did not pause with only the recovery action available");
+    faultRetry->click();
+    require(waitUntil([&] { return faultMeasure->isVisible(); }), "V7 recovery did not reinstate the point");
+    require(failure.findChild<QLabel*>("brpStageHeading")->text() == QStringLiteral("M16P1A10B20T01"),
+        "V7 recovery changed the selected channel");
+    faultMeasure->click();
+    require(waitUntil([&] { return faultMeasure->isVisible(); }), "recovered V7 point did not complete");
+    faultMeasure->click();
+    require(waitUntil([&] { return faultRetry->isVisible(); }, 20000), "second V7 error did not pause");
+    action(failure, "tuStopAction")->click();
     require(waitUntil([&] { return failure.findChild<QLineEdit*>("tuCompletionOperator")->isVisible(); }, 20000),
-            "V7 fault did not stop the scenario");
+            "operator could not end the paused scenario");
     require(failure.findChild<QLabel*>("brpCompletionCause")->text().contains(QStringLiteral("Ошибка В7")),
             "operator completion screen hid the concrete equipment failure");
     QJsonObject faultRun;
@@ -793,10 +836,16 @@ void testPosVoltageSweep()
         if (run.value("serial").toString() == "BRP-V7-FAIL") faultRun = run;
     }
     const auto faultSteps = faultRun.value("steps").toArray();
-    require(faultRun.value("verdict").toString() == "ERROR" && faultSteps.at(3).toObject().value("verdict").toString() == "ERROR"
-        && faultSteps.at(3).toObject().value("message").toString().contains(QStringLiteral("Ошибка В7"))
-        && faultSteps.at(4).toObject().value("verdict").toString() == "NOT_RUN",
-        "V7 fault was reported as DUT failure or advanced the scenario");
+    const auto recovered = faultSteps.at(3).toObject();
+    const auto recoveryAttempts = recovered.value("attempts").toArray();
+    require(faultRun.value("verdict").toString() == "ERROR"
+        && recovered.value("verdict").toString() == "OK" && recoveryAttempts.size() == 2
+        && recoveryAttempts[0].toObject().value("verdict").toString() == "ERROR"
+        && recoveryAttempts[1].toObject().value("verdict").toString() == "OK"
+        && faultSteps.at(2).toObject().value("attempts").toArray().size() == 1
+        && faultSteps.at(4).toObject().value("verdict").toString() == "ERROR"
+        && faultSteps.at(5).toObject().value("verdict").toString() == "NOT_RUN",
+        "V7 recovery lost the fault or changed an earlier or later stage");
     if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
     else qputenv("TU_REPORT_DIR", previous);
 }
@@ -821,6 +870,16 @@ void testHistoryAfterCrash()
     child.kill();
     require(child.waitForFinished() && child.exitStatus() == QProcess::CrashExit,
             "checkpoint fixture did not terminate abruptly");
+    const auto pending = readPendingPowerOff();
+    require(pending && pending->portName == "COM90" && pending->expectedSerial == "TEST-AKIP",
+            "unfinished power action did not survive application crash");
+    {
+        QLockFile lock(brpPowerLockPath());
+        lock.setStaleLockTime(0);
+        require(lock.tryLock(), "crashed process permanently locked stand recovery");
+        clearPendingPowerOff();
+        require(!readPendingPowerOff(), "confirmed power recovery did not clear the guard");
+    }
     const auto savedFile = listTuCheckpoints().first().filePath();
     const auto savedBytes = readText(savedFile);
     require(readTuCheckpoint(savedFile).value(QStringLiteral("finished_ms")).isNull(),
@@ -861,6 +920,13 @@ int main(int argc, char** argv)
     QApplication application(argc, argv);
     try {
         if (application.arguments().contains(QStringLiteral("--checkpoint-child"))) {
+            QLockFile lock(brpPowerLockPath());
+            lock.setStaleLockTime(0);
+            require(lock.tryLock(), "checkpoint child could not lock simulated power");
+            tu::hardware::AkipConfig previous;
+            previous.portName = "COM90";
+            previous.expectedSerial = "TEST-AKIP";
+            rememberPendingPowerOff(previous);
             BrpTuWindow simulation(true);
             startHistoryRun(simulation, QStringLiteral("BRP-CRASH"));
             return application.exec();

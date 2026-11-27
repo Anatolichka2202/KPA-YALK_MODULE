@@ -27,7 +27,7 @@ public:
                   const QString& unit = {}, const QString& first = {}, const QString& second = {});
     void setStageResult(int index, const tu::StepRunResult& result);
     void setProgress(const QString& detail, bool pointCanStart, bool canForceOk = false);
-    void setRetryAvailable(bool available);
+    void setRetryAvailable(bool available, bool allowContinue = true);
     void setBbPrSignalAvailable(bool available);
     void setSeries(const QVector<double>& first, const QVector<double>& second = {});
     void setBoardTime(const QString& text);

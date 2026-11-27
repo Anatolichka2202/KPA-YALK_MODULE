@@ -2,6 +2,7 @@
 
 #include "hardware/stand_config.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -38,6 +39,8 @@ public:
     unsigned prepareYagr(unsigned type2Last, unsigned type3Last, unsigned dacLast,
                          unsigned commandGapMs);
     void setSwitch(unsigned type, unsigned channel, bool enabled);
+    bool pulseSwitch(unsigned type, unsigned channel, unsigned milliseconds,
+                     const std::atomic_bool& cancelled);
     void setAnalog(unsigned channel, unsigned value, bool enabled);
     void setYalkVoltage(unsigned channel, double volts);
     void disableYalkOutput(unsigned channel);

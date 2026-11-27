@@ -42,6 +42,7 @@
 #include <QGroupBox>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLockFile>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
@@ -227,7 +228,7 @@ struct BbPrCommandResult {
     QString message;
 };
 
-BbPrCommandResult issueBbPrPulse(const QDir& root)
+BbPrCommandResult issueBbPrPulse(const QDir& root, const QString& host, const std::atomic_bool& cancelled)
 {
     std::unique_ptr<tu::hardware::IsdRouter> router;
     try {
@@ -242,11 +243,12 @@ BbPrCommandResult issueBbPrPulse(const QDir& root)
             || channel > (type == 2 ? 64u : 96u)
             || milliseconds < 20 || milliseconds > 5000)
             throw std::invalid_argument("Неверные параметры выхода ББ ПР в профиле стенда");
-        router = std::make_unique<tu::hardware::IsdRouter>(tu::hardware::IsdConfig{
-            profile["isd"]["host"].as<std::string>()});
-        router->setSwitch(type, channel, true);
-        std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
-        router->setSwitch(type, channel, false);
+        router = std::make_unique<tu::hardware::IsdRouter>(tu::hardware::IsdConfig{host.toStdString()});
+        if (!router->pulseSwitch(type, channel, milliseconds, cancelled))
+            return {true, QStringLiteral("ББ ПР: импульс отменён до включения.")};
+        if (cancelled.load())
+            return {true, QStringLiteral("ББ ПР: импульс отменён, ИСД подтвердил OFF контакта %1/%2.")
+                .arg(type).arg(channel)};
         return {true, QStringLiteral("ББ ПР: ИСД подтвердил ON и OFF контакта %1/%2; физическую реакцию сверяйте по M16.")
             .arg(type).arg(channel)};
     } catch (const std::exception& error) {
@@ -496,16 +498,26 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         result.errors[1] = QString::fromUtf8(exception.what());
     }
     try {
+        QLockFile lock(brpPowerLockPath());
+        lock.setStaleLockTime(0);
+        if (!lock.tryLock())
+            throw std::runtime_error("Управление питанием занято другим экземпляром БРП.");
         result.profile = discoverPowerPorts(profile, rs485);
         const auto power = loadPowerProfile(result.profile, rs485);
         tu::hardware::Akip1160 supply(power.device);
         supply.probe();
         verifyStimulusSupplyOff(result.profile, rs485);
-        if (unconfirmedDevice) {
-            tu::hardware::Akip1160 previous(*unconfirmedDevice);
+        auto previousDevice = readPendingPowerOff();
+        if (!previousDevice) previousDevice = unconfirmedDevice;
+        if (previousDevice) {
+            if (!previousDevice->expectedSerial.empty()
+                && previousDevice->expectedSerial == power.device.expectedSerial)
+                previousDevice->portName = power.device.portName;
+            tu::hardware::Akip1160 previous(*previousDevice);
             previous.probe();
             if (previous.readState().outputEnabled)
                 throw std::runtime_error("После сбоя выход АКИП всё ещё включён. Отключите его и повторите проверку стенда.");
+            clearPendingPowerOff();
         }
         result.supplyDetail = QStringLiteral("АКИП основной · %1").arg(QString::fromStdString(power.device.portName));
         const YAML::Node stimulus = result.profile["stimulus_akip"];
@@ -556,29 +568,12 @@ struct BrpTuWindow::Impl {
             setProgress(QStringLiteral("Принудительный ОК отмечен. Измерение продолжается в штатном режиме."));
         });
         QObject::connect(page, &TestPage::retryStageRequested, &window, [this] {
-            if (!pendingDecision || currentStage < 2
-                || !recordOperatorDecision("OPERATOR_RETRY", QStringLiteral("Оператор повторяет текущий пункт."))) return;
-            pendingDecision = false;
-            forcedOkActive = false;
-            page->setRetryAvailable(false);
-            if (currentStage == 2) {
-                page->setStage(2, QString::fromStdString(run.steps[2].title),
-                    QStringLiteral("Контроль адресов M16"), QStringLiteral("код"));
-                beginCoverage();
-                return;
-            }
-            const auto [check, channel] = voltagePoints[currentStage - 3];
-            const auto address = QString::fromStdString(checks[check].addresses[channel]);
-            const int expected = digitalExpectations[currentStage - 3];
-            page->setStage(currentStage, QString::fromStdString(run.steps[currentStage].title),
-                address, expected < 0 ? QStringLiteral("В") : QStringLiteral("бит"));
-            waitingForPoint = true;
-            setProgress(expected < 0
-                ? QStringLiteral("Повторная попытка: подготовьте напряжение и измерьте точку.")
-                : QStringLiteral("Повторная попытка: установите состояние входа %1 и измерьте.").arg(expected));
+            if (!pendingDecision || currentStage < 2 || checkingRecovery) return;
+            if (equipmentFaultPaused) retryAfterMeterFault();
+            else retryCurrentStage();
         });
         QObject::connect(page, &TestPage::continueStageRequested, &window, [this] {
-            if (!pendingDecision || currentStage < 2
+            if (!pendingDecision || equipmentFaultPaused || currentStage < 2
                 || !recordOperatorDecision("OPERATOR_CONTINUE", QStringLiteral("Оператор продолжает, отказ сохранён."))) return;
             advanceStage();
         });
@@ -587,7 +582,7 @@ struct BrpTuWindow::Impl {
             const auto message = preparingIsd
                 ? QStringLiteral("Испытание остановлено. ИСД завершает начатую последовательность OFF.")
                 : QStringLiteral("Испытание остановлено оператором.");
-            endSession(message, tu::RunVerdict::Aborted);
+            endSession(message, tu::RunVerdict::Aborted, equipmentFaultPaused);
         });
 
         flow->setRs485Selection(!simulation);
@@ -1170,6 +1165,10 @@ struct BrpTuWindow::Impl {
         refresh.stop();
         send.stop();
         powerMonitor.stop();
+        if (bbPrWatcher) {
+            cancelBbPr.store(true);
+            bbPrWatcher->future().waitForFinished();
+        }
         if (powerTelemetryWatcher) powerTelemetryWatcher->future().waitForFinished();
         if (powerWatcher) {
             cancelPower.store(true);
@@ -1482,7 +1481,7 @@ struct BrpTuWindow::Impl {
 
     void readManualSupplies()
     {
-        if (currentStage >= 0 || probing || preparingIsd || manualIsdBusy) return;
+        if (currentStage >= 0 || checkingRecovery || probing || preparingIsd || manualIsdBusy) return;
         probing = true;
         updateCaptureControls();
         auto* watcher = new QFutureWatcher<PowerTelemetry>(&window);
@@ -1513,7 +1512,7 @@ struct BrpTuWindow::Impl {
 
     void readManualMeter()
     {
-        if (currentStage >= 0 || probing || meterBusy || pointActive) return;
+        if (currentStage >= 0 || checkingRecovery || probing || meterBusy || pointActive) return;
         meterBusy = true;
         updateCaptureControls();
         auto* watcher = new QFutureWatcher<MeterReading>(&window);
@@ -1530,7 +1529,7 @@ struct BrpTuWindow::Impl {
 
     void triggerBbPr()
     {
-        if (bbPrBusy || manualIsdBusy || preparingIsd || probing || pointActive
+        if (equipmentFaultPaused || bbPrBusy || manualIsdBusy || preparingIsd || probing || pointActive
             || meterBusy || coverageActive || reading || stoppingStream
             || (currentStage >= 0 && currentStage < 3)) return;
         if (simulation) {
@@ -1573,20 +1572,54 @@ struct BrpTuWindow::Impl {
             appendLog(QStringLiteral("ББ ПР: сначала выполните адресную подготовку OFF ИСД."));
             return;
         }
+        if (currentStage >= 0 && !recordOperatorDecision("BB_PR_REQUEST",
+                QStringLiteral("Запрошен импульс ББ ПР."))) return;
         bbPrBusy = true;
+        cancelBbPr.store(false);
         if (bbPrButton) bbPrButton->setEnabled(false);
         updateScenario();
         auto* watcher = new QFutureWatcher<BbPrCommandResult>(&window);
+        bbPrWatcher = watcher;
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher] {
             const auto reply = watcher->result();
             watcher->deleteLater();
             bbPrBusy = false;
+            bbPrWatcher = nullptr;
             if (!reply.acknowledged) invalidateIsdPreparation();
             if (bbPrButton) bbPrButton->setEnabled(true);
             appendLog(reply.message);
+            if (currentStage >= 0) {
+                const tu::RunEvent event{std::chrono::system_clock::now(), run.steps[currentStage].nodeId,
+                    "BB_PR_RESULT", reply.message.toStdString(),
+                    reply.acknowledged ? RunVerdict::NotRun : RunVerdict::Error};
+                run.events.push_back(event);
+                page->appendRunEvent(event);
+                persistRun();
+            }
+            if (bbPrStop) {
+                const auto stopRequest = std::exchange(bbPrStop, std::nullopt);
+                endSession(reply.acknowledged ? stopRequest->message : reply.message,
+                           reply.acknowledged ? stopRequest->verdict : RunVerdict::Error,
+                           reply.acknowledged && stopRequest->stageAlreadyRecorded);
+                if (closeWhenStopped && !stoppingStream) {
+                    closeWhenStopped = false;
+                    if (reply.acknowledged)
+                        QMetaObject::invokeMethod(&window, [this] { window.close(); }, Qt::QueuedConnection);
+                    else
+                        QMessageBox::warning(&window, QStringLiteral("Ошибка стенда"), reply.message);
+                }
+                return;
+            }
+            if (!reply.acknowledged && currentStage >= 0) {
+                endSession(reply.message, RunVerdict::Error);
+                return;
+            }
             updateScenario();
         });
-        watcher->setFuture(QtConcurrent::run(issueBbPrPulse, root));
+        const auto host = currentStage >= 0 || !isdHost ? scenarioIsdHost : isdHost->text().trimmed();
+        watcher->setFuture(QtConcurrent::run([root = root, host, cancel = &cancelBbPr] {
+            return issueBbPrPulse(root, host, *cancel);
+        }));
     }
 
     int selectedMode() const
@@ -1621,7 +1654,7 @@ struct BrpTuWindow::Impl {
         else if (mode == 1 && yasmFixture.empty() && yasmCodes->text().trimmed().isEmpty())
             error = QStringLiteral("Загрузите тест ЯСМ или укажите ожидаемые коды.");
         else if (bridge || stoppingStream || powerWatcher || powerTelemetryWatcher
-                 || preparingIsd || manualIsdBusy || bbPrBusy || probing || meterBusy)
+                 || preparingIsd || manualIsdBusy || bbPrBusy || checkingRecovery || probing || meterBusy)
             error = QStringLiteral("Дождитесь завершения обращения к оборудованию.");
         if (!error.isEmpty()) {
             flow->setEquipmentStatus(connection, false, error);
@@ -1676,7 +1709,8 @@ struct BrpTuWindow::Impl {
     void startScenario(const QString& serialNumber)
     {
         if (currentStage >= 0 || bridge || stoppingStream || powerWatcher || unconfirmedPowerDevice
-            || powerTelemetryWatcher || preparingIsd || manualIsdBusy || bbPrBusy || probing || meterBusy) return;
+            || powerTelemetryWatcher || preparingIsd || manualIsdBusy || bbPrBusy
+            || checkingRecovery || probing || meterBusy) return;
         if (!simulation) {
             try {
                 if (!discoveredStand.IsMap())
@@ -1696,6 +1730,21 @@ struct BrpTuWindow::Impl {
             page->flow()->setEquipmentStatus(QStringLiteral("Подключение"), false,
                 QStringLiteral("В настройках отсутствует строка %1.").arg(interfaceRow));
             return;
+        }
+
+        if (!simulation) {
+            try {
+                auto lock = std::make_unique<QLockFile>(brpPowerLockPath());
+                lock->setStaleLockTime(0);
+                if (!lock->tryLock())
+                    throw std::runtime_error("Управление питанием занято другим экземпляром БРП.");
+                if (readPendingPowerOff())
+                    throw std::runtime_error("Сначала подтвердите OFF АКИП на экране готовности.");
+                standPowerLock = std::move(lock);
+            } catch (const std::exception& error) {
+                page->flow()->setEquipmentStatus(QStringLiteral("АКИП"), false, QString::fromUtf8(error.what()));
+                return;
+            }
         }
 
         run = {};
@@ -1764,6 +1813,7 @@ struct BrpTuWindow::Impl {
         // Save the initial run before any equipment is activated. No silent
         // fallback to an in-memory-only run if the result directory is unavailable.
         if (!persistRun()) {
+            standPowerLock.reset();
             page->flow()->setEquipmentStatus(QStringLiteral("Подключение"), false,
                 QStringLiteral("Не удалось открыть историю результатов БРП."));
             return;
@@ -1772,6 +1822,7 @@ struct BrpTuWindow::Impl {
         powerOffRecorded = true;
         waitingForPoint = false;
         pendingDecision = false;
+        equipmentFaultPaused = false;
         forcedOkActive = false;
         page->beginRun(run);
         powerMonitor.start(1000);
@@ -1796,6 +1847,14 @@ struct BrpTuWindow::Impl {
             endSession(QStringLiteral("Не удалось сохранить запрос на подготовку питания БРП."), RunVerdict::Error);
             return;
         }
+        if (!runPowerProfile->external) {
+            try {
+                rememberPendingPowerOff(runPowerProfile->device);
+            } catch (const std::exception& error) {
+                endSession(QString::fromUtf8(error.what()), RunVerdict::Error);
+                return;
+            }
+        }
         cancelPower.store(false);
         auto* watcher = new QFutureWatcher<PowerStartResult>(&window);
         powerWatcher = watcher;
@@ -1804,6 +1863,15 @@ struct BrpTuWindow::Impl {
             powerWatcher = nullptr;
             watcher->deleteLater();
             if (result.needsOff) poweredDevice = runPowerProfile->device;
+            else if (!runPowerProfile->external) {
+                // До первой команды изменения выхода ошибка не оставляет
+                // обязательства отключения.
+                try {
+                    clearPendingPowerOff();
+                } catch (const std::exception& error) {
+                    result.error = QString::fromUtf8(error.what());
+                }
+            }
             if (cancelPower.load()) {
                 if (result.needsOff) recordPower("POWER_ON",
                     QStringLiteral("Подготовка питания прервана. Выход АКИП будет отключён."), RunVerdict::Aborted);
@@ -1839,7 +1907,7 @@ struct BrpTuWindow::Impl {
 
     void samplePower()
     {
-        if (currentStage < 0 || stoppingStream || powerTelemetryWatcher) return;
+        if (currentStage < 0 || stoppingStream || equipmentFaultPaused || powerTelemetryWatcher) return;
         if (simulation) {
             if (!simulatedPowerActive) return;
             tu::hardware::PowerState main;
@@ -1892,7 +1960,66 @@ struct BrpTuWindow::Impl {
     bool pointCanStart() const
     {
         return waitingForPoint && gatePassed && (simulation || isdReady)
-            && !pointActive && !meterBusy && !preparingIsd && !probing;
+            && !pointActive && !meterBusy && !preparingIsd && !probing && !bbPrBusy && !equipmentFaultPaused;
+    }
+
+    void retryCurrentStage()
+    {
+        if (!recordOperatorDecision("OPERATOR_RETRY", QStringLiteral("Оператор повторяет текущий пункт."))) return;
+        equipmentFaultPaused = pendingDecision = forcedOkActive = false;
+        page->setRetryAvailable(false);
+        if (currentStage == 2) {
+            page->setStage(2, QString::fromStdString(run.steps[2].title),
+                QStringLiteral("Контроль адресов M16"), QStringLiteral("код"));
+            beginCoverage();
+            return;
+        }
+        const auto [check, channel] = voltagePoints[currentStage - 3];
+        const auto address = QString::fromStdString(checks[check].addresses[channel]);
+        const int expected = digitalExpectations[currentStage - 3];
+        page->setStage(currentStage, QString::fromStdString(run.steps[currentStage].title),
+            address, expected < 0 ? QStringLiteral("В") : QStringLiteral("бит"));
+        waitingForPoint = true;
+        setProgress(expected < 0
+            ? QStringLiteral("Повторная попытка: подготовьте напряжение и измерьте точку.")
+            : QStringLiteral("Повторная попытка: установите состояние входа %1 и измерьте.").arg(expected));
+    }
+
+    void retryAfterMeterFault()
+    {
+        if (simulation) {
+            retryCurrentStage();
+            return;
+        }
+        checkingRecovery = true;
+        page->setRetryAvailable(false);
+        setProgress(QStringLiteral("Проверяются выключенный выход активного АКИП и ответ В7."));
+        auto* watcher = new QFutureWatcher<QString>(&window);
+        const auto session = interfaceSessionId;
+        QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, session] {
+            const auto error = watcher->result();
+            watcher->deleteLater();
+            checkingRecovery = false;
+            if (session != interfaceSessionId || !equipmentFaultPaused) return;
+            if (error.isEmpty()) retryCurrentStage();
+            else {
+                appendLog(error);
+                page->setRetryAvailable(true, false);
+                setProgress(QStringLiteral("Пауза. Стенд пока не готов: %1").arg(error));
+            }
+        });
+        auto lastPowerRead = powerTelemetryWatcher ? powerTelemetryWatcher->future()
+                                                   : QFuture<PowerTelemetry>{};
+        watcher->setFuture(QtConcurrent::run([root = root, profile = discoveredStand,
+                                             rs485 = selectedPort(), lastPowerRead]() mutable {
+            if (lastPowerRead.isValid()) lastPowerRead.waitForFinished();
+            try {
+                verifyStimulusSupplyOff(profile, rs485);
+                return readMeter(root).error;
+            } catch (const std::exception& error) {
+                return QString::fromUtf8(error.what());
+            }
+        }));
     }
 
     void setProgress(const QString& detail)
@@ -1903,7 +2030,7 @@ struct BrpTuWindow::Impl {
 
     void updateScenario()
     {
-        const bool canPulse = currentStage >= 3 && (simulation || isdReady)
+        const bool canPulse = currentStage >= 3 && !equipmentFaultPaused && (simulation || isdReady)
             && !bbPrBusy && !pointActive && !meterBusy && !coverageActive && !reading
             && !preparingIsd && !probing;
         page->setBbPrSignalAvailable(canPulse);
@@ -2016,6 +2143,17 @@ struct BrpTuWindow::Impl {
         }
         // Equipment faults are not DUT failures and cannot be overridden.
         if (currentStage >= 2 && result == RunVerdict::Error) {
+            // Измерение В7 не управляет выходами. При внешнем основном питании
+            // сохраняем поток и разрешаем повтор после проверки стенда.
+            if (currentStage >= 3 && (simulation || (runPowerProfile && runPowerProfile->external))) {
+                pendingDecision = equipmentFaultPaused = true;
+                waitingForPoint = false;
+                forcedOkActive = false;
+                page->setRetryAvailable(true, false);
+                setProgress(QStringLiteral("Пауза. %1 Проверьте В7 и выключите активный БП перед повтором.")
+                    .arg(detail));
+                return;
+            }
             endSession(detail, RunVerdict::Error, true);
             return;
         }
@@ -2037,6 +2175,7 @@ struct BrpTuWindow::Impl {
     {
         currentStage = -1;
         waitingForPoint = false;
+        equipmentFaultPaused = false;
         if (stoppingStream) {
             finalizeAfterStop = true;
             page->setProgress(QStringLiteral("Завершение работы стенда. Ожидание подтверждения отключения."), false);
@@ -2049,6 +2188,7 @@ struct BrpTuWindow::Impl {
                 step.verdict == RunVerdict::NotRun ? RunVerdict::Incomplete : step.verdict);
         if (unconfirmedPowerDevice || !powerOffRecorded) run.verdict = RunVerdict::Error;
         if (!persistRun()) run.verdict = RunVerdict::Error;
+        standPowerLock.reset();
         page->finishRun(run);
     }
 
@@ -3128,7 +3268,14 @@ struct BrpTuWindow::Impl {
                  oldSource = std::move(oldSource), device = std::move(device),
                  lastPowerRead = std::move(lastPowerRead)]() mutable {
                     if (lastPowerRead.isValid()) lastPowerRead.waitForFinished();
-                    const auto powerError = device ? stopBrpPower(*device) : QString{};
+                    auto powerError = device ? stopBrpPower(*device) : QString{};
+                    if (device && powerError.isEmpty()) {
+                        try {
+                            clearPendingPowerOff();
+                        } catch (const std::exception& error) {
+                            powerError = QString::fromUtf8(error.what());
+                        }
+                    }
                     if (oldBridge) oldBridge->stopDiscardPending();
                     oldBridge.reset();
                     oldDecoder.reset();
@@ -3153,6 +3300,12 @@ struct BrpTuWindow::Impl {
     void endSession(const QString& message, RunVerdict result = RunVerdict::Error,
                     bool stageAlreadyRecorded = false)
     {
+        if (bbPrBusy) {
+            bbPrStop = DeferredStop{message, result, stageAlreadyRecorded};
+            cancelBbPr.store(true);
+            setProgress(QStringLiteral("Отмена импульса ББ ПР. Ожидание подтверждения OFF."));
+            return;
+        }
         if (powerWatcher) {
             cancelPowerMessage = message;
             cancelPower.store(true);
@@ -3210,6 +3363,7 @@ struct BrpTuWindow::Impl {
     int currentStage = -1;
     bool waitingForPoint = false;
     bool pendingDecision = false;
+    bool equipmentFaultPaused = false, checkingRecovery = false;
     bool forcedOkActive = false;
     QString stageProgress;
     QString scenarioIsdHost;
@@ -3251,6 +3405,14 @@ struct BrpTuWindow::Impl {
     QGroupBox* checksPanel = nullptr;
     QPushButton *bbPrButton = nullptr;
     bool bbPrBusy = false;
+    struct DeferredStop {
+        QString message;
+        RunVerdict verdict;
+        bool stageAlreadyRecorded;
+    };
+    std::atomic_bool cancelBbPr{false};
+    QFutureWatcher<BbPrCommandResult>* bbPrWatcher = nullptr;
+    std::optional<DeferredStop> bbPrStop;
     QPushButton *start = nullptr, *stop = nullptr, *capture = nullptr, *prepare = nullptr,
                 *yasmFile = nullptr, *purumk = nullptr;
     QString purumkProgram;
@@ -3274,6 +3436,7 @@ struct BrpTuWindow::Impl {
     bool simulatedPowerActive = false;
     bool powerOffRecorded = true;
     std::optional<tu::hardware::AkipConfig> unconfirmedPowerDevice;
+    std::unique_ptr<QLockFile> standPowerLock;
     bool stoppingStream = false;
     bool closeWhenStopped = false;
     bool finalizeAfterStop = false;
@@ -3322,6 +3485,12 @@ BrpTuWindow::~BrpTuWindow() = default;
 
 void BrpTuWindow::closeEvent(QCloseEvent* event)
 {
+    if (impl_->bbPrBusy) {
+        impl_->closeWhenStopped = true;
+        impl_->endSession(QStringLiteral("Окно закрыто во время импульса ББ ПР."), RunVerdict::Aborted);
+        event->ignore();
+        return;
+    }
     if (impl_->manualIsdBusy || impl_->preparingIsd) {
         // A command may still be active. Closing is allowed only after its
         // worker has returned both relays to OFF or reported a fault.
@@ -3334,7 +3503,8 @@ void BrpTuWindow::closeEvent(QCloseEvent* event)
         return;
     }
     if (impl_->currentStage >= 0 || impl_->bridge) {
-        impl_->endSession(QStringLiteral("Окно закрыто во время испытания или сбора."), RunVerdict::Aborted);
+        impl_->endSession(QStringLiteral("Окно закрыто во время испытания или сбора."),
+                          RunVerdict::Aborted, impl_->equipmentFaultPaused);
         if (impl_->stoppingStream || impl_->powerWatcher) {
             impl_->closeWhenStopped = true;
             event->ignore();

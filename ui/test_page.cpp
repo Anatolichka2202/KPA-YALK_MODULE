@@ -524,10 +524,12 @@ void TestPage::setProgress(const QString& detail, bool pointCanStart, bool canFo
     if (!canForceOk) impl_->skipButton->hide();
 }
 
-void TestPage::setRetryAvailable(bool available)
+void TestPage::setRetryAvailable(bool available, bool allowContinue)
 {
+    impl_->retry->setText(allowContinue ? QStringLiteral("Повторить пункт")
+                                      : QStringLiteral("Проверить стенд и повторить"));
     impl_->retry->setVisible(available);
-    impl_->proceed->setVisible(available);
+    impl_->proceed->setVisible(available && allowContinue);
 }
 
 void TestPage::setBbPrSignalAvailable(bool available)

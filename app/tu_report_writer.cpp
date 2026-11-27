@@ -70,6 +70,11 @@ QString reportDirectory()
     return path;
 }
 
+QString pendingPowerOffPath()
+{
+    return QDir(reportDirectory()).filePath(QStringLiteral("brp-pending-power-off.json"));
+}
+
 
 QString number(double value, int precision = 3)
 {
@@ -249,6 +254,48 @@ QString writeTuCheckpoint(const tu::ScenarioRunResult& result)
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
         throw std::runtime_error(QStringLiteral("Не удалось сохранить прогон: %1").arg(path).toUtf8().toStdString());
     return path;
+}
+
+void rememberPendingPowerOff(const tu::hardware::AkipConfig& supply)
+{
+    const auto bytes = QJsonDocument(QJsonObject{
+        {QStringLiteral("schema"), 1},
+        {QStringLiteral("port"), text(supply.portName)},
+        {QStringLiteral("model"), text(supply.expectedIdentity)},
+        {QStringLiteral("serial"), text(supply.expectedSerial)}
+    }).toJson(QJsonDocument::Compact);
+    QSaveFile file(pendingPowerOffPath());
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+        throw std::runtime_error("Не удалось сохранить обязательство отключить АКИП.");
+}
+
+std::optional<tu::hardware::AkipConfig> readPendingPowerOff()
+{
+    QFile file(pendingPowerOffPath());
+    if (!file.exists()) return std::nullopt;
+    if (!file.open(QIODevice::ReadOnly))
+        throw std::runtime_error("Не удалось прочитать состояние питания предыдущего прогона.");
+    const auto data = QJsonDocument::fromJson(file.readAll()).object();
+    tu::hardware::AkipConfig supply;
+    supply.portName = data.value(QStringLiteral("port")).toString().toStdString();
+    supply.expectedIdentity = data.value(QStringLiteral("model")).toString().toStdString();
+    supply.expectedSerial = data.value(QStringLiteral("serial")).toString().toStdString();
+    if (data.value(QStringLiteral("schema")).toInt() != 1 || supply.portName.empty()
+        || supply.expectedIdentity.empty())
+        throw std::runtime_error("Повреждено сохранённое состояние питания предыдущего прогона.");
+    return supply;
+}
+
+void clearPendingPowerOff()
+{
+    QFile file(pendingPowerOffPath());
+    if (file.exists() && !file.remove())
+        throw std::runtime_error("Не удалось снять отметку о неподтверждённом OFF АКИП.");
+}
+
+QString brpPowerLockPath()
+{
+    return QDir(reportDirectory()).filePath(QStringLiteral("brp-power.lock"));
 }
 
 QFileInfoList listTuCheckpoints()

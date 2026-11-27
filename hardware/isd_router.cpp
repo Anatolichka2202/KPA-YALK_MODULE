@@ -447,6 +447,29 @@ void IsdRouter::setSwitch(unsigned type, unsigned channel, bool enabled)
     }
 }
 
+bool IsdRouter::pulseSwitch(unsigned type, unsigned channel, unsigned milliseconds,
+                            const std::atomic_bool& cancelled)
+{
+    const std::lock_guard<std::recursive_mutex> lock(impl_->requestMutex);
+    if (cancelled.load()) return false;
+
+    std::exception_ptr onError;
+    try {
+        setSwitch(type, channel, true);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+        while (!cancelled.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_until(std::min(deadline, std::chrono::steady_clock::now()
+                                                  + std::chrono::milliseconds(20)));
+    } catch (...) {
+        onError = std::current_exception();
+    }
+    // ON мог сработать при потере ответа. В любом случае требуется
+    // подтверждённый адресный OFF, включая отмену импульса.
+    setSwitch(type, channel, false);
+    if (onError) std::rethrow_exception(onError);
+    return true;
+}
+
 void IsdRouter::setAnalog(unsigned channel, unsigned value, bool enabled)
 {
     const std::lock_guard<std::recursive_mutex> lock(impl_->requestMutex);
