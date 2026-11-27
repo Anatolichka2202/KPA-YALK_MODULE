@@ -7,6 +7,8 @@
 
 namespace tu::hardware {
 
+bool matchesAkipIdentity(const std::string& identity, const AkipConfig& config);
+
 struct PowerState {
     double measuredVoltageV = 0.0;
     double measuredCurrentA = 0.0;

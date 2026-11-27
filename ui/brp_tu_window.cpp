@@ -124,6 +124,58 @@ QString canonicalComPort(QString port)
     return port;
 }
 
+tu::hardware::AkipConfig akipDevice(const YAML::Node& node)
+{
+    tu::hardware::AkipConfig config;
+    config.portName = canonicalComPort(QString::fromStdString(node["port"].as<std::string>(""))).toStdString();
+    config.expectedIdentity = node["expected_idn"].as<std::string>();
+    config.expectedSerial = node["serial"].as<std::string>("");
+    return config;
+}
+
+YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485)
+{
+    auto resolved = YAML::Clone(profile);
+    const auto excluded = canonicalComPort(rs485);
+    QStringList candidates;
+    QStringList preferred;
+    for (const char* key : {"akip", "stimulus_akip"}) {
+        auto device = resolved[key];
+        if (!device.IsMap()) continue;
+        const auto config = akipDevice(device);
+        if (config.expectedSerial.empty()) continue;
+        preferred << QString::fromStdString(config.portName);
+        device["port"] = ""; // COM-подсказка не подтверждает, что на порту нужный прибор.
+    }
+    for (const auto& port : QSerialPortInfo::availablePorts()) {
+        const auto name = port.portName();
+        if (name.compare(excluded, Qt::CaseInsensitive) == 0) continue;
+        if (preferred.contains(name, Qt::CaseInsensitive))
+            candidates.prepend(name);
+        else if (port.hasVendorIdentifier() && port.hasProductIdentifier()
+                 && port.vendorIdentifier() == 0x1A86 && port.productIdentifier() == 0x7523)
+            candidates.append(name);
+    }
+    for (const auto& port : candidates) {
+        tu::hardware::AkipConfig config;
+        config.portName = port.toStdString();
+        config.timeoutMilliseconds = 350;
+        try {
+            const auto identity = tu::hardware::Akip1160(config).probe();
+            for (const char* key : {"akip", "stimulus_akip"}) {
+                auto device = resolved[key];
+                if (!device.IsMap()) continue;
+                const auto expected = akipDevice(device);
+                if (!expected.expectedSerial.empty() && tu::hardware::matchesAkipIdentity(identity, expected))
+                    device["port"] = port.toStdString();
+            }
+        } catch (const std::exception&) {
+            // У остальных USB-COM может не быть ответа SCPI.
+        }
+    }
+    return resolved;
+}
+
 void verifyStimulusSupplyOff(const YAML::Node& profile, const QString& rs485)
 {
     const auto stimulus = profile["stimulus_akip"];
@@ -134,11 +186,13 @@ void verifyStimulusSupplyOff(const YAML::Node& profile, const QString& rs485)
     const auto port = portFor(stimulus);
     const auto mainPort = portFor(profile["akip"]);
     const auto identity = stimulus["expected_idn"].as<std::string>();
+    if (port.isEmpty() && !stimulus["serial"].as<std::string>("").empty())
+        throw std::runtime_error("Активный АКИП не найден по модели и серийному номеру.");
     if (port.isEmpty() || identity.empty() || port.compare(mainPort, Qt::CaseInsensitive) == 0
         || port.compare(canonicalComPort(rs485), Qt::CaseInsensitive) == 0)
         throw std::runtime_error("Для активного АКИП требуется отдельный COM-порт и модель прибора.");
 
-    tu::hardware::Akip1160 supply({port.toStdString(), 115200, 1200, identity});
+    tu::hardware::Akip1160 supply(akipDevice(stimulus));
     supply.probe();
     const auto state = supply.readState();
     if (state.outputEnabled)
@@ -152,11 +206,12 @@ void verifyStimulusSupplyOff(const YAML::Node& profile, const QString& rs485)
         throw std::runtime_error("Активный АКИП: прочитанные OVP/OCP расходятся с профилем стенда.");
 }
 
-IsdPreparation prepareIsd(const QDir& root, const QString& host)
+IsdPreparation prepareIsd(const QDir& root, const QString& host, const QString& rs485,
+                          const YAML::Node& discovered)
 {
     try {
-        const auto profile = loadStand(root);
-        verifyStimulusSupplyOff(profile, QString::fromStdString(profile["rs485"]["port"].as<std::string>("")));
+        const auto profile = discovered.IsMap() ? discovered : discoverPowerPorts(loadStand(root), rs485);
+        verifyStimulusSupplyOff(profile, rs485);
         const auto baseline = profile["isd_baseline"];
         tu::hardware::IsdRouter isd({host.toStdString()});
         return {isd.prepareYagr(baseline["type2_last"].as<unsigned>(),
@@ -285,7 +340,11 @@ std::vector<uint16_t> readYasmFixture(const QString& path)
     return words;
 }
 
-using Readiness = std::array<QString, 4>;
+struct Readiness {
+    std::array<QString, 4> errors;
+    YAML::Node profile;
+    QString supplyDetail;
+};
 
 struct BrpPowerProfile {
     tu::hardware::AkipConfig device;
@@ -300,11 +359,12 @@ BrpPowerProfile loadPowerProfile(const YAML::Node& stand, const QString& rs485)
     const auto power = stand["akip"];
     BrpPowerProfile profile{};
     const auto port = canonicalComPort(QString::fromStdString(power["port"].as<std::string>("")));
+    if (port.isEmpty() && !power["serial"].as<std::string>("").empty())
+        throw std::runtime_error("Основной АКИП не найден по модели и серийному номеру.");
     if (port.isEmpty()) throw std::runtime_error("Укажите COM-порт АКИП в профиле БРП.");
     if (canonicalComPort(rs485).compare(port, Qt::CaseInsensitive) == 0)
         throw std::runtime_error("АКИП и RS-485 требуют разных COM-портов.");
-    profile.device.portName = port.toStdString();
-    profile.device.expectedIdentity = power["expected_idn"].as<std::string>();
+    profile.device = akipDevice(power);
     if (profile.device.expectedIdentity.empty()) throw std::runtime_error("В профиле АКИП отсутствует модель прибора.");
     profile.external = power["external"].as<bool>(false);
     // Внешнее питание проверяем по фактическому выходу. Программа не владеет
@@ -390,11 +450,10 @@ struct PowerTelemetry {
     std::array<QString, 2> errors;
 };
 
-PowerTelemetry readPowerTelemetry(const QDir& root, const QString& rs485)
+PowerTelemetry readPowerTelemetry(const YAML::Node& profile, const QString& rs485)
 {
     PowerTelemetry sample;
     try {
-        const auto profile = loadStand(root);
         const std::array devices{profile["akip"], profile["stimulus_akip"]};
         QString mainPort;
         for (std::size_t index = 0; index < devices.size(); ++index) {
@@ -406,9 +465,7 @@ PowerTelemetry readPowerTelemetry(const QDir& root, const QString& rs485)
                     || (index == 1 && port.compare(mainPort, Qt::CaseInsensitive) == 0))
                     throw std::runtime_error("Нужен отдельный COM-порт");
                 if (index == 0) mainPort = port;
-                tu::hardware::AkipConfig config;
-                config.portName = port.toStdString();
-                config.expectedIdentity = devices[index]["expected_idn"].as<std::string>();
+                auto config = akipDevice(devices[index]);
                 config.timeoutMilliseconds = 350;
                 tu::hardware::Akip1160 supply(config);
                 supply.probe();
@@ -431,33 +488,39 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         tu::hardware::IsdRouter router({host.toStdString()});
         router.probe();
     } catch (const std::exception& exception) {
-        result[0] = QString::fromUtf8(exception.what());
+        result.errors[0] = QString::fromUtf8(exception.what());
     }
     try {
         tu::hardware::readV7Voltage(loadV7(root));
     } catch (const std::exception& exception) {
-        result[1] = QString::fromUtf8(exception.what());
+        result.errors[1] = QString::fromUtf8(exception.what());
     }
     try {
-        const auto power = loadPowerProfile(profile, rs485);
+        result.profile = discoverPowerPorts(profile, rs485);
+        const auto power = loadPowerProfile(result.profile, rs485);
         tu::hardware::Akip1160 supply(power.device);
         supply.probe();
-        verifyStimulusSupplyOff(profile, rs485);
+        verifyStimulusSupplyOff(result.profile, rs485);
         if (unconfirmedDevice) {
             tu::hardware::Akip1160 previous(*unconfirmedDevice);
             previous.probe();
             if (previous.readState().outputEnabled)
                 throw std::runtime_error("После сбоя выход АКИП всё ещё включён. Отключите его и повторите проверку стенда.");
         }
+        result.supplyDetail = QStringLiteral("АКИП основной · %1").arg(QString::fromStdString(power.device.portName));
+        const YAML::Node stimulus = result.profile["stimulus_akip"];
+        if (stimulus && stimulus["enabled"].as<bool>(true))
+            result.supplyDetail += QStringLiteral("\nАКИП активный · %1")
+                .arg(QString::fromStdString(stimulus["port"].as<std::string>()));
     } catch (const std::exception& exception) {
-        result[2] = QString::fromUtf8(exception.what());
+        result.errors[2] = QString::fromUtf8(exception.what());
     }
     try {
         auto adc = createE2010SampleSource(profile["e2010"].as<std::map<std::string, std::string>>());
         if (!adc->open()) throw std::runtime_error("АЦП не открылся по профилю стенда.");
         adc->close();
     } catch (const std::exception& exception) {
-        result[3] = QString::fromUtf8(exception.what());
+        result.errors[3] = QString::fromUtf8(exception.what());
     }
     return result;
 }
@@ -1437,7 +1500,15 @@ struct BrpTuWindow::Impl {
             probing = false;
             updateCaptureControls();
         });
-        watcher->setFuture(QtConcurrent::run(readPowerTelemetry, root, selectedPort()));
+        watcher->setFuture(QtConcurrent::run([root = root, rs485 = selectedPort()] {
+            try {
+                return readPowerTelemetry(discoverPowerPorts(loadStand(root), rs485), rs485);
+            } catch (const std::exception& error) {
+                PowerTelemetry sample;
+                sample.errors.fill(QString::fromUtf8(error.what()));
+                return sample;
+            }
+        }));
     }
 
     void readManualMeter()
@@ -1569,6 +1640,7 @@ struct BrpTuWindow::Impl {
         // посылаются после проверки интерфейса в самом испытании.
         YAML::Node profile;
         try {
+            discoveredStand = YAML::Node{};
             profile = loadStand(root);
             scenarioIsdHost = QString::fromStdString(profile["isd"]["host"].as<std::string>()).trimmed();
             if (scenarioIsdHost.isEmpty()) throw std::runtime_error("В профиле отсутствует адрес ИСД.");
@@ -1584,11 +1656,15 @@ struct BrpTuWindow::Impl {
             const auto result = watcher->result();
             watcher->deleteLater();
             probing = false;
-            if (!result[0].isEmpty()) invalidateIsdPreparation();
-            if (result[2].isEmpty()) unconfirmedPowerDevice.reset();
+            if (!result.errors[0].isEmpty()) invalidateIsdPreparation();
+            if (result.errors[2].isEmpty()) {
+                unconfirmedPowerDevice.reset();
+                discoveredStand = result.profile;
+            }
             const std::array codes{isd, meter, supply, adc};
             for (std::size_t i = 0; i < codes.size(); ++i)
-                page->flow()->setEquipmentStatus(codes[i], result[i].isEmpty(), result[i]);
+                page->flow()->setEquipmentStatus(codes[i], result.errors[i].isEmpty(),
+                    i == 2 && result.errors[i].isEmpty() ? result.supplyDetail : result.errors[i]);
             updateCaptureControls();
         });
         watcher->setFuture(QtConcurrent::run([host, root = root, profile, rs485 = flow->rs485Port(),
@@ -1603,7 +1679,9 @@ struct BrpTuWindow::Impl {
             || powerTelemetryWatcher || preparingIsd || manualIsdBusy || bbPrBusy || probing || meterBusy) return;
         if (!simulation) {
             try {
-                runPowerProfile = loadPowerProfile(loadStand(root), page->flow()->rs485Port());
+                if (!discoveredStand.IsMap())
+                    throw std::runtime_error("Сначала выполните обнаружение оборудования.");
+                runPowerProfile = loadPowerProfile(discoveredStand, page->flow()->rs485Port());
             } catch (const std::exception& error) {
                 page->flow()->setEquipmentStatus(QStringLiteral("АКИП"), false, QString::fromUtf8(error.what()));
                 return;
@@ -1784,7 +1862,7 @@ struct BrpTuWindow::Impl {
             if (session == interfaceSessionId && currentStage >= 0)
                 page->appendPowerSample(sample.values[0], sample.values[1], sample.errors[0], sample.errors[1]);
         });
-        watcher->setFuture(QtConcurrent::run(readPowerTelemetry, root, page->flow()->rs485Port()));
+        watcher->setFuture(QtConcurrent::run(readPowerTelemetry, discoveredStand, page->flow()->rs485Port()));
     }
 
     bool recordOperatorDecision(const char* action, const QString& message)
@@ -2105,7 +2183,8 @@ struct BrpTuWindow::Impl {
                 completeStage(confirmed ? RunVerdict::Ok : RunVerdict::Error, message);
             updateCaptureControls();
         });
-        watcher->setFuture(QtConcurrent::run(prepareIsd, root, host));
+        watcher->setFuture(QtConcurrent::run(prepareIsd, root, host, selectedPort(),
+            currentStage >= 0 ? discoveredStand : YAML::Node{}));
     }
 
     void displayCheck(int index)
@@ -3134,6 +3213,7 @@ struct BrpTuWindow::Impl {
     bool forcedOkActive = false;
     QString stageProgress;
     QString scenarioIsdHost;
+    YAML::Node discoveredStand;
     MetadataService metadata;
     QHash<QString, QString> monitorNames, activeMonitorNames;
     AddressSetModel profiles;

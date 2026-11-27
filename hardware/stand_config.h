@@ -17,6 +17,7 @@ struct AkipConfig {
     double currentSetpointToleranceA = 0.002;
     unsigned outputConfirmAttempts = 4;
     unsigned outputConfirmSettleMilliseconds = 150;
+    std::string expectedSerial;
 };
 
 struct IsdConfig {

@@ -153,6 +153,14 @@ Akip1160::Akip1160(AkipConfig config)
 
 Akip1160::~Akip1160() = default;
 
+bool matchesAkipIdentity(const std::string& identity, const AkipConfig& config)
+{
+    const auto fields = QByteArray::fromStdString(identity).split(',');
+    return fields.size() >= 3
+        && fields[1].trimmed().toUpper() == QByteArray::fromStdString(config.expectedIdentity).toUpper()
+        && fields[2].trimmed().toStdString() == config.expectedSerial;
+}
+
 std::string Akip1160::probe() const
 {
     const std::string identity = serial_->identity();
@@ -161,6 +169,8 @@ std::string Akip1160::probe() const
         throw std::runtime_error("На " + config_.portName
             + " идентифицирован не ожидаемый АКИП-1160/6: " + identity);
     }
+    if (!config_.expectedSerial.empty() && !matchesAkipIdentity(identity, config_))
+        throw std::runtime_error("Серийный номер АКИП не совпадает с профилем на " + config_.portName);
     return identity;
 }
 

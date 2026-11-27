@@ -1,5 +1,6 @@
 #include "brp_tu_window.h"
 #include "hardware/isd_router.h"
+#include "hardware/akip1160.h"
 
 #include <QApplication>
 #include <QAction>
@@ -58,6 +59,12 @@ bool waitUntil(Predicate condition, int timeout = 8000)
 
 void testIsdPreparation()
 {
+    tu::hardware::AkipConfig supply;
+    supply.expectedSerial = "10001";
+    require(tu::hardware::matchesAkipIdentity("Vendor,AKIP-1160/6,10001,FV:V5.1", supply)
+        && !tu::hardware::matchesAkipIdentity("Vendor,AKIP-1160/6,10002,FV:V5.1", supply)
+        && !tu::hardware::matchesAkipIdentity("Vendor,AKIP-1160/5,10001,FV:V5.1", supply),
+        "equipment discovery confused two supplies or models");
     QTcpServer server;
     require(server.listen(QHostAddress::LocalHost, 0), "loopback ISD could not start");
     QStringList paths;

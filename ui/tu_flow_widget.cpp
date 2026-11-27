@@ -271,7 +271,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     scenarioState_->setObjectName(QStringLiteral("tuScenarioState"));
     serialLayout->addWidget(scenarioState_);
     scenarioState_->hide();
-    check_ = new QPushButton(QStringLiteral("Проверить стенд"), serialCard);
+    check_ = new QPushButton(QStringLiteral("Обнаружить оборудование"), serialCard);
     check_->setObjectName(QStringLiteral("primary"));
     check_->setProperty("tuStandAction", true);
     check_->setMinimumWidth(190);
@@ -549,14 +549,14 @@ void TuFlowWidget::beginStandCheck(const QString& serial,
     for (const auto& code : requiredEquipment_) equipmentState_[code] = -1;
 
     serialTitle_->setText(QStringLiteral("БРП SN %1").arg(activeSerial_));
-    readinessState_->setText(QStringLiteral("ПРОВЕРКА СТЕНДА…"));
+    readinessState_->setText(QStringLiteral("ОБНАРУЖЕНИЕ ОБОРУДОВАНИЯ…"));
     readinessState_->setStyleSheet(QStringLiteral("color:#58a5ff;"));
     failureDetail_->hide();
     start_->hide();
     retry_->hide();
     back_->hide();
     pages_->setCurrentWidget(readinessPage_);
-    if (requiredEquipment_.isEmpty()) showReady();
+    updateReadiness();
 }
 
 void TuFlowWidget::setEquipmentStatus(const QString& code, bool ready, const QString& detail)
@@ -599,6 +599,7 @@ void TuFlowWidget::updateReadiness()
 {
     bool pending = false;
     QStringList failures;
+    QStringList status;
     for (const auto& code : requiredEquipment_) {
         const int state = equipmentState_.value(code, -1);
         if (state < 0) pending = true;
@@ -606,11 +607,19 @@ void TuFlowWidget::updateReadiness()
             const QString detail = equipmentDetail_.value(code).trimmed();
             failures << (detail.isEmpty() ? code : QStringLiteral("%1: %2").arg(code, detail));
         }
+        if (state == 1) {
+            const auto details = equipmentDetail_.value(code).trimmed();
+            status << (details.isEmpty() ? QStringLiteral("%1 · готово").arg(code) : details);
+        } else if (state < 0) {
+            status << QStringLiteral("%1 · ожидание").arg(code);
+        }
     }
     if (!failures.isEmpty()) {
         showNotReady(failures.join(QLatin1Char('\n')));
         return;
     }
+    failureDetail_->setText(status.join(QLatin1Char('\n')));
+    failureDetail_->setVisible(!status.isEmpty());
     if (!pending) showReady();
 }
 
@@ -621,7 +630,6 @@ void TuFlowWidget::showReady()
     isNotReady_ = false;
     readinessState_->setText(QStringLiteral("СТЕНД ГОТОВ"));
     readinessState_->setStyleSheet(QStringLiteral("color:#35cf79;"));
-    failureDetail_->hide();
     retry_->hide();
     back_->hide();
     start_->show();

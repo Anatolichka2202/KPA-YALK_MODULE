@@ -412,6 +412,7 @@ struct TestPage::Impl {
            *stageHeading = nullptr, *referenceBefore = nullptr, *referenceAfter = nullptr, *maximumError = nullptr;
     QVBoxLayout* tuRequirementLayout = nullptr;
     QVector<TuRequirementRow> tuRows;
+    QVector<QLabel*> tuGroups;
     HistoryPlot* plot = nullptr;
     HistoryPlot *powerVoltage = nullptr, *powerCurrent = nullptr;
     QLabel* powerDetail = nullptr;
@@ -435,12 +436,30 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
 {
     for (const auto& row : std::as_const(impl_->tuRows)) delete row.frame;
     impl_->tuRows.clear();
+    for (auto* title : std::as_const(impl_->tuGroups)) delete title;
+    impl_->tuGroups.clear();
     impl_->activeStage = -1;
     const auto serial = QString::fromStdString(result.objectSerial);
     impl_->runTitle->setText(QStringLiteral("БРП SN %1").arg(serial));
     impl_->runSubtitle->setText(QString::fromStdString(result.scenarioTitle));
     impl_->tuSerial->setText(QStringLiteral("БРП · %1").arg(serial));
+    QString activeGroup;
     for (const auto& step : result.steps) {
+        QString group;
+        const auto key = QString::fromStdString(step.nodeId);
+        if (key.startsWith(QStringLiteral("row_")))
+            group = QStringLiteral("ЯГР · напряжение и погрешность");
+        else if (key.startsWith(QStringLiteral("bit_")))
+            group = QStringLiteral("ЯГР · состояния входов");
+        else
+            group = QStringLiteral("Интерфейс и подготовка");
+        if (group != activeGroup) {
+            activeGroup = group;
+            auto* label = caption(group, impl_->tuSidebar);
+            label->setWordWrap(true);
+            impl_->tuGroups.push_back(label);
+            impl_->tuRequirementLayout->addWidget(label);
+        }
         impl_->addTuRequirement(QString::fromStdString(step.nodeId), QString::fromStdString(step.tuRequirement),
                                 QString::fromStdString(step.title));
     }
