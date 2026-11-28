@@ -256,34 +256,51 @@ QString writeTuCheckpoint(const tu::ScenarioRunResult& result)
     return path;
 }
 
-void rememberPendingPowerOff(const tu::hardware::AkipConfig& supply)
+void rememberPendingPowerOff(const tu::hardware::AkipConfig& supply, std::optional<PendingIsdRoute> route)
 {
-    const auto bytes = QJsonDocument(QJsonObject{
-        {QStringLiteral("schema"), 1},
+    QJsonObject data{
+        {QStringLiteral("schema"), route ? 2 : 1},
         {QStringLiteral("port"), text(supply.portName)},
         {QStringLiteral("model"), text(supply.expectedIdentity)},
         {QStringLiteral("serial"), text(supply.expectedSerial)}
-    }).toJson(QJsonDocument::Compact);
+    };
+    if (route) {
+        data.insert(QStringLiteral("isd_host"), route->host);
+        data.insert(QStringLiteral("isd_signal"), static_cast<int>(route->signalRelay));
+        data.insert(QStringLiteral("isd_return"), static_cast<int>(route->returnRelay));
+    }
+    const auto bytes = QJsonDocument(data).toJson(QJsonDocument::Compact);
     QSaveFile file(pendingPowerOffPath());
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
         throw std::runtime_error("Не удалось сохранить обязательство отключить АКИП.");
 }
 
-std::optional<tu::hardware::AkipConfig> readPendingPowerOff()
+std::optional<PendingPowerOff> readPendingPowerOff()
 {
     QFile file(pendingPowerOffPath());
     if (!file.exists()) return std::nullopt;
     if (!file.open(QIODevice::ReadOnly))
         throw std::runtime_error("Не удалось прочитать состояние питания предыдущего прогона.");
     const auto data = QJsonDocument::fromJson(file.readAll()).object();
-    tu::hardware::AkipConfig supply;
+    PendingPowerOff pending;
+    auto& supply = pending.supply;
     supply.portName = data.value(QStringLiteral("port")).toString().toStdString();
     supply.expectedIdentity = data.value(QStringLiteral("model")).toString().toStdString();
     supply.expectedSerial = data.value(QStringLiteral("serial")).toString().toStdString();
-    if (data.value(QStringLiteral("schema")).toInt() != 1 || supply.portName.empty()
+    const auto schema = data.value(QStringLiteral("schema")).toInt();
+    if ((schema != 1 && schema != 2) || supply.portName.empty()
         || supply.expectedIdentity.empty())
         throw std::runtime_error("Повреждено сохранённое состояние питания предыдущего прогона.");
-    return supply;
+    if (schema == 2) {
+        const auto signal = data.value(QStringLiteral("isd_signal")).toInt();
+        const auto returnRelay = data.value(QStringLiteral("isd_return")).toInt();
+        const auto host = data.value(QStringLiteral("isd_host")).toString();
+        if (host.isEmpty() || signal < 1 || signal > 48 || returnRelay < 1 || returnRelay > 48
+            || signal == returnRelay)
+            throw std::runtime_error("Повреждена сохранённая коммутация ИСД предыдущего прогона.");
+        pending.route = PendingIsdRoute{host, static_cast<unsigned>(signal), static_cast<unsigned>(returnRelay)};
+    }
+    return pending;
 }
 
 void clearPendingPowerOff()

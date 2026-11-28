@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <set>
 #include <stdexcept>
 
@@ -17,6 +18,35 @@ uint8_t counterByte(unsigned value, bool high)
 }
 
 } // namespace
+
+void executeAnalogPoint(const AnalogPointIo& io, const std::atomic_bool& cancelled)
+{
+    if (cancelled.load()) return;
+    io.rememberOff();
+    std::exception_ptr failure;
+    try {
+        io.armSupply();
+        if (!cancelled.load()) io.returnRelay(true);
+        if (!cancelled.load()) io.signalRelay(true);
+        if (!cancelled.load()) io.output(true);
+        if (!cancelled.load()) io.measure();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+
+    // Без подтверждения OFF нельзя размыкать реле под напряжением.
+    io.output(false);
+    std::exception_ptr relayFailure;
+    try {
+        io.signalRelay(false);
+    } catch (...) {
+        relayFailure = std::current_exception();
+    }
+    io.returnRelay(false);
+    if (relayFailure) std::rethrow_exception(relayFailure);
+    io.confirmCleanup();
+    if (failure) std::rethrow_exception(failure);
+}
 
 std::vector<uint8_t> counterBytes(unsigned& next, unsigned count)
 {
@@ -171,8 +201,19 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
         check.voltagePointRequirement = node["voltage_point_tu"].as<std::string>("");
         check.cell = node["cell"].as<std::string>();
         check.note = node["note"].as<std::string>("");
+        check.automaticVoltage = node["automatic_voltage"].as<bool>(false);
+        check.unverifiedConversion = node["unverified_conversion"].as<bool>(false);
         if (node["addresses"]) check.addresses = node["addresses"].as<std::vector<std::string>>();
         check.bits = node["bits"].as<unsigned>(10);
+        if (const auto instructions = node["state_instructions"]) {
+            if (check.bits != 1 || !instructions.IsSequence() || instructions.size() != 2)
+                throw std::runtime_error("Для указаний по состояниям требуются два значения и однобитный вход.");
+            for (unsigned bit = 0; bit < 2; ++bit) {
+                check.stateInstructions[bit] = instructions[bit].as<std::string>();
+                if (check.stateInstructions[bit].empty())
+                    throw std::runtime_error("Пустое указание по состоянию однобитного входа.");
+            }
+        }
         if (node["channel_names"])
             check.channelNames = node["channel_names"].as<std::vector<std::string>>();
         const auto fieldShift = node["shift"].as<unsigned>(1);
@@ -239,6 +280,9 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
                 check.relayRoutes.push_back(mapped);
             }
         }
+        if (check.automaticVoltage && (!check.scale || check.pointTargets.empty()
+            || check.relayRoutes.empty() || check.unverifiedConversion))
+            throw std::runtime_error("Для автоматического воздействия нужны подтверждённая шкала, точки и реле.");
         std::set<std::string> addresses;
         for (const auto& address : check.addresses) {
             const auto layout = orbita::m16GroupChannel(address);

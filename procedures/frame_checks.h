@@ -4,6 +4,8 @@
 
 #include <cstdint>
 #include <array>
+#include <atomic>
+#include <functional>
 #include <deque>
 #include <optional>
 #include <string>
@@ -92,6 +94,18 @@ struct YagrRelayRoute {
     unsigned returnRelay;
 };
 
+struct AnalogPointIo {
+    std::function<void()> rememberOff;
+    std::function<void()> armSupply;
+    std::function<void(bool)> returnRelay;
+    std::function<void(bool)> signalRelay;
+    std::function<void(bool)> output;
+    std::function<void()> measure;
+    std::function<void()> confirmCleanup;
+};
+
+void executeAnalogPoint(const AnalogPointIo& io, const std::atomic_bool& cancelled);
+
 struct FrameCheck {
     int number;
     std::string title;
@@ -101,6 +115,9 @@ struct FrameCheck {
     std::vector<std::string> addresses;
     std::vector<std::string> channelNames;
     std::vector<YagrRelayRoute> relayRoutes;
+    std::array<std::string, 2> stateInstructions;
+    bool automaticVoltage = false;
+    bool unverifiedConversion = false;
     std::vector<orbita::M16GroupChannel> layouts;
     std::vector<unsigned> shifts;
     unsigned bits;

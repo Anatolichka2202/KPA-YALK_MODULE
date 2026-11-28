@@ -16,8 +16,20 @@ QJsonObject readTuCheckpoint(const QString& path);
 
 // Маркер пишется до управления выходом, переживает остановку процесса
 // и удаляется после подтверждения OFF.
-void rememberPendingPowerOff(const tu::hardware::AkipConfig& supply);
-std::optional<tu::hardware::AkipConfig> readPendingPowerOff();
+struct PendingIsdRoute {
+    QString host;
+    unsigned signalRelay;
+    unsigned returnRelay;
+};
+
+struct PendingPowerOff {
+    tu::hardware::AkipConfig supply;
+    std::optional<PendingIsdRoute> route;
+};
+
+void rememberPendingPowerOff(const tu::hardware::AkipConfig& supply,
+                             std::optional<PendingIsdRoute> route = std::nullopt);
+std::optional<PendingPowerOff> readPendingPowerOff();
 void clearPendingPowerOff();
 QString brpPowerLockPath();
 

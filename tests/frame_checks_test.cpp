@@ -29,11 +29,64 @@ std::vector<uint16_t> groupWordsAt(std::size_t index)
         words[word] = simulatedWord(index * groupWords + word);
     return words;
 }
+
+void testAutomaticVoltage()
+{
+    std::vector<std::string> calls;
+    std::atomic_bool cancelled{false};
+    bool measurementFailure = false, offFailure = false, cancelDuringMeasurement = false;
+    const AnalogPointIo io{
+        [&] { calls.emplace_back("remember"); },
+        [&] { calls.emplace_back("arm"); },
+        [&](bool on) { calls.emplace_back(on ? "return on" : "return off"); },
+        [&](bool on) { calls.emplace_back(on ? "signal on" : "signal off"); },
+        [&](bool on) {
+            calls.emplace_back(on ? "supply on" : "supply off");
+            if (!on && offFailure) throw std::runtime_error("OFF timeout");
+        },
+        [&] {
+            calls.emplace_back("measure");
+            if (cancelDuringMeasurement) cancelled.store(true);
+            if (measurementFailure) throw std::runtime_error("no samples");
+        },
+        [&] { calls.emplace_back("release"); }
+    };
+    const std::vector<std::string> expected{"remember", "arm", "return on", "signal on",
+        "supply on", "measure", "supply off", "signal off", "return off", "release"};
+    executeAnalogPoint(io, cancelled);
+    require(calls == expected, "voltage point must energize only a complete relay path and clean up");
+    calls.clear();
+    cancelDuringMeasurement = true;
+    executeAnalogPoint(io, cancelled);
+    require(calls == expected, "cancellation must still confirm OFF");
+    calls.clear();
+    executeAnalogPoint(io, cancelled);
+    require(calls.empty(), "pre-cancelled point touched the hardware");
+
+    cancelDuringMeasurement = false;
+    cancelled.store(false);
+    measurementFailure = true;
+    const auto runFault = [&] {
+        try {
+            executeAnalogPoint(io, cancelled);
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what());
+        }
+        return std::string{};
+    };
+    require(runFault() == "no samples" && calls == expected,
+        "point lost its measurement error or left the output enabled");
+    calls.clear();
+    offFailure = true;
+    require(runFault() == "OFF timeout" && calls.size() == 7 && calls.back() == "supply off",
+        "failed OFF must preserve the pending marker and leave relay state untouched");
+}
 }
 
 int main(int argc, char** argv)
 {
     try {
+        testAutomaticVoltage();
         require(argc == 2, "missing checks config");
         std::ifstream file(argv[1], std::ios::binary);
         require(file.good(), "cannot open checks config");
@@ -49,6 +102,11 @@ int main(int argc, char** argv)
             require(found != checks.end(), "required row is missing");
             return *found;
         };
+        require(byNumber(1).unverifiedConversion && !byNumber(1).automaticVoltage
+            && byNumber(3).automaticVoltage && byNumber(4).automaticVoltage && byNumber(5).automaticVoltage,
+            "automatic voltage was enabled for an unverified transfer characteristic");
+        require(!byNumber(10).stateInstructions[0].empty() && !byNumber(10).stateInstructions[1].empty(),
+            "dry contact method has no instructions for both states");
 
         require(shouldObserveCounter(false, false, false),
                 "real RS485 mode must decode M16 returned counter (not simulation-only)");

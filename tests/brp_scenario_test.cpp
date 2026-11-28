@@ -871,12 +871,19 @@ void testHistoryAfterCrash()
     require(child.waitForFinished() && child.exitStatus() == QProcess::CrashExit,
             "checkpoint fixture did not terminate abruptly");
     const auto pending = readPendingPowerOff();
-    require(pending && pending->portName == "COM90" && pending->expectedSerial == "TEST-AKIP",
+    require(pending && pending->supply.portName == "COM90" && pending->supply.expectedSerial == "TEST-AKIP"
+            && !pending->route,
             "unfinished power action did not survive application crash");
     {
         QLockFile lock(brpPowerLockPath());
         lock.setStaleLockTime(0);
         require(lock.tryLock(), "crashed process permanently locked stand recovery");
+        rememberPendingPowerOff(pending->supply, PendingIsdRoute{QStringLiteral("127.0.0.1"), 9, 13});
+        const auto analogPending = readPendingPowerOff();
+        require(analogPending && analogPending->supply.expectedSerial == "TEST-AKIP"
+                && analogPending->route && analogPending->route->host == QStringLiteral("127.0.0.1")
+                && analogPending->route->signalRelay == 9 && analogPending->route->returnRelay == 13,
+                "analog recovery guard lost the ISD route");
         clearPendingPowerOff();
         require(!readPendingPowerOff(), "confirmed power recovery did not clear the guard");
     }
