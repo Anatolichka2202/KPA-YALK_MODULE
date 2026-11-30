@@ -4,6 +4,7 @@
 #include "tu_flow_widget.h"
 
 #include <QFrame>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
@@ -224,11 +225,19 @@ struct TestPage::Impl {
         stepScroll->setObjectName(QStringLiteral("brpStepScroll"));
         stepScroll->setWidgetResizable(true);
         stepScroll->setFrameShape(QFrame::NoFrame);
-        stepScroll->setStyleSheet(QStringLiteral("QScrollArea{background:transparent;border:0;}"));
+        stepScroll->setStyleSheet(QStringLiteral(R"QSS(
+QScrollArea, QWidget#brpStepContent { background:#0e1e2c; border:0; }
+QScrollBar:vertical { background:#0a1722; width:9px; border:0; margin:0; }
+QScrollBar::handle:vertical { background:#35546a; min-height:24px; border-radius:4px; }
+QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical { height:0; }
+QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transparent; }
+)QSS"));
         auto* stepContent = new QWidget(stepScroll);
+        stepContent->setObjectName(QStringLiteral("brpStepContent"));
         tuRequirementLayout = new QVBoxLayout(stepContent);
         tuRequirementLayout->setContentsMargins(0, 0, 0, 0);
         tuRequirementLayout->setSpacing(5);
+        tuRequirementLayout->setAlignment(Qt::AlignTop);
         stepScroll->setWidget(stepContent);
         tuLayout->addWidget(stepScroll, 1);
         sidebarStack->addWidget(tuSidebar);
@@ -248,6 +257,7 @@ struct TestPage::Impl {
 
         pages->addWidget(runtimePageWidget);
         journal = new RunJournalOverlay(runtimePageWidget);
+        layout->addWidget(journal);
         QObject::connect(runtimeBack, &QPushButton::clicked, q, [this] {
             if (!stopButton->isEnabled()) pages->setCurrentWidget(tuFlow);
         });
@@ -285,7 +295,14 @@ struct TestPage::Impl {
         metric(QStringLiteral("В7 ДО"), referenceBefore);
         metric(QStringLiteral("В7 ПОСЛЕ"), referenceAfter);
         metric(QStringLiteral("МАКС. РАСХОЖДЕНИЕ"), maximumError);
+        referenceBefore->setObjectName(QStringLiteral("brpV7Before"));
+        referenceAfter->setObjectName(QStringLiteral("brpV7After"));
+        maximumError->setObjectName(QStringLiteral("brpVoltageError"));
         stagePageLayout->addLayout(stagePageMetrics);
+        previousVoltage = muted({}, stagePage);
+        previousVoltage->setObjectName(QStringLiteral("brpPreviousVoltage"));
+        previousVoltage->hide();
+        stagePageLayout->addWidget(previousVoltage);
         plot = new HistoryPlot(stagePage);
         plot->setObjectName(QStringLiteral("tuStageHistory"));
         stagePageLayout->addWidget(plot, 1);
@@ -327,12 +344,12 @@ struct TestPage::Impl {
         stageStack->addWidget(stagePage);
     }
 
-    void addTuRequirement(const QString& key, const QString& id, const QString& title)
+    void addTuRequirement(const QString& key, const QString& id)
     {
         TuRequirementRow row;
         row.frame = new QFrame(tuSidebar);
         row.frame->setProperty("tuRow", true);
-        row.frame->setMinimumHeight(42);
+        row.frame->setMinimumHeight(31);
         auto* layout = new QVBoxLayout(row.frame);
         layout->setContentsMargins(9, 6, 9, 6);
         layout->setSpacing(1);
@@ -340,20 +357,19 @@ struct TestPage::Impl {
         row.status = new QLabel(QStringLiteral("ОЖИДАЕТ"), row.frame);
         row.status->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         row.status->setStyleSheet(QStringLiteral("color:#61788a;font-size:10px;font-weight:700;"));
-        auto* point = new QLabel(id.isEmpty() ? QStringLiteral("СТЕНД") : id, row.frame);
+        auto* point = new QLabel(id, row.frame);
         point->setProperty("tuId", true);
         top->addWidget(point);
         top->addStretch();
         top->addWidget(row.status);
         layout->addLayout(top);
-        auto* titleLabel = new QLabel(title, row.frame);
-        titleLabel->setProperty("tuTitle", true);
-        titleLabel->setWordWrap(true);
-        layout->addWidget(titleLabel);
         row.frame->setObjectName(QStringLiteral("tuRequirement_%1").arg(key));
         row.status->setObjectName(QStringLiteral("tuRequirementStatus_%1").arg(key));
         tuRows.push_back(row);
-        tuRequirementLayout->addWidget(row.frame);
+        auto* branch = new QHBoxLayout;
+        branch->setContentsMargins(12, 0, 0, 0);
+        branch->addWidget(row.frame);
+        tuRequirementLayout->addLayout(branch);
     }
 
 
@@ -361,27 +377,41 @@ struct TestPage::Impl {
     {
         if (index < 0 || index >= tuRows.size()) return;
         auto& row = tuRows[index];
-        row.frame->setProperty("tuRowActive", row.active);
-        row.frame->setProperty("tuRow", !row.active);
+        const bool active = activeStage >= 0 && tuRowForStep.at(activeStage) == index;
+        row.frame->setProperty("tuRowActive", active);
+        row.frame->setProperty("tuRow", !active);
         row.frame->style()->unpolish(row.frame);
         row.frame->style()->polish(row.frame);
 
         QString text;
         QColor color = palette::dim;
-        if (row.active) {
-            text = QStringLiteral("ВЫПОЛНЯЕТСЯ");
+        auto verdict = tu::RunVerdict::Ok;
+        bool waiting = false, measured = false, forced = false;
+        for (int step = 0; step < tuRowForStep.size(); ++step) {
+            if (tuRowForStep.at(step) != index) continue;
+            const auto& state = tuStepResults.at(step);
+            waiting |= state.verdict == tu::RunVerdict::NotRun;
+            measured |= state.verdict != tu::RunVerdict::NotRun;
+            forced |= state.forcedOk;
+            if (state.verdict != tu::RunVerdict::NotRun)
+                verdict = tu::combineVerdicts(verdict, state.verdict);
+        }
+        if (active) {
+            text = pointReadyForOperator ? QStringLiteral("К ЗАМЕРУ") : QStringLiteral("ВЫПОЛНЯЕТСЯ");
             color = palette::blue2;
-        } else if (row.forcedOk) {
+        } else if (!measured) {
+            text = QStringLiteral("ОЖИДАЕТ");
+        } else if (verdict != tu::RunVerdict::Ok) {
+            text = verdictText(verdict);
+            color = verdictColor(verdict);
+        } else if (waiting) {
+            text = QStringLiteral("ЧАСТИЧНО");
+        } else if (forced) {
             text = QStringLiteral("ОК · ПРИНУД.");
             color = palette::amber;
-        } else if (row.skipped) {
-            text = QStringLiteral("ПРОПУЩЕНО");
-            color = palette::amber;
-        } else if (row.verdict == tu::RunVerdict::NotRun) {
-            text = QStringLiteral("ОЖИДАЕТ");
         } else {
-            text = verdictText(row.verdict);
-            color = verdictColor(row.verdict);
+            text = verdictText(verdict);
+            color = verdictColor(verdict);
         }
         row.status->setText(text);
         row.status->setStyleSheet(QStringLiteral("color:%1;font-size:10px;font-weight:700;")
@@ -392,9 +422,9 @@ struct TestPage::Impl {
     struct TuRequirementRow {
         QFrame* frame = nullptr;
         QLabel* status = nullptr;
+    };
+    struct TuStepState {
         tu::RunVerdict verdict = tu::RunVerdict::NotRun;
-        bool active = false;
-        bool skipped = false;
         bool forcedOk = false;
     };
 
@@ -407,18 +437,22 @@ struct TestPage::Impl {
                 *skipButton = nullptr, *confirm = nullptr, *retry = nullptr, *proceed = nullptr,
                 *bbPrSignal = nullptr;
     QLabel* boardTime = nullptr;
+    QLabel* previousVoltage = nullptr;
+    QString voltagePlotTitle, displayedVoltageTitle;
     QLabel *runTitle = nullptr, *runSubtitle = nullptr, *contextCaption = nullptr, *context = nullptr,
            *progressCaption = nullptr, *progressText = nullptr, *tuTitle = nullptr, *tuSerial = nullptr,
            *stageHeading = nullptr, *referenceBefore = nullptr, *referenceAfter = nullptr, *maximumError = nullptr;
     QVBoxLayout* tuRequirementLayout = nullptr;
     QVector<TuRequirementRow> tuRows;
-    QVector<QLabel*> tuGroups;
+    QVector<int> tuRowForStep;
+    QVector<TuStepState> tuStepResults;
     HistoryPlot* plot = nullptr;
     HistoryPlot *powerVoltage = nullptr, *powerCurrent = nullptr;
     QLabel* powerDetail = nullptr;
     QVector<double> mainVoltage, stimulusVoltage, mainCurrent, stimulusCurrent;
     RunJournalOverlay* journal = nullptr;
     int activeStage = -1;
+    bool pointReadyForOperator = false;
 };
 
 TestPage::TestPage(QWidget* parent) : QWidget(parent), impl_(std::make_unique<Impl>(this)) {}
@@ -436,32 +470,50 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
 {
     for (const auto& row : std::as_const(impl_->tuRows)) delete row.frame;
     impl_->tuRows.clear();
-    for (auto* title : std::as_const(impl_->tuGroups)) delete title;
-    impl_->tuGroups.clear();
+    while (auto* item = impl_->tuRequirementLayout->takeAt(0)) {
+        delete item->widget();
+        delete item;
+    }
+    impl_->tuRowForStep.clear();
+    impl_->tuStepResults.clear();
     impl_->activeStage = -1;
+    impl_->pointReadyForOperator = false;
     const auto serial = QString::fromStdString(result.objectSerial);
     impl_->runTitle->setText(QStringLiteral("БРП SN %1").arg(serial));
     impl_->runSubtitle->setText(QString::fromStdString(result.scenarioTitle));
     impl_->tuSerial->setText(QStringLiteral("БРП · %1").arg(serial));
     QString activeGroup;
+    QHash<QString, int> rowByRequirement;
     for (const auto& step : result.steps) {
+        impl_->tuStepResults.push_back({step.verdict, step.forcedOk});
+        if (step.tuRequirement.empty()) {
+            impl_->tuRowForStep.push_back(-1);
+            continue;
+        }
+        const auto requirement = QString::fromStdString(step.tuRequirement);
+        const auto existing = rowByRequirement.constFind(requirement);
+        if (existing != rowByRequirement.cend()) {
+            impl_->tuRowForStep.push_back(existing.value());
+            continue;
+        }
         QString group;
         const auto key = QString::fromStdString(step.nodeId);
         if (key.startsWith(QStringLiteral("row_")))
-            group = QStringLiteral("ЯГР · напряжение и погрешность");
+            group = QStringLiteral("Аналоговые входы");
         else if (key.startsWith(QStringLiteral("bit_")))
-            group = QStringLiteral("ЯГР · состояния входов");
+            group = QStringLiteral("Дискретные входы");
         else
-            group = QStringLiteral("Интерфейс и подготовка");
+            group = QStringLiteral("Интерфейс и кадры");
         if (group != activeGroup) {
             activeGroup = group;
             auto* label = caption(group, impl_->tuSidebar);
             label->setWordWrap(true);
-            impl_->tuGroups.push_back(label);
             impl_->tuRequirementLayout->addWidget(label);
         }
-        impl_->addTuRequirement(QString::fromStdString(step.nodeId), QString::fromStdString(step.tuRequirement),
-                                QString::fromStdString(step.title));
+        const int index = impl_->tuRows.size();
+        rowByRequirement.insert(requirement, index);
+        impl_->tuRowForStep.push_back(index);
+        impl_->addTuRequirement(key, requirement);
     }
     setRetryAvailable(false);
     impl_->runtimeBack->setEnabled(false);
@@ -478,50 +530,70 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
 }
 
 void TestPage::setStage(int index, const QString& title, const QString& graphTitle,
-                        const QString& unit, const QString& first, const QString& second)
+                        const QString& unit, const QString& first, const QString& second,
+                        bool keepPreviousVoltage)
 {
-    if (impl_->activeStage >= 0) {
-        impl_->tuRows[impl_->activeStage].active = false;
-        impl_->refreshTuRow(impl_->activeStage);
-    }
+    const int previous = impl_->activeStage;
     impl_->activeStage = index;
-    impl_->tuRows[index].active = true;
-    impl_->refreshTuRow(index);
+    if (previous >= 0) impl_->refreshTuRow(impl_->tuRowForStep.at(previous));
+    impl_->refreshTuRow(impl_->tuRowForStep.at(index));
     impl_->context->setText(QStringLiteral(
         "<span style='color:#67d8eb;font-size:14px;font-weight:800'>ЭТАП</span>"
         "&nbsp;&nbsp;<span style='color:#eaf4fb;font-size:20px;font-weight:700'>%1</span>")
         .arg(title.toHtmlEscaped()));
-    if (!graphTitle.isEmpty()) {
-        impl_->stageHeading->setText(graphTitle);
+    const bool voltage = unit == QStringLiteral("В");
+    if (!graphTitle.isEmpty()) impl_->stageHeading->setText(graphTitle);
+    if (voltage) impl_->voltagePlotTitle = QStringLiteral("%1 · %2").arg(title, graphTitle);
+    keepPreviousVoltage = voltage && keepPreviousVoltage;
+    impl_->previousVoltage->setVisible(keepPreviousVoltage);
+    if (keepPreviousVoltage) {
+        impl_->previousVoltage->setText(QStringLiteral("Предыдущий замер · %1").arg(impl_->displayedVoltageTitle));
+    } else if (voltage) {
+        startVoltagePlot();
+    } else if (!graphTitle.isEmpty()) {
         impl_->plot->configure(graphTitle, unit, first, second);
         impl_->plot->clear();
     }
     auto* metrics = impl_->referenceBefore->parentWidget();
-    const bool voltage = unit == QStringLiteral("В");
     metrics->setVisible(voltage);
     impl_->referenceAfter->parentWidget()->setVisible(voltage);
     impl_->maximumError->parentWidget()->setVisible(voltage);
+}
+
+void TestPage::startVoltagePlot()
+{
+    impl_->previousVoltage->hide();
+    impl_->displayedVoltageTitle = impl_->voltagePlotTitle;
+    impl_->plot->configure(impl_->voltagePlotTitle, QStringLiteral("В"),
+        QStringLiteral("M16 мин."), QStringLiteral("M16 макс."));
+    impl_->plot->clear();
     setVoltage({}, {}, {});
 }
 
 void TestPage::setStageResult(int index, const tu::StepRunResult& result)
 {
-    auto& row = impl_->tuRows[index];
-    row.active = false;
-    row.verdict = result.verdict;
-    row.skipped = result.operatorSkipped;
-    row.forcedOk = result.forcedOk;
-    row.frame->setToolTip(QString::fromStdString(result.message).toHtmlEscaped());
-    impl_->refreshTuRow(index);
+    impl_->tuStepResults[index] = {result.verdict, result.forcedOk};
+    if (impl_->activeStage == index) impl_->activeStage = -1;
+    impl_->refreshTuRow(impl_->tuRowForStep.at(index));
 }
 
 void TestPage::setProgress(const QString& detail, bool pointCanStart, bool canForceOk)
 {
     impl_->progressText->setText(detail);
     impl_->confirm->setVisible(pointCanStart);
+    if (impl_->pointReadyForOperator != pointCanStart) {
+        impl_->pointReadyForOperator = pointCanStart;
+        if (impl_->activeStage >= 0)
+            impl_->refreshTuRow(impl_->tuRowForStep.at(impl_->activeStage));
+    }
     impl_->skipButton->setEnabled(canForceOk);
     impl_->skipHotspot->setEnabled(canForceOk);
     if (!canForceOk) impl_->skipButton->hide();
+}
+
+void TestPage::setPointActionText(const QString& text)
+{
+    impl_->confirm->setText(text);
 }
 
 void TestPage::setRetryAvailable(bool available, bool allowContinue)

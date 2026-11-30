@@ -39,7 +39,9 @@ checks:
     voltage_point_tu: 3.2.1.7.3
     cell: ЯГР1
     addresses: [M16P1A10B60C11T01]
-    isd_relay_routes: [{connector: 5, signal: 9, return: 13}]
+    # ЯГР-3: X5 5К1 подаёт ИП+ на CH7, общая шина соединяет CH7 с CH5.
+    # Возврат группы 5 идёт к ИП− через X5 4К1.
+    isd_relay_routes: [{connector: 5, signal: 17, return: 13, source_bus: 7, target_bus: 5}]
     scale: {min_v: 0, max_v: 40, min_code: 0, max_code: 1023, tolerance_percent: 1}
     point_targets_v: [0, 20, 40]
     point_target_window_v: 0.4
@@ -51,7 +53,8 @@ checks:
     voltage_point_tu: 3.2.1.7.3
     cell: ЯГР1
     addresses: [M16P1A10B60C21T01]
-    isd_relay_routes: [{connector: 5, signal: 10, return: 14}]
+    # Тот же ввод источника через CH7, сигнал группы 6 на CH6, возврат через 4К2.
+    isd_relay_routes: [{connector: 5, signal: 17, return: 14, source_bus: 7, target_bus: 6}]
     scale: {min_v: 0, max_v: 40, min_code: 0, max_code: 1023, tolerance_percent: 1}
     point_targets_v: [0, 20, 40]
     point_target_window_v: 0.4

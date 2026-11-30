@@ -24,9 +24,12 @@ public:
     void showFlow();
     void beginRun(const tu::ScenarioRunResult& result);
     void setStage(int index, const QString& title, const QString& graphTitle,
-                  const QString& unit = {}, const QString& first = {}, const QString& second = {});
+                  const QString& unit = {}, const QString& first = {}, const QString& second = {},
+                  bool keepPreviousVoltage = false);
+    void startVoltagePlot();
     void setStageResult(int index, const tu::StepRunResult& result);
     void setProgress(const QString& detail, bool pointCanStart, bool canForceOk = false);
+    void setPointActionText(const QString& text);
     void setRetryAvailable(bool available, bool allowContinue = true);
     void setBbPrSignalAvailable(bool available);
     void setSeries(const QVector<double>& first, const QVector<double>& second = {});

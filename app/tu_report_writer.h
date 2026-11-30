@@ -20,6 +20,8 @@ struct PendingIsdRoute {
     QString host;
     unsigned signalRelay;
     unsigned returnRelay;
+    unsigned sourceBusRelay = 0;
+    unsigned targetBusRelay = 0;
 };
 
 struct PendingPowerOff {

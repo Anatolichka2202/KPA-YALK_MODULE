@@ -110,6 +110,7 @@ QString stepVerdict(const tu::StepRunResult& step)
 void writeProtocolSteps(QString& output, const std::vector<tu::StepRunResult>& steps)
 {
     for (const auto& step : steps) {
+        if (step.nodeId == "isd_off") continue;
         const QString title = text(step.title).toUpper();
         section(output, title, text(step.tuRequirement));
         if (!step.message.empty()) output += text(step.message) + QLatin1Char('\n');
@@ -129,14 +130,25 @@ QString makeProtocolText(const tu::ScenarioRunResult& result, const QString& ope
 {
     const QString title = QStringLiteral("РЕЗУЛЬТАТЫ КАДРОВЫХ ПРОВЕРОК БРП №%1")
         .arg(text(result.objectSerial));
-    const auto finished = std::chrono::duration_cast<std::chrono::milliseconds>(
-        result.finishedAt.time_since_epoch()).count();
+    const auto date = result.finishedAt == std::chrono::system_clock::time_point{}
+        ? result.startedAt : result.finishedAt;
+    const auto dateMs = std::chrono::duration_cast<std::chrono::milliseconds>(date.time_since_epoch()).count();
     QString output = title + QStringLiteral("\n\nДата: %1\nОператор: %2\n%3\n")
-        .arg(QDateTime::fromMSecsSinceEpoch(finished).toString(QStringLiteral("dd.MM.yyyy")),
+        .arg(QDateTime::fromMSecsSinceEpoch(dateMs).toString(QStringLiteral("dd.MM.yyyy")),
             operatorName.trimmed().isEmpty() ? QStringLiteral("не указан") : operatorName.trimmed(),
             text(result.scenarioTitle));
 
     writeProtocolSteps(output, result.steps);
+    if (!result.events.empty()) {
+        divider(output);
+        output += QStringLiteral("ЖУРНАЛ ПРОГОНА\n");
+        for (const auto& event : result.events) {
+            const auto at = std::chrono::duration_cast<std::chrono::milliseconds>(event.timestamp.time_since_epoch());
+            output += QStringLiteral("%1 [%2] %3\n")
+                .arg(QDateTime::fromMSecsSinceEpoch(at.count()).toString(QStringLiteral("HH:mm:ss.zzz")),
+                    text(event.stage), text(event.message));
+        }
+    }
     divider(output);
     sectionResult(output, QStringLiteral("РЕЗУЛЬТАТЫ ВЫПОЛНЕННЫХ КАДРОВЫХ ПРОВЕРОК БРП"), result.verdict);
     return output;
@@ -153,6 +165,7 @@ QString attributes(const tu::MeasurementResult& measurement)
 void writeCsvSteps(QTextStream& csv, const std::vector<tu::StepRunResult>& steps)
 {
     for (const auto& step : steps) {
+        if (step.nodeId == "isd_off") continue;
         // Пустой параметр обозначает итог пункта или попытки. Это сохраняет
         // отказ без измерения и принудительный итог рядом с исходными данными.
         csv << csvCell(text(step.nodeId)) << QStringLiteral(";;") << csvCell(text(step.title))
@@ -216,6 +229,21 @@ qint64 timeMs(std::chrono::system_clock::time_point at)
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
 }
+
+QString protocolPath(const tu::ScenarioRunResult& result, const QString& extension)
+{
+    return QDir(reportDirectory()).filePath(QStringLiteral("TU_%1.%2")
+        .arg(safeFilePart(text(result.runId)), extension));
+}
+
+void saveProtocolText(const QString& path, const QString& protocol)
+{
+    QSaveFile file(path);
+    const auto bytes = protocol.toUtf8();
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text) || file.write(bytes) != bytes.size() || !file.commit())
+        throw std::runtime_error(QStringLiteral("Не удалось сохранить текстовый отчёт: %1")
+            .arg(path).toUtf8().toStdString());
+}
 } // namespace
 
 QString writeTuCheckpoint(const tu::ScenarioRunResult& result)
@@ -253,6 +281,7 @@ QString writeTuCheckpoint(const tu::ScenarioRunResult& result)
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
         throw std::runtime_error(QStringLiteral("Не удалось сохранить прогон: %1").arg(path).toUtf8().toStdString());
+    saveProtocolText(protocolPath(result, QStringLiteral("txt")), makeProtocolText(result, {}));
     return path;
 }
 
@@ -268,6 +297,10 @@ void rememberPendingPowerOff(const tu::hardware::AkipConfig& supply, std::option
         data.insert(QStringLiteral("isd_host"), route->host);
         data.insert(QStringLiteral("isd_signal"), static_cast<int>(route->signalRelay));
         data.insert(QStringLiteral("isd_return"), static_cast<int>(route->returnRelay));
+        if (route->sourceBusRelay) {
+            data.insert(QStringLiteral("isd_source_bus"), static_cast<int>(route->sourceBusRelay));
+            data.insert(QStringLiteral("isd_target_bus"), static_cast<int>(route->targetBusRelay));
+        }
     }
     const auto bytes = QJsonDocument(data).toJson(QJsonDocument::Compact);
     QSaveFile file(pendingPowerOffPath());
@@ -295,10 +328,16 @@ std::optional<PendingPowerOff> readPendingPowerOff()
         const auto signal = data.value(QStringLiteral("isd_signal")).toInt();
         const auto returnRelay = data.value(QStringLiteral("isd_return")).toInt();
         const auto host = data.value(QStringLiteral("isd_host")).toString();
+        const auto sourceBusRelay = data.value(QStringLiteral("isd_source_bus")).toInt();
+        const auto targetBusRelay = data.value(QStringLiteral("isd_target_bus")).toInt();
         if (host.isEmpty() || signal < 1 || signal > 48 || returnRelay < 1 || returnRelay > 48
-            || signal == returnRelay)
+            || signal == returnRelay || sourceBusRelay < 0 || sourceBusRelay > 96
+            || targetBusRelay < 0 || targetBusRelay > 96
+            || (bool(sourceBusRelay) != bool(targetBusRelay))
+            || (sourceBusRelay && sourceBusRelay == targetBusRelay))
             throw std::runtime_error("Повреждена сохранённая коммутация ИСД предыдущего прогона.");
-        pending.route = PendingIsdRoute{host, static_cast<unsigned>(signal), static_cast<unsigned>(returnRelay)};
+        pending.route = PendingIsdRoute{host, static_cast<unsigned>(signal), static_cast<unsigned>(returnRelay),
+            static_cast<unsigned>(sourceBusRelay), static_cast<unsigned>(targetBusRelay)};
     }
     return pending;
 }
@@ -337,22 +376,12 @@ QJsonObject readTuCheckpoint(const QString& path)
 
 QString writeTuReport(const tu::ScenarioRunResult& result, const QString& operatorName)
 {
-    const QString directory = reportDirectory();
-    const QString base = QStringLiteral("TU_%1").arg(safeFilePart(text(result.runId)));
-    const QString htmlPath = QDir(directory).filePath(base + QStringLiteral(".html"));
-    const QString textPath = QDir(directory).filePath(base + QStringLiteral(".txt"));
-    const QString csvPath = QDir(directory).filePath(base + QStringLiteral(".csv"));
+    const QString htmlPath = protocolPath(result, QStringLiteral("html"));
+    const QString csvPath = protocolPath(result, QStringLiteral("csv"));
 
     const QString protocol = makeProtocolText(result, operatorName);
 
-    QSaveFile textFile(textPath);
-    if (!textFile.open(QIODevice::WriteOnly | QIODevice::Text))
-        throw std::runtime_error(QStringLiteral("Не удалось открыть текстовый отчёт: %1")
-            .arg(textPath).toUtf8().toStdString());
-    const auto bytes = protocol.toUtf8();
-    if (textFile.write(bytes) != bytes.size() || !textFile.commit())
-        throw std::runtime_error(QStringLiteral("Не удалось сохранить текстовый отчёт: %1")
-            .arg(textPath).toUtf8().toStdString());
+    saveProtocolText(protocolPath(result, QStringLiteral("txt")), protocol);
 
     QSaveFile htmlFile(htmlPath);
     if (!htmlFile.open(QIODevice::WriteOnly | QIODevice::Text))

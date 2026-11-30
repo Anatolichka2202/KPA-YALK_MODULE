@@ -268,13 +268,17 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
                                          + std::to_string(check.number));
             for (const auto& route : wiring) {
                 const YagrRelayRoute mapped{route["connector"].as<unsigned>(),
-                    route["signal"].as<unsigned>(), route["return"].as<unsigned>()};
+                    route["signal"].as<unsigned>(), route["return"].as<unsigned>(),
+                    route["source_bus"].as<unsigned>(0), route["target_bus"].as<unsigned>(0)};
                 const auto validRelay = [&mapped](unsigned relay) {
                     return mapped.connector == 5 ? relay >= 1 && relay <= 24
                         : mapped.connector == 6 && relay >= 25 && relay <= 48;
                 };
                 if (!validRelay(mapped.signalRelay) || !validRelay(mapped.returnRelay)
-                    || mapped.signalRelay == mapped.returnRelay)
+                    || mapped.signalRelay == mapped.returnRelay
+                    || (bool(mapped.sourceBusRelay) != bool(mapped.targetBusRelay))
+                    || mapped.sourceBusRelay > 96 || mapped.targetBusRelay > 96
+                    || (mapped.sourceBusRelay && mapped.sourceBusRelay == mapped.targetBusRelay))
                     throw std::runtime_error("Неверная пара контактных реле ИСД строки № "
                                              + std::to_string(check.number));
                 check.relayRoutes.push_back(mapped);

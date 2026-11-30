@@ -92,6 +92,8 @@ struct YagrRelayRoute {
     unsigned connector;
     unsigned signalRelay;
     unsigned returnRelay;
+    unsigned sourceBusRelay = 0;
+    unsigned targetBusRelay = 0;
 };
 
 struct AnalogPointIo {

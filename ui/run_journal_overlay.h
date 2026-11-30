@@ -4,8 +4,6 @@
 
 #include <QPlainTextEdit>
 
-class QEvent;
-
 class RunJournalOverlay final : public QPlainTextEdit
 {
 public:
@@ -15,11 +13,4 @@ public:
     void finishRun();
     void appendRunEvent(const tu::RunEvent& event);
 
-protected:
-    bool eventFilter(QObject* watched, QEvent* event) override;
-
-private:
-    void reposition();
-
-    QWidget* host_ = nullptr;
 };

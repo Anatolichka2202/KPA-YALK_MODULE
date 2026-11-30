@@ -1,19 +1,18 @@
 #include "ui/run_journal_overlay.h"
 
 #include <QDateTime>
-#include <QEvent>
 #include <QScrollBar>
 
-#include <algorithm>
 #include <chrono>
 
 RunJournalOverlay::RunJournalOverlay(QWidget* host)
-    : QPlainTextEdit(host), host_(host)
+    : QPlainTextEdit(host)
 {
     setObjectName(QStringLiteral("runJournal"));
     setReadOnly(true);
-    setLineWrapMode(QPlainTextEdit::NoWrap);
+    setLineWrapMode(QPlainTextEdit::WidgetWidth);
     setMaximumBlockCount(400);
+    setFixedHeight(108);
     setFrameShape(QFrame::StyledPanel);
     setPlaceholderText(QStringLiteral("Журнал стенда"));
     setStyleSheet(QStringLiteral(
@@ -21,8 +20,11 @@ RunJournalOverlay::RunJournalOverlay(QWidget* host)
         "background:rgba(12,18,25,235);color:#d7e1ea;"
         "border:1px solid #42505d;border-radius:5px;"
         "font-family:'Cascadia Mono','Consolas',monospace;font-size:11px;"
-        "padding:5px;}"));
-    if (host_) host_->installEventFilter(this);
+        "padding:5px;}"
+        "QScrollBar:vertical{background:#0a1722;width:9px;margin:0;}"
+        "QScrollBar::handle:vertical{background:#35546a;border-radius:4px;min-height:20px;}"
+        "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
+        "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}"));
     hide();
 }
 
@@ -30,9 +32,7 @@ void RunJournalOverlay::beginRun()
 {
     clear();
     appendPlainText(QStringLiteral("— Журнал стенда —"));
-    reposition();
     show();
-    raise();
 }
 
 void RunJournalOverlay::finishRun()
@@ -54,23 +54,4 @@ void RunJournalOverlay::appendRunEvent(const tu::RunEvent& event)
     appendPlainText(QStringLiteral("%1  [%2]  %3")
         .arg(time, node.isEmpty() ? stage : node, message));
     verticalScrollBar()->setValue(verticalScrollBar()->maximum());
-    raise();
-}
-
-bool RunJournalOverlay::eventFilter(QObject* watched, QEvent* event)
-{
-    if (watched == host_ && event->type() == QEvent::Resize) reposition();
-    return QPlainTextEdit::eventFilter(watched, event);
-}
-
-void RunJournalOverlay::reposition()
-{
-    if (!host_) return;
-    constexpr int margin = 16;
-    constexpr int footerReserve = 76;
-    const int width = std::clamp(host_->width() / 2, 420, 660);
-    const int height = 132;
-    setGeometry(std::max(margin, host_->width() - width - margin),
-                std::max(margin, host_->height() - height - footerReserve),
-                width, height);
 }

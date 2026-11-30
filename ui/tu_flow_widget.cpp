@@ -353,26 +353,35 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     completionCause_->setObjectName(QStringLiteral("brpCompletionCause"));
     completionCause_->setTextFormat(Qt::PlainText);
     operatorLayout->addWidget(completionCause_);
-    operatorLayout->addWidget(muted(
-        QStringLiteral("Введите оператора перед формированием итогового протокола ТУ."), operatorCard));
-    auto* operatorCaption = new QLabel(QStringLiteral("Оператор"), operatorCard);
+    operatorControls_ = new QWidget(operatorCard);
+    auto* controls = new QVBoxLayout(operatorControls_);
+    controls->setContentsMargins(0, 0, 0, 0);
+    controls->setSpacing(14);
+    controls->addWidget(muted(
+        QStringLiteral("Введите оператора перед формированием итогового протокола ТУ."), operatorControls_));
+    auto* operatorCaption = new QLabel(QStringLiteral("Оператор"), operatorControls_);
     operatorCaption->setStyleSheet(QStringLiteral("color:#8ea6b7;font-weight:700;"));
-    operatorLayout->addWidget(operatorCaption);
-    completionOperator_ = new QLineEdit(operatorCard);
+    controls->addWidget(operatorCaption);
+    completionOperator_ = new QLineEdit(operatorControls_);
     completionOperator_->setObjectName(QStringLiteral("tuCompletionOperator"));
     completionOperator_->setPlaceholderText(QStringLiteral("ФИО"));
     completionOperator_->hide();
-    operatorLayout->addWidget(completionOperator_);
-    buildReport_ = new QPushButton(QStringLiteral("СФОРМИРОВАТЬ ОТЧЁТ"), operatorCard);
+    controls->addWidget(completionOperator_);
+    buildReport_ = new QPushButton(QStringLiteral("СФОРМИРОВАТЬ ОТЧЁТ"), operatorControls_);
     buildReport_->setObjectName(QStringLiteral("primary"));
     buildReport_->setMinimumHeight(44);
     buildReport_->setEnabled(false);
     buildReport_->setProperty("tuReportAction", true);
-    operatorLayout->addWidget(buildReport_);
-    reportError_ = muted({}, operatorCard);
+    controls->addWidget(buildReport_);
+    reportError_ = muted({}, operatorControls_);
     reportError_->setTextFormat(Qt::PlainText);
     reportError_->hide();
-    operatorLayout->addWidget(reportError_);
+    controls->addWidget(reportError_);
+    operatorLayout->addWidget(operatorControls_);
+    completionBack_ = new QPushButton(QStringLiteral("К началу"), operatorCard);
+    completionBack_->setObjectName(QStringLiteral("brpCompletionBack"));
+    operatorLayout->addWidget(completionBack_, 0, Qt::AlignRight);
+    connect(completionBack_, &QPushButton::clicked, this, &TuFlowWidget::resetToSelection);
     auto* operatorRow = new QHBoxLayout;
     operatorRow->addStretch();
     operatorRow->addWidget(operatorCard, 1);
@@ -657,16 +666,22 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
     finalVerdict_ = verdictText(result.verdict);
     QString cause;
     const auto appendCause = [&cause](const std::string& message) {
+        const auto detail = QString::fromStdString(message);
+        if (detail.isEmpty() || cause.split(QLatin1Char('\n')).contains(detail)) return;
         if (!cause.isEmpty()) cause += QLatin1Char('\n');
-        cause += QString::fromStdString(message);
+        cause += detail;
     };
     for (const auto& step : result.steps)
-        if (step.verdict == tu::RunVerdict::Error) appendCause(step.message);
+        if (step.verdict != tu::RunVerdict::Ok && step.verdict != tu::RunVerdict::NotRun) appendCause(step.message);
     for (const auto& event : result.events)
         if (event.nodeId == "akip" && event.verdict == tu::RunVerdict::Error) appendCause(event.message);
     completionCause_->setText(cause.isEmpty() ? finalVerdict_ : finalVerdict_ + QLatin1Char('\n') + cause);
     populateReportRows(result);
-    showOperatorEntry();
+    const bool successful = result.verdict == tu::RunVerdict::Ok;
+    operatorControls_->setVisible(successful);
+    completionBack_->setVisible(!successful);
+    if (successful) showOperatorEntry();
+    else pages_->setCurrentWidget(operatorPage_);
 }
 
 void TuFlowWidget::showOperatorEntry()
@@ -709,6 +724,7 @@ void TuFlowWidget::populateReportRows(const tu::ScenarioRunResult& result)
     reportTable_->setRowCount(0);
 
     for (const auto& step : result.steps) {
+        if (step.tuRequirement.empty()) continue;
         const auto verdict = step.verdict;
         const int row = reportTable_->rowCount();
         reportTable_->insertRow(row);
@@ -729,13 +745,13 @@ void TuFlowWidget::populateReportRows(const tu::ScenarioRunResult& result)
 }
 
 
-void TuFlowWidget::setRs485Selection(bool visible)
+void TuFlowWidget::setRs485Selection(bool visible, const QString& defaultPort)
 {
     rs485_->setVisible(visible);
     rs485Label_->setVisible(visible);
     if (!visible) return;
     for (const auto& entry : QSerialPortInfo::availablePorts()) rs485_->addItem(entry.portName());
-    rs485_->setCurrentIndex(-1);
+    rs485_->setCurrentIndex(rs485_->findText(defaultPort, Qt::MatchFixedString));
     rs485_->lineEdit()->setPlaceholderText(QStringLiteral("Выберите или введите COM-порт"));
 }
 

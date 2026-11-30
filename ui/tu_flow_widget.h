@@ -25,7 +25,7 @@ public:
     void setEquipmentStatus(const QString& code, bool ready, const QString& detail = {});
     void completeRun(const tu::ScenarioRunResult& result);
     void resetToSelection();
-    void setRs485Selection(bool visible);
+    void setRs485Selection(bool visible, const QString& defaultPort = {});
     QString rs485Port() const;
 
 signals:
@@ -60,6 +60,8 @@ private:
     QPushButton* retry_ = nullptr;
     QPushButton* back_ = nullptr;
     QLineEdit* completionOperator_ = nullptr;
+    QWidget* operatorControls_ = nullptr;
+    QPushButton* completionBack_ = nullptr;
     QPushButton* buildReport_ = nullptr;
     QLabel* reportError_ = nullptr;
     QLabel* completionCause_ = nullptr;

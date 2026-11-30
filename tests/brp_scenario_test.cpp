@@ -1,4 +1,5 @@
 #include "brp_tu_window.h"
+#include "ui/test_page.h"
 #include "hardware/isd_router.h"
 #include "hardware/akip1160.h"
 
@@ -44,6 +45,30 @@ namespace {
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
+}
+
+void testPreviousVoltageRemainsVisible()
+{
+    TestPage page;
+    tu::ScenarioRunResult run;
+    run.steps = {{"zero", "ББ СУ · 0 В", "3.2.1.7.3"}, {"mid", "ББ СУ · 20 В", "3.2.1.7.3"}};
+    page.beginRun(run);
+    page.show();
+    page.setStage(0, QStringLiteral("ББ СУ · 0 В"), QStringLiteral("M16"), QStringLiteral("В"));
+    page.setVoltage(QStringLiteral("-0.030 В"), {}, {});
+    auto* before = page.findChild<QLabel*>("brpV7Before");
+    auto* after = page.findChild<QLabel*>("brpV7After");
+    auto* previous = page.findChild<QLabel*>("brpPreviousVoltage");
+    require(before && after && previous && before->text() == QStringLiteral("-0.030 В")
+            && after->text() == QStringLiteral("—"), "first V7 reading was not independently visible");
+    page.setSeries({0.1, 0.2}, {0.3, 0.4});
+    page.setVoltage(QStringLiteral("-0.030 В"), QStringLiteral("0.024 В"), QStringLiteral("0.430 В"));
+    page.setStage(1, QStringLiteral("ББ СУ · 20 В"), QStringLiteral("M16"), QStringLiteral("В"), {}, {}, true);
+    require(previous->isVisible() && previous->text().contains(QStringLiteral("ББ СУ · 0 В"))
+            && after->text() == QStringLiteral("0.024 В"), "previous readings were erased upon stage advance");
+    page.startVoltagePlot();
+    require(!previous->isVisible() && before->text() == QStringLiteral("—")
+            && after->text() == QStringLiteral("—"), "new point retained prior readings");
 }
 
 template <typename Predicate>
@@ -256,8 +281,12 @@ void testManualIsdConfiguration()
     auto* bbPr = real.findChild<QPushButton*>("brpIssueBbPr");
     require(host && host->text() == QStringLiteral("192.168.0.101"),
             "ISD host was not initialized from the stand profile");
-    require(routes && routes->count() >= 8 && probe && off && pulse && arm,
+    require(routes && routes->count() == 6 && probe && off && pulse && arm,
             "manual ISD probe, route map or controlled relays are missing");
+    for (int index = 0; index < routes->count(); ++index)
+        require(!routes->itemText(index).startsWith(QStringLiteral("ББ СУ"))
+            && !routes->itemText(index).startsWith(QStringLiteral("ББ ПР")),
+            "a route requiring the common bus leaked into direct relay operation");
     require(probe->isEnabled() && off->isEnabled() && !pulse->isEnabled(),
             "manual ISD relay must never energize without preparation and operator arm");
     arm->setChecked(true);
@@ -265,11 +294,12 @@ void testManualIsdConfiguration()
     require(!arm->isChecked() && !pulse->isEnabled(),
             "operator confirmation persisted after changing the physical ISD route");
     require(bbPr && log, "BB PR manual action is not available");
+    const int selectedRoute = routes->currentIndex();
     bbPr->click();
     require(log->toPlainText().contains(QStringLiteral("выход bb_pr_signal не задан"), Qt::CaseInsensitive),
             "BB PR action silently treated the analog contact pair as pulse source");
-    require(routes->currentText().startsWith(QStringLiteral("ББ ПР")),
-            "BB PR action did not select its known analog relay route");
+    require(routes->currentIndex() == selectedRoute,
+            "unavailable BB PR output selected an unrelated ISD route");
 }
 
 void testWindow()
@@ -515,26 +545,15 @@ void testScenarioAndReport()
         mode->setCurrentIndex(index);
         back->click();
     };
-    const auto newCheck = [&] {
-        for (auto* button : window.findChildren<QPushButton*>()) {
-            if (button->isVisible() && button->text() == QStringLiteral("Новая проверка")) {
-                button->click();
-                return;
-            }
-        }
-        throw std::runtime_error("report has no new check action");
-    };
+    auto* completionBack = window.findChild<QPushButton*>("brpCompletionBack");
+    require(completionBack, "completion has no back action");
+    const auto newCheck = [&] { completionBack->click(); };
     const auto stageResult = [&](int index) { return rows->item(index, 1)->text(); };
-    const auto exportReport = [&]() {
-        require(name->isVisible() && !buildReport->isEnabled(), "operator entry was skipped");
-        name->setText(QStringLiteral("A < B; \"C\""));
-        buildReport->click();
-        require(rows->isVisible(), "report page did not open");
-        const auto path = window.findChild<QLabel*>("tuReportPath")->text();
-        const auto prefix = QStringLiteral("Протокол ТУ: ");
-        require(path.startsWith(prefix + reports.path()),
-                "report file was not written to the configured directory");
-        return path.mid(prefix.size());
+    const auto readLatestTranscript = [&]() {
+        const auto path = reports.path() + QStringLiteral("/TU_")
+            + listTuCheckpoints().first().completeBaseName() + QStringLiteral(".txt");
+        require(QFileInfo::exists(path), "live TXT is missing");
+        return path;
     };
 
     require(!check->isEnabled(), "stand check started without a serial number");
@@ -546,6 +565,9 @@ void testScenarioAndReport()
     require(stop->isVisible() && graph->isVisible() && !manual->isVisible() && !measure->isVisible(),
         "runtime did not show the interface graph and lock unattended measurements");
     require(waitUntil([&] { return measure->isVisible(); }), "scenario did not reach operator confirmation");
+    require(readText(readLatestTranscript()).contains(QStringLiteral("ЖУРНАЛ ПРОГОНА"))
+        && readText(readLatestTranscript()).contains(QStringLiteral("Сброс ИСД")),
+        "TXT did not capture completed stages during the live run");
     auto* bbPrRuntime = window.findChild<QPushButton*>("brpIssueBbPrRuntime");
     require(bbPrRuntime && bbPrRuntime->isVisible() && bbPrRuntime->isEnabled(),
             "BB PR output action missing from main TU runner");
@@ -556,8 +578,7 @@ void testScenarioAndReport()
     auto* interfaceStage = window.findChild<QLabel*>("tuRequirementStatus_yasm");
     auto* isdStage = window.findChild<QLabel*>("tuRequirementStatus_isd_off");
     auto* coverage = window.findChild<QLabel*>("tuRequirementStatus_m16_coverage");
-    require(interfaceStage && isdStage && coverage && interfaceStage->text() == QStringLiteral("НОРМА")
-        && isdStage->text() == QStringLiteral("НОРМА")
+    require(interfaceStage && !isdStage && coverage && interfaceStage->text() == QStringLiteral("НОРМА")
         && coverage->text() == QStringLiteral("НОРМА"),
         "interface, ISD preparation or M16 coverage stage is wrong");
     require(window.findChild<QLabel*>("brpStageHeading")->text() == QStringLiteral("M16P1A10B20T01"),
@@ -596,7 +617,7 @@ void testScenarioAndReport()
                 "scenario did not offer a discrete input state confirmation");
         measure->click();
         require(waitUntil([&] {
-            return continueStage->isVisible() || measure->isVisible() || name->isVisible();
+            return continueStage->isVisible() || measure->isVisible() || completionBack->isVisible();
         }, 12000), "discrete input check did not settle");
         if (continueStage->isVisible() && !retriedFailure) {
             retryStage->click();
@@ -604,18 +625,18 @@ void testScenarioAndReport()
                     "retry did not restart only the failed discrete point");
             measure->click();
             require(waitUntil([&] {
-                return continueStage->isVisible() || measure->isVisible() || name->isVisible();
+                return continueStage->isVisible() || measure->isVisible() || completionBack->isVisible();
             }, 12000), "retried point did not reach a verdict");
             retriedFailure = true;
         }
         if (continueStage->isVisible()) continueStage->click();
     }
     require(retriedFailure, "no failed point was offered for retry");
-    require(waitUntil([&] { return name->isVisible(); }, 12000),
+    require(waitUntil([&] { return completionBack->isVisible(); }, 12000),
             "scenario did not finish after discrete checks");
 
-    const auto completeHtml = exportReport();
-    const auto base = completeHtml.chopped(5);
+    require(!name->isVisible() && !buildReport->isVisible(), "failed suite prompted for an official report");
+    const auto completeTxt = readLatestTranscript();
     bool reportHasForcedOk = false;
     for (int index = 0; index < rows->rowCount(); ++index)
         if (rows->item(index, 1)
@@ -623,7 +644,7 @@ void testScenarioAndReport()
             reportHasForcedOk = true;
             break;
         }
-    if (rows->rowCount() != 36 || stageResult(2) != QStringLiteral("НОРМА")
+    if (rows->rowCount() != 35 || stageResult(1) != QStringLiteral("НОРМА")
         || !reportHasForcedOk) {
         QStringList verdicts;
         for (int row = 0; row < rows->rowCount(); ++row) {
@@ -634,7 +655,7 @@ void testScenarioAndReport()
             .arg(rows->rowCount()).arg(reportHasForcedOk)
             .arg(verdicts.join(QStringLiteral(", "))).toStdString());
     }
-    const auto runId = QFileInfo(completeHtml).completeBaseName().mid(3); // TU_<run-id>.html
+    const auto runId = QFileInfo(completeTxt).completeBaseName().mid(3);
     const auto checkpoint = readText(reports.path() + QStringLiteral("/runs/") + runId + QStringLiteral(".json"));
     require(checkpoint.contains(QStringLiteral("\"forcedOk\": true"))
         && checkpoint.contains(QStringLiteral("\"attempt_1\"")) == false
@@ -647,20 +668,13 @@ void testScenarioAndReport()
     const auto powerOn = checkpoint.indexOf(QStringLiteral("POWER_ON"));
     const auto powerOff = checkpoint.indexOf(QStringLiteral("POWER_OFF"));
     require(powerOn >= 0 && powerOff > powerOn, "completed run lost its power lifecycle");
-    const auto html = readText(completeHtml);
-    const auto txt = readText(base + QStringLiteral(".txt"));
-    const auto csv = readText(base + QStringLiteral(".csv"));
-    require(html.contains(QStringLiteral("@page{size:A4;margin:16mm}"))
-        && html.contains(QStringLiteral("A &lt; B; &quot;C&quot;"))
-        && txt.contains(QStringLiteral("РЕЗУЛЬТАТЫ КАДРОВЫХ ПРОВЕРОК БРП №BRP-01"))
+    const auto txt = readText(completeTxt);
+    require(txt.contains(QStringLiteral("РЕЗУЛЬТАТЫ КАДРОВЫХ ПРОВЕРОК БРП №BRP-01"))
         && txt.contains(QStringLiteral("Имитация")) && txt.contains(QStringLiteral("ПРИНУДИТЕЛЬНЫЙ ОК"))
-        && html.contains(QStringLiteral("M16P1A10B60C31T01"))
         && txt.contains(QStringLiteral("M16P1A10B60C31T01"))
-        && csv.contains(QStringLiteral("v7_before_v=20.000"))
-        && csv.contains(QStringLiteral("ПРИНУДИТЕЛЬНЫЙ ОК"))
-        && csv.contains(QStringLiteral(".attempt_2"))
-        && csv.contains(QStringLiteral("Итог прогона"))
-        && csv.contains(QStringLiteral("M16P1A10B60C31T01")), "reference report lost the BRP results or print layout");
+        && QDir(reports.path()).entryList({QStringLiteral("TU_*.html"), QStringLiteral("TU_*.csv")},
+                                          QDir::Files).isEmpty(),
+        "failed run lost measurements in TXT or generated an official report");
 
     newCheck();
     selectInterface(2); // Оставляем диагностику M8 выбранной и запускаем ТУ M16.
@@ -674,14 +688,14 @@ void testScenarioAndReport()
     require(runTime && runTime->text().contains(QStringLiteral("ожидание маркера M16")),
             "formal route with M8 selected did not start a M16 session");
     stop->click();
-    require(waitUntil([&] { return name->isVisible(); }, 20000),
+    require(waitUntil([&] { return completionBack->isVisible(); }, 20000),
             "aborted run did not finish background Orbita teardown");
-    const auto cancelledHtml = exportReport();
-    const auto abortedId = QFileInfo(cancelledHtml).completeBaseName().mid(3);
+    const auto cancelledTxt = readLatestTranscript();
+    const auto abortedId = QFileInfo(cancelledTxt).completeBaseName().mid(3);
     const auto abortedCheckpoint = readText(reports.path() + QStringLiteral("/runs/") + abortedId + QStringLiteral(".json"));
     require(abortedCheckpoint.contains(QStringLiteral("POWER_OFF")), "operator stop lost its power cleanup");
-    require(cancelledHtml != completeHtml
-        && stageResult(0) == QStringLiteral("ОСТАНОВЛЕНО") && stageResult(2) == QStringLiteral("НЕ ВЫПОЛНЕНО"),
+    require(cancelledTxt != completeTxt && !name->isVisible() && !buildReport->isVisible()
+        && stageResult(0) == QStringLiteral("ОСТАНОВЛЕНО") && stageResult(1) == QStringLiteral("НЕ ВЫПОЛНЕНО"),
         "cancelled run left a stale result");
 
     newCheck();
@@ -693,19 +707,22 @@ void testScenarioAndReport()
     back->click();
     check->click();
     start->click();
-    require(waitUntil([&] { return name->isVisible(); }), "YASM timeout did not end the scenario");
-    const auto failureHtml = exportReport();
+    require(waitUntil([&] { return completionBack->isVisible(); }), "YASM timeout did not end the scenario");
+    const auto failureTxt = readLatestTranscript();
     require(stageResult(0) == QStringLiteral("НЕ НОРМА")
         && stageResult(1) == QStringLiteral("НЕ ВЫПОЛНЕНО")
         && stageResult(2) == QStringLiteral("НЕ ВЫПОЛНЕНО"), "failed interface let the scenario progress");
-    require(readText(failureHtml).contains(QStringLiteral("за 5 с не найдена")), "interface failure is missing from report");
+    require(readText(failureTxt).contains(QStringLiteral("за 5 с не найдена"))
+        && !name->isVisible() && !buildReport->isVisible(), "interface failure lost its TXT or prompted for a report");
 }
 
 void testOperatorBuild()
 {
     BrpTuWindow stand(false);
     stand.show();
-    require(stand.findChild<QComboBox*>("brpRs485Port")->isVisible(), "RS-485 port is missing");
+    auto* rs485Port = stand.findChild<QComboBox*>("brpRs485Port");
+    require(rs485Port && rs485Port->isVisible(), "RS-485 port is missing");
+    rs485Port->setCurrentIndex(-1);
     require(!stand.findChild<QPushButton*>("brpManualOpen"), "diagnostics leaked into production");
     auto* serial = stand.findChild<QLineEdit*>("tuManualSerial");
     serial->setText(QStringLiteral("BRP-01"));
@@ -724,7 +741,7 @@ void testOperatorBuild()
     require(waitUntil([&] { return measure->isVisible(); }), "RS-485 scenario did not advance after V7");
     action(simulation, "tuStopAction")->click();
     require(waitUntil([&] {
-        return simulation.findChild<QLineEdit*>("tuCompletionOperator")->isVisible();
+        return simulation.findChild<QPushButton*>("brpCompletionBack")->isVisible();
     }, 20000), "report entry is missing after asynchronous stop");
 }
 
@@ -798,7 +815,7 @@ void testPosVoltageSweep()
     require(attempts.size() == 2 && attempts.first().toObject().value("verdict").toString() == "FAIL"
         && attempts.last().toObject().value("verdict").toString() == "OK", "successful POS retry lost the failed attempt");
     stop->click();
-    require(waitUntil([&] { return window.findChild<QLineEdit*>("tuCompletionOperator")->isVisible(); }, 20000),
+    require(waitUntil([&] { return window.findChild<QPushButton*>("brpCompletionBack")->isVisible(); }, 20000),
             "completed sweep did not stop");
 
     unsigned meterAttempts = 0;
@@ -826,7 +843,7 @@ void testPosVoltageSweep()
     faultMeasure->click();
     require(waitUntil([&] { return faultRetry->isVisible(); }, 20000), "second V7 error did not pause");
     action(failure, "tuStopAction")->click();
-    require(waitUntil([&] { return failure.findChild<QLineEdit*>("tuCompletionOperator")->isVisible(); }, 20000),
+    require(waitUntil([&] { return failure.findChild<QPushButton*>("brpCompletionBack")->isVisible(); }, 20000),
             "operator could not end the paused scenario");
     require(failure.findChild<QLabel*>("brpCompletionCause")->text().contains(QStringLiteral("Ошибка В7")),
             "operator completion screen hid the concrete equipment failure");
@@ -878,11 +895,12 @@ void testHistoryAfterCrash()
         QLockFile lock(brpPowerLockPath());
         lock.setStaleLockTime(0);
         require(lock.tryLock(), "crashed process permanently locked stand recovery");
-        rememberPendingPowerOff(pending->supply, PendingIsdRoute{QStringLiteral("127.0.0.1"), 9, 13});
+        rememberPendingPowerOff(pending->supply, PendingIsdRoute{QStringLiteral("127.0.0.1"), 17, 13, 7, 5});
         const auto analogPending = readPendingPowerOff();
         require(analogPending && analogPending->supply.expectedSerial == "TEST-AKIP"
                 && analogPending->route && analogPending->route->host == QStringLiteral("127.0.0.1")
-                && analogPending->route->signalRelay == 9 && analogPending->route->returnRelay == 13,
+                && analogPending->route->signalRelay == 17 && analogPending->route->returnRelay == 13
+                && analogPending->route->sourceBusRelay == 7 && analogPending->route->targetBusRelay == 5,
                 "analog recovery guard lost the ISD route");
         clearPendingPowerOff();
         require(!readPendingPowerOff(), "confirmed power recovery did not clear the guard");
@@ -913,7 +931,7 @@ void testHistoryAfterCrash()
             "a new run overwrote the interrupted run");
     action(restarted, "tuStopAction")->click();
     require(waitUntil([&] {
-        return restarted.findChild<QLineEdit*>("tuCompletionOperator")->isVisible();
+        return restarted.findChild<QPushButton*>("brpCompletionBack")->isVisible();
     }, 20000), "restarted run did not exit");
     if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
     else qputenv("TU_REPORT_DIR", previous);
@@ -939,6 +957,7 @@ int main(int argc, char** argv)
             return application.exec();
         }
         testHistoryAfterCrash();
+        testPreviousVoltageRemainsVisible();
         testPosVoltageSweep();
         testIsdPreparation();
 #if BRP_ENABLE_MANUAL_TESTS

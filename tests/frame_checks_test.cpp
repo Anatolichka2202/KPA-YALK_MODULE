@@ -208,16 +208,18 @@ int main(int argc, char** argv)
             require(byNumber(row).pointTargets == std::vector<double>{0.0, 20.0, 40.0},
                     "0 to 40 V channels must measure both endpoints and midpoint");
         const auto requireRelayRoute = [&](int row, std::size_t channel, unsigned connector,
-                                           unsigned signal, unsigned returnRelay) {
+                                           unsigned signal, unsigned returnRelay,
+                                           unsigned sourceBus = 0, unsigned targetBus = 0) {
             const auto& route = byNumber(row).relayRoutes.at(channel);
             require(route.connector == connector && route.signalRelay == signal
-                && route.returnRelay == returnRelay, "frame address has the wrong YAGR relay pair");
+                && route.returnRelay == returnRelay && route.sourceBusRelay == sourceBus
+                && route.targetBusRelay == targetBus, "frame address has the wrong YAGR route");
         };
         for (unsigned channel = 0; channel < 4; ++channel)
             requireRelayRoute(1, channel, 5, 1 + channel, 5 + channel);
         requireRelayRoute(2, 0, 6, 34, 38);
-        requireRelayRoute(3, 0, 5, 9, 13);
-        requireRelayRoute(4, 0, 5, 10, 14);
+        requireRelayRoute(3, 0, 5, 17, 13, 7, 5);
+        requireRelayRoute(4, 0, 5, 17, 14, 7, 6);
         requireRelayRoute(5, 0, 6, 41, 45);
         require(byNumber(10).relayRoutes.empty(), "unverified dry-contact route must remain manual");
 
