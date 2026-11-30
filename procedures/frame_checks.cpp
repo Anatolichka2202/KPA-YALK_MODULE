@@ -285,8 +285,8 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
             }
         }
         if (check.automaticVoltage && (!check.scale || check.pointTargets.empty()
-            || check.relayRoutes.empty() || check.unverifiedConversion))
-            throw std::runtime_error("Для автоматического воздействия нужны подтверждённая шкала, точки и реле.");
+            || check.relayRoutes.empty()))
+            throw std::runtime_error("Для автоматического воздействия нужны диапазон, точки и реле.");
         std::set<std::string> addresses;
         for (const auto& address : check.addresses) {
             const auto layout = orbita::m16GroupChannel(address);

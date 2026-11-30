@@ -1916,10 +1916,12 @@ struct BrpTuWindow::Impl {
         for (std::size_t index = 0; index < checks.size(); ++index) {
             if (!checks[index].voltagePointRequirement.empty()) voltageOrder.push_back(index);
         }
-        // Сначала проходим подтверждённые автоматические точки, пока стенд
-        // подготовлен. Диагностические замеры потребуют действий оператора.
+        // Сначала проходим автоматические точки с подтверждённой характеристикой,
+        // затем диагностические замеры, для которых ещё нет критерия приёмки.
         std::stable_partition(voltageOrder.begin(), voltageOrder.end(),
-            [this](std::size_t index) { return usesAutomaticVoltage(index); });
+            [this](std::size_t index) {
+                return usesAutomaticVoltage(index) && !checks[index].unverifiedConversion;
+            });
         for (const auto index : voltageOrder) {
             const auto& check = checks[index];
             const auto& targets = !simulation && !check.hardwarePointTargets.empty()
@@ -3478,9 +3480,7 @@ struct BrpTuWindow::Impl {
         auto verdict = RunVerdict::Incomplete;
         const auto target = currentStage >= 3 ? pointTargets.at(currentStage - 3) : std::nullopt;
         if (stimulus) detail += stimulusDetail(*stimulus);
-        if (!simulation && check.unverifiedConversion) {
-            detail += QStringLiteral(" Диагностическая точка: пересчёт кодов для этого исполнения не подтверждён.");
-        } else if (target && stimulus && (!stimulus->outputEnabled
+        if (target && stimulus && (!stimulus->outputEnabled
                    || std::abs(stimulus->measuredVoltageV - *target) > check.targetWindowVolts)) {
             verdict = RunVerdict::Error;
             detail += QStringLiteral(" АКИП не подтвердил уставку %1 В.").arg(format(*target));
@@ -3489,6 +3489,8 @@ struct BrpTuWindow::Impl {
             if (!simulation) verdict = RunVerdict::Error;
             detail += QStringLiteral(" В7 не подтвердил воздействие %1 В (окно ±%2 В); точка не оценена.")
                 .arg(format(*target), format(check.targetWindowVolts));
+        } else if (!simulation && check.unverifiedConversion) {
+            detail += QStringLiteral(" Диагностическая точка: пересчёт кодов для этого исполнения не подтверждён.");
         } else if (compared.toleranceVolts) {
             const auto limit = *compared.toleranceVolts;
             // В крайних заданных точках окно В7 допускает смещение относительно 0 и 40 В.

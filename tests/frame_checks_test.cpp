@@ -102,9 +102,9 @@ int main(int argc, char** argv)
             require(found != checks.end(), "required row is missing");
             return *found;
         };
-        require(byNumber(1).unverifiedConversion && !byNumber(1).automaticVoltage
+        require(byNumber(1).unverifiedConversion && byNumber(1).automaticVoltage
             && byNumber(3).automaticVoltage && byNumber(4).automaticVoltage && byNumber(5).automaticVoltage,
-            "automatic voltage was enabled for an unverified transfer characteristic");
+            "automatic stimulus must include diagnostic POS points");
         require(!byNumber(10).stateInstructions[0].empty() && !byNumber(10).stateInstructions[1].empty(),
             "dry contact method has no instructions for both states");
 
@@ -215,7 +215,8 @@ int main(int argc, char** argv)
                 && route.returnRelay == returnRelay && route.sourceBusRelay == sourceBus
                 && route.targetBusRelay == targetBus, "frame address has the wrong YAGR route");
         };
-        require(byNumber(1).relayRoutes.empty(), "unverified POS contact pairs must not be offered for commutation");
+        for (unsigned channel = 0; channel < 4; ++channel)
+            requireRelayRoute(1, channel, 5, 17, 5 + channel, 7, 1 + channel);
         requireRelayRoute(2, 0, 6, 34, 38);
         requireRelayRoute(3, 0, 5, 17, 13, 7, 5);
         requireRelayRoute(4, 0, 5, 17, 14, 7, 6);
