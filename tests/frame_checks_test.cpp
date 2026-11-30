@@ -210,10 +210,21 @@ int main(int argc, char** argv)
                 "diagnostic must distinguish M16 groups from actual RS485 payload");
 
         CodeRange codes;
+        codes.collectRaw = true;
         require(!codes.matches(0, 1023), "missing samples cannot pass");
         codes.consume(groupWordsAt(0), checks.front(), 0);
         require(codes.count == 16 && codes.matches(512, 512) && !codes.matches(0, 511),
                 "wrong code range or count");
+        const auto stats = codes.statistics();
+        require(codes.raw.size() == codes.count && stats && stats->mean == 512
+            && stats->median == 512 && stats->p95 == 512 && stats->p99 == 512,
+            "diagnostic raw samples or statistics are incorrect");
+        CodeRange combined;
+        combined.collectRaw = true;
+        combined.merge(codes);
+        combined.merge(codes);
+        require(combined.raw.size() == 32 && combined.statistics()->mean == 512,
+            "merging frame groups discarded diagnostic samples");
 
         const auto point = compareVoltage(*byNumber(3).scale, codes, 20.10, 20.10);
         require(point.toleranceVolts && std::abs(*point.toleranceVolts - 0.4) < 1e-9,

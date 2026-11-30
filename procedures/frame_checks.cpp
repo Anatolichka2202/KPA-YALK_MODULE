@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <chrono>
 #include <thread>
+#include <numeric>
 
 namespace miltech::brp {
 namespace {
@@ -339,7 +340,8 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
 }
 
 void CodeRange::consume(const std::vector<uint16_t>& words,
-                        const FrameCheck& check, std::size_t channel)
+                        const FrameCheck& check, std::size_t channel, int group, int cycle,
+                        std::int64_t elapsedNanoseconds)
 {
     if (words.size() != groupWords) return;
     const auto layout = check.layouts.at(channel);
@@ -348,6 +350,9 @@ void CodeRange::consume(const std::vector<uint16_t>& words,
         const auto payload = words[word] & 0x7FF;
         const auto value = (payload >> check.shifts[channel]) & mask;
         if (payload == 0x2AA) ++fillCount;
+        if (collectRaw)
+            raw.push_back({static_cast<uint16_t>(payload), value, static_cast<unsigned>(word),
+                group, cycle, elapsedNanoseconds});
         minimum = count ? std::min(minimum, value) : value;
         maximum = count ? std::max(maximum, value) : value;
         ++count;
@@ -361,6 +366,25 @@ void CodeRange::merge(const CodeRange& group)
     maximum = count ? std::max(maximum, group.maximum) : group.maximum;
     count += group.count;
     fillCount += group.fillCount;
+    if (collectRaw) raw.insert(raw.end(), group.raw.begin(), group.raw.end());
+}
+
+std::optional<CodeStatistics> CodeRange::statistics() const
+{
+    if (raw.empty() || raw.size() != count) return std::nullopt;
+    std::vector<unsigned> values;
+    values.reserve(raw.size());
+    for (const auto& sample : raw)
+        if (sample.payload != 0x2AA) values.push_back(sample.code);
+    if (values.empty()) return std::nullopt;
+    std::sort(values.begin(), values.end());
+    const auto percentile = [&](unsigned p) {
+        return values.at((p * values.size() + 99) / 100 - 1);
+    };
+    const auto n = values.size();
+    return CodeStatistics{std::accumulate(values.begin(), values.end(), 0.0) / n,
+        (static_cast<double>(values[(n - 1) / 2]) + values[n / 2]) / 2.0,
+        percentile(95), percentile(99)};
 }
 
 std::optional<int> M16PresenceWindow::observe(int group, int cycle, std::size_t wordCount)

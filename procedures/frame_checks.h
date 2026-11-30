@@ -138,12 +138,32 @@ struct FrameCheck {
 
 std::vector<FrameCheck> loadFrameChecks(const std::string& yaml);
 
+struct RawAnalogSample {
+    uint16_t payload;
+    unsigned code;
+    unsigned wordIndex;
+    int group;
+    int cycle;
+    std::int64_t elapsedNanoseconds;
+};
+
+struct CodeStatistics {
+    double mean;
+    double median;
+    unsigned p95;
+    unsigned p99;
+};
+
 struct CodeRange {
     unsigned count = 0;
     unsigned minimum = 0;
     unsigned maximum = 0;
     unsigned fillCount = 0;
-    void consume(const std::vector<uint16_t>& words, const FrameCheck& check, std::size_t channel);
+    bool collectRaw = false;
+    std::vector<RawAnalogSample> raw;
+    void consume(const std::vector<uint16_t>& words, const FrameCheck& check, std::size_t channel,
+                 int group = 0, int cycle = 0, std::int64_t elapsedNanoseconds = 0);
+    std::optional<CodeStatistics> statistics() const;
     void merge(const CodeRange& group);
     bool matches(unsigned expectedMin, unsigned expectedMax) const;
 };

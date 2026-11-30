@@ -25,6 +25,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QSaveFile>
+#include <QTextStream>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -124,6 +125,7 @@ struct DrivenAnalogResult {
     std::optional<double> after;
     QString error;
     bool cleanupPending = false;
+    bool cleanupConfirmed = false;
     std::optional<qint64> settleMilliseconds;
     std::optional<tu::hardware::PowerState> stimulus;
 };
@@ -323,6 +325,10 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                     throw std::runtime_error("АКИП вышел из окна уставки до захвата M16.");
                 if (cancelled.load()) return;
                 if (holdMilliseconds) {
+                    result.codes = capture();
+                    if (cancelled.load()) return;
+                    if (!result.codes.count || result.codes.fillCount)
+                        throw std::runtime_error("Нет целостной выборки M16 при удержании.");
                     QElapsedTimer hold;
                     hold.start();
                     while (!cancelled.load() && hold.elapsed() < holdMilliseconds) {
@@ -354,6 +360,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
             [&] {
                 clearPendingPowerOff();
                 result.cleanupPending = false;
+                result.cleanupConfirmed = true;
             }
         };
         executeAnalogPoint(io, cancelled);
@@ -1777,25 +1784,8 @@ struct BrpTuWindow::Impl {
         try {
             const auto profile = loadStand(root);
             if (!profile["bb_pr_signal"] || !profile["bb_pr_signal"].IsMap()) {
-                if (manualIsdRoute) {
-                    for (int i = 0; i < manualIsdRoute->count(); ++i)
-                        if (manualIsdRoute->itemText(i).startsWith(QStringLiteral("ББ ПР"))) {
-                            manualIsdRoute->setCurrentIndex(i);
-                            break;
-                        }
-                }
-                if (currentStage < 0 && manualIsdArm && manualIsdArm->isChecked()
-                    && isdReady && manualIsdRoute && manualIsdRoute->currentIndex() >= 0
-                    && manualIsdRoute->currentText().startsWith(QStringLiteral("ББ ПР"))) {
-                    appendLog(QStringLiteral("ББ ПР: ручная коммутация известной аналоговой пары X5 "
-                        "на 200 мс. Это не управление напряжением отдельного источника."));
-                    startManualIsdRoute(true);
-                } else {
-                    appendLog(QStringLiteral("ББ ПР: выбран известный маршрут аналогового входа X5. "
-                        "Отдельный выход bb_pr_signal не задан. Подготовьте ИСД, подтвердите "
-                        "питание/подключение и повторно нажмите для ручной проверки пары; "
-                        "напряжение на входе контролируйте отдельно."));
-                }
+                appendLog(QStringLiteral("ББ ПР: отдельный выход bb_pr_signal не задан. "
+                    "Команда не отправлена; для аналоговой диагностики отдельно выберите маршрут."));
                 return;
             }
         } catch (const std::exception& error) {
@@ -2669,6 +2659,15 @@ struct BrpTuWindow::Impl {
         const auto& check = checks.at(checkIndex);
         if (!check.automaticVoltage || !check.scale) return;
         const auto address = QString::fromStdString(check.addresses.at(channel));
+        {
+            std::lock_guard<std::mutex> lock(dataMutex);
+            const auto sample = monitorAnalog.constFind(address);
+            if (sample == monitorAnalog.cend() || sample->latestFill
+                || std::chrono::steady_clock::now() - sample->latestAt > std::chrono::seconds(1)) {
+                appendLog(QStringLiteral("Нет свежих данных выбранного адреса M16."));
+                return;
+            }
+        }
         if (!trendChannel || trendChannel->findData(address) < 0) {
             appendLog(QStringLiteral("Для удержания добавьте адрес %1 в текущий монитор M16.").arg(address));
             return;
@@ -2703,10 +2702,17 @@ struct BrpTuWindow::Impl {
         manualHoldBack = false;
         manualIsdBusy = true;
         manualHoldAddress = address;
+        {
+            std::lock_guard<std::mutex> lock(dataMutex);
+            activeCheck = checkIndex;
+            activeChannel = channel;
+            simulatedVoltagePoint.reset();
+        }
+        ++pointId;
         manualHoldStatus->setText(QStringLiteral("%1 · подготовка %2 В").arg(address).arg(target));
         auto* watcher = new QFutureWatcher<DrivenAnalogResult>(&window);
         manualHoldWatcher = watcher;
-        QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher] {
+        QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, target] {
             const auto result = watcher->result();
             manualHoldWatcher = nullptr;
             watcher->deleteLater();
@@ -2714,10 +2720,19 @@ struct BrpTuWindow::Impl {
             standPowerLock.reset();
             if (result.cleanupPending || !result.error.isEmpty()) invalidateIsdPreparation();
             if (manualIsdArm) manualIsdArm->setChecked(false);
+            if (result.codes.count) {
+                const auto& check = checks.at(activeCheck);
+                const auto path = saveAnalogDiagnostic(result.codes, check, activeChannel,
+                    result.before, result.after, result.stimulus, target, result.cleanupConfirmed,
+                    QStringLiteral("manual_hold"));
+                if (!path.isEmpty()) appendLog(QStringLiteral("Диагностическая выборка: %1").arg(path));
+            }
             const auto message = result.cleanupPending
                 ? QStringLiteral("Снятие воздействия НЕ подтверждено. Требуется восстановление OFF: %1").arg(result.error)
-                : result.error.isEmpty() ? QStringLiteral("Удержание завершено, OFF подтверждён.")
-                    : QStringLiteral("Ошибка удержания; OFF подтверждён: %1").arg(result.error);
+                : result.cleanupConfirmed
+                    ? (result.error.isEmpty() ? QStringLiteral("Удержание завершено, OFF подтверждён.")
+                       : QStringLiteral("Ошибка удержания; OFF подтверждён: %1").arg(result.error))
+                    : QStringLiteral("Удержание не запущено или подготовка прервана: %1").arg(result.error);
             manualHoldStatus->setText(message);
             appendLog(message);
             if (result.cleanupPending) closeWhenStopped = false;
@@ -2736,7 +2751,20 @@ struct BrpTuWindow::Impl {
                 if (cancelManualHold.load()) return DrivenAnalogResult{};
                 const auto discovered = discoverPowerPorts(profile, rs485);
                 return driveAnalogPoint(root, discovered, host, rs485, route, target, windowV,
-                    cancelManualHold, [] { return CodeRange{}; },
+                    cancelManualHold, [this] {
+                        beginFrameCapture();
+                        for (;;) {
+                            {
+                                std::lock_guard<std::mutex> lock(dataMutex);
+                                if (cancelManualHold.load() || groupGap || captureClock.elapsed() >= captureTimeoutMs
+                                    || groupCount == groupsPerSecond) {
+                                    reading = false;
+                                    return groupCount == groupsPerSecond && !groupGap ? codes : CodeRange{};
+                                }
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        }
+                    },
                     [this](const DrivenAnalogResult&, const QString& phase) {
                         QMetaObject::invokeMethod(&window, [this, phase] {
                             if (manualHoldWatcher) manualHoldStatus->setText(manualHoldAddress + QStringLiteral(" · ") + phase);
@@ -3188,6 +3216,8 @@ struct BrpTuWindow::Impl {
         ++groupCount;
         const auto& check = checks.at(activeCheck);
         CodeRange groupCodes;
+        groupCodes.collectRaw = check.scale.has_value();
+        const auto elapsedNs = captureClock.nsecsElapsed();
         if (simulatedVoltagePoint) {
             // Меняются только полезные биты выбранного канала в уже принятой группе.
             // Проверка номеров, полноты и сбор экстремумов идут обычным путём.
@@ -3198,9 +3228,9 @@ struct BrpTuWindow::Impl {
             const auto data = (simulatedVoltagePoint->frameCode << shift) & mask;
             for (auto slot = layout.firstWord; slot < words.size(); slot += layout.stride)
                 groupWordsForPoint[slot] = static_cast<uint16_t>((words[slot] & ~mask) | data);
-            groupCodes.consume(groupWordsForPoint, check, activeChannel);
+            groupCodes.consume(groupWordsForPoint, check, activeChannel, group, cycle, elapsedNs);
         } else {
-            groupCodes.consume(words, check, activeChannel);
+            groupCodes.consume(words, check, activeChannel, group, cycle, elapsedNs);
         }
         codes.merge(groupCodes);
         // Один элемент на группу. Кривые показывают реальные крайние
@@ -3224,8 +3254,16 @@ struct BrpTuWindow::Impl {
     void update()
     {
         const auto sourceError = bridge->lastError();
-        if (manualHoldWatcher && (!trendChannel || trendChannel->currentData().toString() != manualHoldAddress)) {
-            cancelManualHold.store(true);
+        if (manualHoldWatcher) {
+            bool fresh = false;
+            {
+                std::lock_guard<std::mutex> lock(dataMutex);
+                const auto sample = monitorAnalog.constFind(manualHoldAddress);
+                fresh = sample != monitorAnalog.cend() && !sample->latestFill
+                    && std::chrono::steady_clock::now() - sample->latestAt <= std::chrono::seconds(1);
+            }
+            if (!fresh || !trendChannel || trendChannel->currentData().toString() != manualHoldAddress)
+                cancelManualHold.store(true);
         }
         if (!sourceError.empty() || !bridge->isRunning()) {
             endSession(QStringLiteral("Ошибка потока Орбита: %1").arg(QString::fromStdString(sourceError)));
@@ -3608,6 +3646,8 @@ struct BrpTuWindow::Impl {
     {
         std::lock_guard<std::mutex> lock(dataMutex);
         codes = {};
+        codes.collectRaw = checks.at(activeCheck).scale.has_value();
+        captureStartedUtc = QDateTime::currentDateTimeUtc();
         minimumTrace.clear();
         maximumTrace.clear();
         groupCount = 0;
@@ -3666,6 +3706,56 @@ struct BrpTuWindow::Impl {
         watcher->setFuture(QtConcurrent::run(readMeter, root));
     }
 
+    QString saveAnalogDiagnostic(const CodeRange& sample, const FrameCheck& check, std::size_t channel,
+        std::optional<double> before, std::optional<double> after,
+        const std::optional<tu::hardware::PowerState>& stimulus, std::optional<double> target,
+        bool cleanupConfirmed, const QString& mode)
+    {
+        if (simulation || sample.raw.empty()) return {};
+        try {
+            const auto folder = QFileInfo(brpPowerLockPath()).dir().filePath(QStringLiteral("diagnostics"));
+            if (!QDir().mkpath(folder)) throw std::runtime_error("Не удалось создать каталог диагностики.");
+            const auto runId = currentStage >= 3 ? QString::fromStdString(run.runId) : QStringLiteral("MANUAL");
+            const auto step = currentStage >= 3 ? QString::fromStdString(run.steps[currentStage].nodeId) : mode;
+            const auto path = QDir(folder).filePath(QStringLiteral("%1_%2_%3.csv").arg(runId, step,
+                QUuid::createUuid().toString(QUuid::Id128)));
+            QSaveFile file(path);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+                throw std::runtime_error("Не удалось открыть файл диагностики.");
+            QTextStream out(&file);
+            const auto val = [](const std::optional<double>& value) {
+                return value ? QString::number(*value, 'g', 12) : QString{};
+            };
+            out << "# mode=" << mode << "\n# address=" << QString::fromStdString(check.addresses.at(channel))
+                << "\n# capture_start_utc=" << captureStartedUtc.toString(Qt::ISODateWithMs)
+                << "\n# run=" << runId << "\n# point=" << step << "\n# point_id=" << pointId
+                << "\n# target_v=" << val(target) << "\n# v7_before_v=" << val(before)
+                << "\n# v7_after_v=" << val(after)
+                << "\n# sample_count=" << sample.count << "\n# fill_count=" << sample.fillCount
+                << "\n# route_off_confirmed=" << (cleanupConfirmed ? "yes" : "not_recorded");
+            if (stimulus)
+                out << "\n# akip_measured_v=" << stimulus->measuredVoltageV
+                    << "\n# akip_measured_a=" << stimulus->measuredCurrentA
+                    << "\n# akip_output=" << (stimulus->outputEnabled ? "ON" : "OFF");
+            if (const auto stats = sample.statistics())
+                out << "\n# mean=" << stats->mean << "\n# median=" << stats->median
+                    << "\n# p95=" << stats->p95 << "\n# p99=" << stats->p99;
+            out << "\nindex,group,cycle,word_index,group_elapsed_ns,payload,code,fill\n";
+            std::size_t index = 0;
+            for (const auto& raw : sample.raw)
+                out << static_cast<qulonglong>(index++) << ',' << raw.group << ',' << raw.cycle
+                    << ',' << raw.wordIndex << ',' << static_cast<qlonglong>(raw.elapsedNanoseconds)
+                    << ',' << raw.payload << ',' << raw.code << ',' << (raw.payload == 0x2AA ? 1 : 0) << '\n';
+            out.flush();
+            if (out.status() != QTextStream::Ok || !file.commit())
+                throw std::runtime_error("Не удалось сохранить диагностическую выборку.");
+            return path;
+        } catch (const std::exception& error) {
+            appendLog(QStringLiteral("Ошибка сохранения диагностической выборки: %1").arg(QString::fromUtf8(error.what())));
+            return {};
+        }
+    }
+
     static QString stimulusDetail(const tu::hardware::PowerState& state)
     {
         return QStringLiteral(" АКИП при замере: %1, %2 В, %3 А.")
@@ -3696,6 +3786,13 @@ struct BrpTuWindow::Impl {
         auto verdict = RunVerdict::Incomplete;
         const auto target = currentStage >= 3 ? pointTargets.at(currentStage - 3) : std::nullopt;
         if (stimulus) detail += stimulusDetail(*stimulus);
+        if (const auto stats = codes.statistics()) {
+            detail += QStringLiteral(" Сырые коды: среднее %1, медиана %2, P95 %3, P99 %4.")
+                .arg(format(stats->mean), format(stats->median)).arg(stats->p95).arg(stats->p99);
+        }
+        const auto diagnosticPath = saveAnalogDiagnostic(codes, check, activeChannel, referenceBefore,
+            result.volts, stimulus, target, stimulus.has_value(), QStringLiteral("comparison"));
+        if (!diagnosticPath.isEmpty()) detail += QStringLiteral(" Выборка: %1.").arg(diagnosticPath);
         if (target && stimulus && (!stimulus->outputEnabled
                    || std::abs(stimulus->measuredVoltageV - *target) > check.targetWindowVolts)) {
             verdict = RunVerdict::Error;
@@ -3746,6 +3843,13 @@ struct BrpTuWindow::Impl {
                 {"yagr_min_v", format(compared.minimumVolts).toStdString()},
                 {"yagr_max_v", format(compared.maximumVolts).toStdString()}
             };
+            if (!diagnosticPath.isEmpty()) value.attributes["diagnostic_csv"] = diagnosticPath.toStdString();
+            if (const auto stats = codes.statistics()) {
+                value.attributes["code_mean"] = format(stats->mean).toStdString();
+                value.attributes["code_median"] = format(stats->median).toStdString();
+                value.attributes["code_p95"] = std::to_string(stats->p95);
+                value.attributes["code_p99"] = std::to_string(stats->p99);
+            }
             if (stimulus) {
                 value.attributes["akip_output"] = stimulus->outputEnabled ? "ON" : "OFF";
                 value.attributes["akip_measured_v"] = format(stimulus->measuredVoltageV).toStdString();
@@ -4006,6 +4110,7 @@ struct BrpTuWindow::Impl {
     QSerialPort serial;
     QTimer send, refresh, powerMonitor;
     QElapsedTimer gateClock, captureClock;
+    QDateTime captureStartedUtc;
     std::unique_ptr<ISampleSource> source;
     std::unique_ptr<orbita::Orbita> decoder;
     std::unique_ptr<miltech::integration::OrbitaSampleBridge> bridge;
