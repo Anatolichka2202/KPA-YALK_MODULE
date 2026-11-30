@@ -251,10 +251,10 @@ int main(int argc, char** argv)
                 && route.targetBusRelay == targetBus, "frame address has the wrong YAGR route");
         };
         for (unsigned channel = 0; channel < 4; ++channel)
-            requireRelayRoute(1, channel, 5, 17, 5 + channel, 7, 1 + channel);
+            requireRelayRoute(1, channel, 5, 1 + channel, 5 + channel);
         requireRelayRoute(2, 0, 6, 34, 38);
-        requireRelayRoute(3, 0, 5, 17, 13, 7, 5);
-        requireRelayRoute(4, 0, 5, 17, 14, 7, 6);
+        requireRelayRoute(3, 0, 5, 9, 13);
+        requireRelayRoute(4, 0, 5, 10, 14);
         requireRelayRoute(5, 0, 6, 41, 45);
         require(byNumber(10).relayRoutes.empty(), "unverified dry-contact route must remain manual");
 

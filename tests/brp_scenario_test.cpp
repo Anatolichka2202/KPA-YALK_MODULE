@@ -289,10 +289,10 @@ void testManualIsdConfiguration()
     int bbSu = -1;
     for (int index = 0; index < routes->count(); ++index)
         if (routes->itemText(index).startsWith(QStringLiteral("ББ СУ"))) bbSu = index;
-    require(bbSu >= 0, "common-bus route not available for controlled hold");
+    require(bbSu >= 0, "X5 route not available for controlled hold");
     routes->setCurrentIndex(bbSu);
     require(target->count() == 3 && !off->isEnabled() && !pulse->isEnabled(),
-            "common bus must not be controlled as a direct relay pair");
+            "X5 must not be controlled as an uncontrolled direct relay pulse");
     require(probe->isEnabled() && !holdStart->isEnabled() && !holdStop->isEnabled(),
             "manual hold must not energize without preparation, live M16 and operator arm");
     arm->setChecked(true);

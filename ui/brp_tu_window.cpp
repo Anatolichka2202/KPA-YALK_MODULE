@@ -254,6 +254,8 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
 {
     DrivenAnalogResult result;
     try {
+        if (route.connector == 5 && !profile["isd"]["x5_cable_verified"].as<bool>(false))
+            throw std::runtime_error("X5: редакция физического кабеля не подтверждена в профиле стенда. Воздействие заблокировано.");
         verifyStimulusSupplyOff(profile, rs485);
         const auto stimulus = profile["stimulus_akip"];
         auto config = akipDevice(stimulus);
@@ -2616,6 +2618,7 @@ struct BrpTuWindow::Impl {
             if (manualIsdRoute) manualIsdRoute->setEnabled(free);
             const int selected = manualIsdRoute ? manualIsdRoute->currentIndex() : -1;
             const bool direct = selected >= 0 && static_cast<std::size_t>(selected) < manualIsdRoutes.size()
+                && manualIsdRoutes[selected].connector == 6
                 && !manualIsdRoutes[selected].sourceBusRelay;
             if (manualIsdOffButton)
                 manualIsdOffButton->setEnabled(free && direct);
@@ -2681,6 +2684,9 @@ struct BrpTuWindow::Impl {
         unsigned holdMs = 0;
         try {
             profile = loadStand(root);
+            if (manualIsdRoutes.at(selected).connector == 5
+                && !profile["isd"]["x5_cable_verified"].as<bool>(false))
+                throw std::runtime_error("X5: сначала подтвердите редакцию физического кабеля в профиле стенда.");
             if (!profile["stimulus_akip"]["enabled"].as<bool>(false))
                 throw std::runtime_error("Активный АКИП отключён в профиле.");
             holdMs = profile["stimulus_akip"]["manual_hold_ms"].as<unsigned>(20000);
@@ -2821,8 +2827,8 @@ struct BrpTuWindow::Impl {
             return;
         }
         const auto route = manualIsdRoutes.at(static_cast<std::size_t>(selected));
-        if (route.sourceBusRelay) {
-            appendLog(QStringLiteral("Маршрут общей шины доступен только через контролируемое удержание."));
+        if (route.connector != 6 || route.sourceBusRelay) {
+            appendLog(QStringLiteral("Маршрут X5 доступен только через контролируемое удержание."));
             return;
         }
         const QString label = manualIsdRoute->currentText();

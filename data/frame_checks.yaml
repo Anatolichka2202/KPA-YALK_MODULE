@@ -9,13 +9,13 @@ checks:
     cell: ЯГР1
     addresses: [M16P1A10B20T01, M16P1A10B30T01, M16P1A10B40T01, M16P1A10B50T01]
     channel_names: [ПОС1, ПОС2, ПОС3, ПОС4]
-    # Через 5К1 ИП+ поступает на CH7, затем общая шина подаёт его на CH1–CH4.
-    # ИП− идёт через 2К1–2К4 к возврату соответствующей группы.
+    # Схема_кабеля_КПА.SchDoc (ЯГР3, X5): прямые контактные группы 1К/2К.
+    # Кандидат новой разводки; до подтверждения физического кабеля воздействие запрещено.
     isd_relay_routes:
-      - {connector: 5, signal: 17, return: 5, source_bus: 7, target_bus: 1}
-      - {connector: 5, signal: 17, return: 6, source_bus: 7, target_bus: 2}
-      - {connector: 5, signal: 17, return: 7, source_bus: 7, target_bus: 3}
-      - {connector: 5, signal: 17, return: 8, source_bus: 7, target_bus: 4}
+      - {connector: 5, signal: 1, return: 5}
+      - {connector: 5, signal: 2, return: 6}
+      - {connector: 5, signal: 3, return: 7}
+      - {connector: 5, signal: 4, return: 8}
     voltage_point_tu: 3.2.1.6.3
     unverified_conversion: true
     scale: {min_v: 0, max_v: 3.3, min_code: 0, max_code: 1023, tolerance_percent: 1}
@@ -41,9 +41,8 @@ checks:
     voltage_point_tu: 3.2.1.7.3
     cell: ЯГР1
     addresses: [M16P1A10B60C11T01]
-    # ЯГР-3: X5 5К1 подаёт ИП+ на CH7, общая шина соединяет CH7 с CH5.
-    # Возврат группы 5 идёт к ИП− через X5 4К1.
-    isd_relay_routes: [{connector: 5, signal: 17, return: 13, source_bus: 7, target_bus: 5}]
+    # Схема_кабеля_КПА.SchDoc: прямые контактные группы 3К/4К, без общей шины.
+    isd_relay_routes: [{connector: 5, signal: 9, return: 13}]
     scale: {min_v: 0, max_v: 40, min_code: 0, max_code: 1023, tolerance_percent: 1}
     point_targets_v: [0, 20, 40]
     point_target_window_v: 0.4
@@ -55,8 +54,8 @@ checks:
     voltage_point_tu: 3.2.1.7.3
     cell: ЯГР1
     addresses: [M16P1A10B60C21T01]
-    # Тот же ввод источника через CH7, сигнал группы 6 на CH6, возврат через 4К2.
-    isd_relay_routes: [{connector: 5, signal: 17, return: 14, source_bus: 7, target_bus: 6}]
+    # Схема_кабеля_КПА.SchDoc: прямые контактные группы 3К/4К, без общей шины.
+    isd_relay_routes: [{connector: 5, signal: 10, return: 14}]
     scale: {min_v: 0, max_v: 40, min_code: 0, max_code: 1023, tolerance_percent: 1}
     point_targets_v: [0, 20, 40]
     point_target_window_v: 0.4
