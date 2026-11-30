@@ -281,15 +281,20 @@ void testManualIsdConfiguration()
     auto* bbPr = real.findChild<QPushButton*>("brpIssueBbPr");
     require(host && host->text() == QStringLiteral("192.168.0.101"),
             "ISD host was not initialized from the stand profile");
-    require(routes && routes->count() == 2 && probe && off && pulse && arm,
-            "manual ISD probe, route map or controlled relays are missing");
+    auto* holdStart = real.findChild<QPushButton*>("brpManualHoldStart");
+    auto* holdStop = real.findChild<QPushButton*>("brpManualHoldStop");
+    auto* target = real.findChild<QComboBox*>("brpManualHoldTarget");
+    require(routes && routes->count() >= 8 && probe && off && pulse && arm && holdStart && holdStop && target,
+            "manual route map or controlled hold is missing");
+    int bbSu = -1;
     for (int index = 0; index < routes->count(); ++index)
-        require(!routes->itemText(index).startsWith(QStringLiteral("ББ СУ"))
-            && !routes->itemText(index).startsWith(QStringLiteral("ББ ПР"))
-            && !routes->itemText(index).startsWith(QStringLiteral("ПОС")),
-            "a common-bus or unverified route leaked into direct relay operation");
-    require(probe->isEnabled() && off->isEnabled() && !pulse->isEnabled(),
-            "manual ISD relay must never energize without preparation and operator arm");
+        if (routes->itemText(index).startsWith(QStringLiteral("ББ СУ"))) bbSu = index;
+    require(bbSu >= 0, "common-bus route not available for controlled hold");
+    routes->setCurrentIndex(bbSu);
+    require(target->count() == 3 && !off->isEnabled() && !pulse->isEnabled(),
+            "common bus must not be controlled as a direct relay pair");
+    require(probe->isEnabled() && !holdStart->isEnabled() && !holdStop->isEnabled(),
+            "manual hold must not energize without preparation, live M16 and operator arm");
     arm->setChecked(true);
     routes->setCurrentIndex(1);
     require(!arm->isChecked() && !pulse->isEnabled(),

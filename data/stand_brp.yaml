@@ -42,6 +42,8 @@ stimulus_akip:
   settle_timeout_ms: 5000
   settle_poll_ms: 150
   settle_samples: 3
+  # Максимальная длительность одной инженерной точки; автоматическое снятие.
+  manual_hold_ms: 20000
 
 isd_baseline:
   # На этом стенде кабели ЯГР подключены к X5/X6: контактные реле 1–48.
