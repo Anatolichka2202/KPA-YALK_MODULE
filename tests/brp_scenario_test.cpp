@@ -284,7 +284,9 @@ void testManualIsdConfiguration()
     auto* holdStart = real.findChild<QPushButton*>("brpManualHoldStart");
     auto* holdStop = real.findChild<QPushButton*>("brpManualHoldStop");
     auto* target = real.findChild<QComboBox*>("brpManualHoldTarget");
-    require(routes && routes->count() >= 8 && probe && off && pulse && arm && holdStart && holdStop && target,
+    auto* meterLocation = real.findChild<QComboBox*>("brpManualHoldMeterLocation");
+    require(routes && routes->count() >= 8 && probe && off && pulse && arm && holdStart && holdStop && target
+            && meterLocation && meterLocation->findData(QStringLiteral("yagr_input")) >= 0,
             "manual route map or controlled hold is missing");
     int bbSu = -1;
     for (int index = 0; index < routes->count(); ++index)
@@ -299,6 +301,10 @@ void testManualIsdConfiguration()
     routes->setCurrentIndex(1);
     require(!arm->isChecked() && !pulse->isEnabled(),
             "operator confirmation persisted after changing the physical ISD route");
+    arm->setChecked(true);
+    meterLocation->setCurrentIndex(meterLocation->findData(QStringLiteral("yagr_input")));
+    require(!arm->isChecked() && !holdStart->isEnabled(),
+            "changing V7 connection retained the previous operator confirmation");
     require(bbPr && log, "BB PR manual action is not available");
     const int selectedRoute = routes->currentIndex();
     bbPr->click();

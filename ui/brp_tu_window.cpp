@@ -321,16 +321,25 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                 publish(result, QStringLiteral("Считывается В7 до захвата M16."));
                 result.before = tu::hardware::readV7Voltage(meter);
                 if (cancelled.load()) return;
-                if (!std::isfinite(*result.before) || std::abs(*result.before - target) > targetWindow)
+                const bool v7AtTarget = std::isfinite(*result.before)
+                    && std::abs(*result.before - target) <= targetWindow;
+                if (!v7AtTarget && !holdMilliseconds)
                     throw std::runtime_error("В7 не подтвердил напряжение до захвата M16.");
                 if (!checkOutput())
                     throw std::runtime_error("АКИП вышел из окна уставки до захвата M16.");
                 if (cancelled.load()) return;
                 if (holdMilliseconds) {
+                    // Для диагностики отсутствие напряжения на входе — результат.
+                    // Забираем одну выборку, затем снимаем воздействие без длительного удержания.
+                    publish(result, v7AtTarget
+                        ? QStringLiteral("Захват M16 для диагностики.")
+                        : QStringLiteral("В7 вне окна уставки. Записывается одна выборка M16, затем OFF."));
                     result.codes = capture();
                     if (cancelled.load()) return;
                     if (!result.codes.count || result.codes.fillCount)
                         throw std::runtime_error("Нет целостной выборки M16 при удержании.");
+                    if (!v7AtTarget)
+                        throw std::runtime_error("В7 вне окна уставки. Длительное удержание отменено.");
                     QElapsedTimer hold;
                     hold.start();
                     while (!cancelled.load() && hold.elapsed() < holdMilliseconds) {
@@ -1272,6 +1281,12 @@ struct BrpTuWindow::Impl {
             instrumentsLayout->addRow(routeButtons);
             manualHoldTarget = new QComboBox(instruments);
             manualHoldTarget->setObjectName(QStringLiteral("brpManualHoldTarget"));
+            manualHoldMeterLocation = new QComboBox(instruments);
+            manualHoldMeterLocation->setObjectName(QStringLiteral("brpManualHoldMeterLocation"));
+            manualHoldMeterLocation->addItem(QStringLiteral("На выходе АКИП"), QStringLiteral("akip_output"));
+            manualHoldMeterLocation->addItem(QStringLiteral("На входе ЯГР"), QStringLiteral("yagr_input"));
+            manualHoldMeterLocation->setToolTip(QStringLiteral(
+                "Укажите, где физически подключён В7. Для проверки коммутации измеряйте на входе ЯГР."));
             manualHoldStart = new QPushButton(QStringLiteral("Удерживать напряжение"), instruments);
             manualHoldStart->setObjectName(QStringLiteral("brpManualHoldStart"));
             manualHoldStop = new QPushButton(QStringLiteral("Снять воздействие"), instruments);
@@ -1282,11 +1297,16 @@ struct BrpTuWindow::Impl {
             holdButtons->addWidget(manualHoldStart);
             holdButtons->addWidget(manualHoldStop);
             instrumentsLayout->addRow(QStringLiteral("Уставка диагностики"), manualHoldTarget);
+            instrumentsLayout->addRow(QStringLiteral("Где подключён В7"), manualHoldMeterLocation);
             instrumentsLayout->addRow(holdButtons);
             instrumentsLayout->addRow(manualHoldStatus);
             QObject::connect(manualHoldStart, &QPushButton::clicked, &window, [this] { startManualHold(); });
             QObject::connect(manualHoldStop, &QPushButton::clicked, &window, [this] { cancelManualHold.store(true); });
             QObject::connect(manualHoldTarget, &QComboBox::currentIndexChanged, &window, [this] {
+                if (manualIsdArm) manualIsdArm->setChecked(false);
+                updateCaptureControls();
+            });
+            QObject::connect(manualHoldMeterLocation, &QComboBox::currentIndexChanged, &window, [this] {
                 if (manualIsdArm) manualIsdArm->setChecked(false);
                 updateCaptureControls();
             });
@@ -2627,6 +2647,7 @@ struct BrpTuWindow::Impl {
                     && manualIsdArm->isChecked());
             if (manualIsdArm) manualIsdArm->setEnabled(free && isdReady);
             if (manualHoldTarget) manualHoldTarget->setEnabled(free);
+            if (manualHoldMeterLocation) manualHoldMeterLocation->setEnabled(free);
             if (manualHoldStart) manualHoldStart->setEnabled(free && !meterBusy && isdReady
                 && manualIsdArm && manualIsdArm->isChecked() && manualHoldTarget
                 && manualHoldTarget->currentIndex() >= 0 && bridge && streamMode == 3 && manualFramesReady);
@@ -2703,6 +2724,8 @@ struct BrpTuWindow::Impl {
         const auto host = isdHost->text().trimmed();
         const auto rs485 = selectedPort();
         const auto route = manualIsdRoutes.at(selected);
+        const auto meterLocation = manualHoldMeterLocation->currentData().toString();
+        const auto meterLabel = manualHoldMeterLocation->currentText();
         cancelManualHold.store(false);
         manualHoldStopStream = false;
         manualHoldBack = false;
@@ -2718,7 +2741,8 @@ struct BrpTuWindow::Impl {
         manualHoldStatus->setText(QStringLiteral("%1 · подготовка %2 В").arg(address).arg(target));
         auto* watcher = new QFutureWatcher<DrivenAnalogResult>(&window);
         manualHoldWatcher = watcher;
-        QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, target] {
+        QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
+            [this, watcher, target, route, meterLocation] {
             const auto result = watcher->result();
             manualHoldWatcher = nullptr;
             watcher->deleteLater();
@@ -2730,7 +2754,7 @@ struct BrpTuWindow::Impl {
                 const auto& check = checks.at(activeCheck);
                 const auto path = saveAnalogDiagnostic(result.codes, check, activeChannel,
                     result.before, result.after, result.stimulus, target, result.cleanupConfirmed,
-                    QStringLiteral("manual_hold"));
+                    QStringLiteral("manual_hold"), route, meterLocation);
                 if (!path.isEmpty()) appendLog(QStringLiteral("Диагностическая выборка: %1").arg(path));
             }
             const auto message = result.cleanupPending
@@ -2750,6 +2774,10 @@ struct BrpTuWindow::Impl {
             }
             updateCaptureControls();
         });
+        appendLog(QStringLiteral("ЯГР: %1 · уставка %2 В · В7 %3.")
+            .arg(manualIsdRoute->currentText()).arg(target, 0, 'f', 2).arg(meterLabel.toLower()));
+        if (meterLocation == QStringLiteral("akip_output"))
+            appendLog(QStringLiteral("В7 измеряет источник. Напряжение на входе ЯГР этой записью не подтверждается."));
         updateCaptureControls();
         const auto windowV = check.targetWindowVolts;
         watcher->setFuture(QtConcurrent::run([this, profile, host, rs485, route, target, windowV, holdMs] {
@@ -3715,7 +3743,8 @@ struct BrpTuWindow::Impl {
     QString saveAnalogDiagnostic(const CodeRange& sample, const FrameCheck& check, std::size_t channel,
         std::optional<double> before, std::optional<double> after,
         const std::optional<tu::hardware::PowerState>& stimulus, std::optional<double> target,
-        bool cleanupConfirmed, const QString& mode)
+        bool cleanupConfirmed, const QString& mode, std::optional<YagrRelayRoute> route = std::nullopt,
+        const QString& meterLocation = {})
     {
         if (simulation || sample.raw.empty()) return {};
         try {
@@ -3739,6 +3768,13 @@ struct BrpTuWindow::Impl {
                 << "\n# v7_after_v=" << val(after)
                 << "\n# sample_count=" << sample.count << "\n# fill_count=" << sample.fillCount
                 << "\n# route_off_confirmed=" << (cleanupConfirmed ? "yes" : "not_recorded");
+            if (!meterLocation.isEmpty()) out << "\n# v7_location_operator=" << meterLocation;
+            if (route)
+                out << "\n# isd_connector=X" << route->connector
+                    << "\n# isd_type2_signal=" << route->signalRelay
+                    << "\n# isd_type2_return=" << route->returnRelay
+                    << "\n# isd_type3_source=" << route->sourceBusRelay
+                    << "\n# isd_type3_target=" << route->targetBusRelay;
             if (stimulus)
                 out << "\n# akip_measured_v=" << stimulus->measuredVoltageV
                     << "\n# akip_measured_a=" << stimulus->measuredCurrentA
@@ -4084,6 +4120,7 @@ struct BrpTuWindow::Impl {
     std::vector<YagrRelayRoute> manualIsdRoutes;
     std::vector<std::pair<std::size_t, std::size_t>> manualRouteChannels;
     QComboBox* manualHoldTarget = nullptr;
+    QComboBox* manualHoldMeterLocation = nullptr;
     QPushButton *manualHoldStart = nullptr, *manualHoldStop = nullptr;
     QLabel* manualHoldStatus = nullptr;
     QString manualHoldAddress;
