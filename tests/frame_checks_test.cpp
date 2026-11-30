@@ -30,6 +30,29 @@ std::vector<uint16_t> groupWordsAt(std::size_t index)
     return words;
 }
 
+void testVoltageStabilization()
+{
+    std::atomic_bool cancelled{false};
+    const std::vector<bool> ramp{false, false, true, false, true, true, true};
+    std::size_t index = 0;
+    require(waitForStableVoltage([&] { return ramp.at(index++); }, cancelled, 1000, 1, 3)
+        && index == ramp.size(), "ramp or transient in-window sample accepted too early");
+    bool timedOut = false;
+    try {
+        waitForStableVoltage([] { return false; }, cancelled, 15, 1, 3);
+    } catch (const std::runtime_error&) { timedOut = true; }
+    require(timedOut, "unreachable voltage did not time out");
+    require(!waitForStableVoltage([&] { cancelled.store(true); return true; },
+        cancelled, 1000, 1, 3), "cancelled stabilization accepted");
+    cancelled.store(false);
+    bool failed = false;
+    try {
+        waitForStableVoltage([]() -> bool { throw std::runtime_error("lost instrument"); },
+            cancelled, 1000, 1, 3);
+    } catch (const std::runtime_error& e) { failed = std::string(e.what()) == "lost instrument"; }
+    require(failed, "instrument error was hidden by stabilization");
+}
+
 void testAutomaticVoltage()
 {
     std::vector<std::string> calls;
@@ -86,6 +109,7 @@ void testAutomaticVoltage()
 int main(int argc, char** argv)
 {
     try {
+        testVoltageStabilization();
         testAutomaticVoltage();
         require(argc == 2, "missing checks config");
         std::ifstream file(argv[1], std::ios::binary);

@@ -108,6 +108,12 @@ struct AnalogPointIo {
 
 void executeAnalogPoint(const AnalogPointIo& io, const std::atomic_bool& cancelled);
 
+// The caller owns the instrument connection and OFF cleanup. Cancellation
+// returns false; a timeout or lost output throws before capture can begin.
+bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
+                          const std::atomic_bool& cancelled, unsigned timeoutMs,
+                          unsigned pollMs, unsigned consecutiveSamples);
+
 struct FrameCheck {
     int number;
     std::string title;

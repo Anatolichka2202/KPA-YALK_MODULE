@@ -124,6 +124,7 @@ struct DrivenAnalogResult {
     std::optional<double> after;
     QString error;
     bool cleanupPending = false;
+    std::optional<qint64> settleMilliseconds;
     std::optional<tu::hardware::PowerState> stimulus;
 };
 
@@ -243,7 +244,7 @@ void switchYagrSignal(tu::hardware::IsdRouter& isd, unsigned signal, unsigned so
 
 DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                                    const QString& host, const QString& rs485,
-                                   YagrRelayRoute route, double target,
+                                   YagrRelayRoute route, double target, double targetWindow,
                                    const std::atomic_bool& cancelled,
                                    const std::function<CodeRange()>& capture,
                                    const std::function<void(const DrivenAnalogResult&, const QString&)>& publish)
@@ -259,6 +260,14 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
             throw std::runtime_error("Для автоматических аналоговых точек требуется ограничение тока 5 мА.");
         if (!std::isfinite(target) || target < 0 || target > 40)
             throw std::runtime_error("Уставка выходит за границы автоматической проверки 0–40 В.");
+        const auto timeoutMs = stimulus["settle_timeout_ms"].as<unsigned>(5000);
+        const auto pollMs = stimulus["settle_poll_ms"].as<unsigned>(150);
+        const auto stableSamples = stimulus["settle_samples"].as<unsigned>(3);
+        if (!std::isfinite(targetWindow) || targetWindow <= 0
+            || timeoutMs < 500 || timeoutMs > 30000 || pollMs < 20 || pollMs > 1000
+            || stableSamples < 2 || stableSamples > 10
+            || static_cast<std::uint64_t>(pollMs) * (stableSamples - 1) >= timeoutMs)
+            throw std::runtime_error("Некорректные параметры стабилизации активного АКИП.");
         tu::hardware::Akip1160 supply(config);
         tu::hardware::IsdRouter isd({host.toStdString()});
         auto meter = loadV7(root);
@@ -287,16 +296,39 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                 if (!on) publish(result, QStringLiteral("АКИП OFF подтверждён. ИСД размыкает реле."));
             },
             [&] {
-                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                QElapsedTimer settling;
+                settling.start();
+                const auto checkOutput = [&] {
+                    result.stimulus = supply.readOutput();
+                    if (!result.stimulus->outputEnabled)
+                        throw std::runtime_error("Активный АКИП потерял состояние ON.");
+                    return std::abs(result.stimulus->measuredVoltageV - target) <= targetWindow;
+                };
+                if (!waitForStableVoltage([&] {
+                    const bool ready = checkOutput();
+                    publish(result, QStringLiteral("Стабилизация АКИП: %1 В / %2 В, %3 мс.")
+                        .arg(result.stimulus->measuredVoltageV, 0, 'f', 3)
+                        .arg(target, 0, 'f', 3).arg(settling.elapsed()));
+                    return ready;
+                }, cancelled, timeoutMs, pollMs, stableSamples)) return;
+                result.settleMilliseconds = settling.elapsed();
                 if (cancelled.load()) return;
-                result.stimulus = supply.readOutput();
                 publish(result, QStringLiteral("Считывается В7 до захвата M16."));
                 result.before = tu::hardware::readV7Voltage(meter);
+                if (cancelled.load()) return;
+                if (!std::isfinite(*result.before) || std::abs(*result.before - target) > targetWindow)
+                    throw std::runtime_error("В7 не подтвердил напряжение до захвата M16.");
+                if (!checkOutput())
+                    throw std::runtime_error("АКИП вышел из окна уставки до захвата M16.");
+                if (cancelled.load()) return;
                 publish(result, QStringLiteral("Захват M16."));
                 result.codes = capture();
                 if (!cancelled.load() && result.codes.count) {
                     publish(result, QStringLiteral("Считывается В7 после захвата M16."));
                     result.after = tu::hardware::readV7Voltage(meter);
+                    if (cancelled.load()) return;
+                    if (!checkOutput())
+                        throw std::runtime_error("АКИП вышел из окна уставки после захвата M16.");
                     publish(result, QStringLiteral("Данные получены. Снимается воздействие."));
                 }
             },
@@ -2397,6 +2429,8 @@ struct BrpTuWindow::Impl {
             }
             if (!minimum.isEmpty()) page->setSeries(minimum, maximum);
             showAutomaticMeasurement(result);
+            if (result.settleMilliseconds)
+                appendLog(QStringLiteral("Активный АКИП: стабилизация за %1 мс.").arg(*result.settleMilliseconds));
             if (result.cleanupPending) {
                 invalidateIsdPreparation();
                 closeWhenStopped = false;
@@ -2425,9 +2459,10 @@ struct BrpTuWindow::Impl {
                                                        : QFuture<PowerTelemetry>{};
         watcher->setFuture(QtConcurrent::run([this, profile = discoveredStand, host = scenarioIsdHost,
                                              rs485 = selectedPort(), previousPoll, target, id,
+                                             targetWindow = checks[check].targetWindowVolts,
                                              route = checks[check].relayRoutes.at(channel)]() mutable {
             if (previousPoll.isValid()) previousPoll.waitForFinished();
-            return driveAnalogPoint(root, profile, host, rs485, route, target, cancelAnalog, [this] {
+            return driveAnalogPoint(root, profile, host, rs485, route, target, targetWindow, cancelAnalog, [this] {
                 beginFrameCapture();
                 for (;;) {
                     {
@@ -2443,6 +2478,10 @@ struct BrpTuWindow::Impl {
             }, [this, id](const DrivenAnalogResult& sample, const QString& phase) {
                 QMetaObject::invokeMethod(&window, [this, id, sample, phase] {
                     if (!analogWatcher || id != pointId) return;
+                    if (phase.startsWith(QStringLiteral("Стабилизация АКИП:")) && sample.stimulus) {
+                        page->appendPowerSample(lastMainPowerSample, sample.stimulus, {}, {});
+                        stimulusShownForPoint = true;
+                    }
                     showAutomaticMeasurement(sample);
                     if (!analogStop) setProgress(phase);
                 }, Qt::QueuedConnection);

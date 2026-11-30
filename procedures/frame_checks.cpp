@@ -7,6 +7,8 @@
 #include <exception>
 #include <set>
 #include <stdexcept>
+#include <chrono>
+#include <thread>
 
 namespace miltech::brp {
 namespace {
@@ -46,6 +48,30 @@ void executeAnalogPoint(const AnalogPointIo& io, const std::atomic_bool& cancell
     if (relayFailure) std::rethrow_exception(relayFailure);
     io.confirmCleanup();
     if (failure) std::rethrow_exception(failure);
+}
+
+bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
+                          const std::atomic_bool& cancelled, unsigned timeoutMs,
+                          unsigned pollMs, unsigned consecutiveSamples)
+{
+    if (!sampleInWindow || !timeoutMs || !pollMs || !consecutiveSamples)
+        throw std::invalid_argument("Invalid voltage stabilization parameters");
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+    unsigned stable = 0;
+    while (!cancelled.load()) {
+        if (Clock::now() >= deadline) break;
+        const bool inWindow = sampleInWindow();
+        if (cancelled.load()) return false;
+        if (Clock::now() >= deadline) break;
+        stable = inWindow ? stable + 1 : 0;
+        if (stable >= consecutiveSamples) return true;
+        const auto next = std::min(deadline, Clock::now() + std::chrono::milliseconds(pollMs));
+        while (!cancelled.load() && Clock::now() < next)
+            std::this_thread::sleep_until(std::min(next, Clock::now() + std::chrono::milliseconds(20)));
+    }
+    if (cancelled.load()) return false;
+    throw std::runtime_error("АКИП: напряжение не стабилизировалось за заданное время");
 }
 
 std::vector<uint8_t> counterBytes(unsigned& next, unsigned count)
