@@ -638,8 +638,15 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
             if (pending->route) {
                 const auto& route = *pending->route;
                 tu::hardware::IsdRouter isd({route.host.toStdString()});
-                switchYagrSignal(isd, route.signalRelay, route.sourceBusRelay, route.targetBusRelay, false);
+                std::exception_ptr signalFailure;
+                try {
+                    switchYagrSignal(isd, route.signalRelay, route.sourceBusRelay, route.targetBusRelay, false);
+                } catch (...) {
+                    signalFailure = std::current_exception();
+                }
+                // После подтверждения OFF источника снимаем возврат даже при потере ACK другого реле.
                 isd.setSwitch(2, route.returnRelay, false);
+                if (signalFailure) std::rethrow_exception(signalFailure);
             }
             clearPendingPowerOff();
         }
@@ -694,7 +701,7 @@ struct BrpTuWindow::Impl {
         });
         QObject::connect(page, &TestPage::retryStageRequested, &window, [this] {
             if (!pendingDecision || currentStage < 2 || checkingRecovery) return;
-            if (equipmentFaultPaused) retryAfterMeterFault();
+            if (equipmentFaultPaused) verifyStandAndRetryPoint();
             else retryCurrentStage();
         });
         QObject::connect(page, &TestPage::continueStageRequested, &window, [this] {
@@ -1669,7 +1676,7 @@ struct BrpTuWindow::Impl {
 
     void triggerBbPr()
     {
-        if (equipmentFaultPaused || bbPrBusy || manualIsdBusy || preparingIsd || probing || pointActive
+        if (pendingDecision || equipmentFaultPaused || bbPrBusy || manualIsdBusy || preparingIsd || probing || pointActive
             || meterBusy || coverageActive || reading || stoppingStream
             || (currentStage >= 0 && currentStage < 3)) return;
         if (simulation) {
@@ -2127,7 +2134,7 @@ struct BrpTuWindow::Impl {
     {
         const auto& instruction = checks.at(check).stateInstructions.at(static_cast<std::size_t>(expected));
         return instruction.empty()
-            ? QStringLiteral("Установите физическое состояние входа %1, затем нажмите «Измерить».").arg(expected)
+            ? QStringLiteral("Установите состояние %1 на выбранном входе и подтвердите действие.").arg(expected)
             : QString::fromStdString(instruction);
     }
 
@@ -2142,20 +2149,10 @@ struct BrpTuWindow::Impl {
             beginCoverage();
             return;
         }
-        const auto [check, channel] = voltagePoints[currentStage - 3];
-        const auto address = QString::fromStdString(checks[check].addresses[channel]);
-        const int expected = digitalExpectations[currentStage - 3];
-        page->setStage(currentStage, QString::fromStdString(run.steps[currentStage].title),
-            address, expected < 0 ? QStringLiteral("В") : QStringLiteral("бит"), {}, {},
-            usesAutomaticVoltage(check) && automaticMeasurementShown);
-        waitingForPoint = true;
-        setProgress(expected < 0
-            ? (usesAutomaticVoltage(check) ? QStringLiteral("Повторная попытка: запустите автоматическое измерение.")
-                : QStringLiteral("Повторная попытка: подготовьте напряжение и измерьте точку."))
-            : digitalInstruction(check, expected));
+        enterMeasurementStage();
     }
 
-    void retryAfterMeterFault()
+    void verifyStandAndRetryPoint()
     {
         if (simulation) {
             retryCurrentStage();
@@ -2200,7 +2197,7 @@ struct BrpTuWindow::Impl {
 
     void updateScenario()
     {
-        const bool canPulse = currentStage >= 3 && !equipmentFaultPaused && (simulation || isdReady)
+        const bool canPulse = currentStage >= 3 && !pendingDecision && !equipmentFaultPaused && (simulation || isdReady)
             && !bbPrBusy && !pointActive && !meterBusy && !coverageActive && !reading
             && !preparingIsd && !probing;
         page->setBbPrSignalAvailable(canPulse);
@@ -2276,32 +2273,41 @@ struct BrpTuWindow::Impl {
                 QStringLiteral("Контроль адресов M16"), QStringLiteral("код"));
             beginCoverage();
         } else {
-            const auto [check, channel] = voltagePoints[currentStage - 3];
-            const auto address = QString::fromStdString(checks[check].addresses[channel]);
-            const int expectedBit = digitalExpectations[currentStage - 3];
-            page->setStage(currentStage, QString::fromStdString(run.steps[currentStage].title),
-                address, expectedBit < 0 ? QStringLiteral("В") : QStringLiteral("бит"),
-                expectedBit < 0 ? QStringLiteral("ЯГР мин., В") : QStringLiteral("M16"),
-                expectedBit < 0 ? QStringLiteral("ЯГР макс., В") : QStringLiteral("Ожидаемое состояние"),
-                usesAutomaticVoltage(check) && automaticMeasurementShown);
-            waitingForPoint = true;
-            page->setPointActionText(usesAutomaticVoltage(check)
-                ? QStringLiteral("Измерить автоматически")
-                : QStringLiteral("Подтверждаю действие · измерить"));
-            auto instruction = expectedBit >= 0
-                ? digitalInstruction(check, expectedBit)
-                : (usesAutomaticVoltage(check)
-                    ? QStringLiteral("При запуске точки программа подаст напряжение, измерит В7 и M16 и снимет воздействие.")
-                    : QStringLiteral("Подайте стабильное напряжение и проверьте подключение В7."));
-            if (!simulation && !checks[check].relayRoutes.empty()) {
-                const auto& route = checks[check].relayRoutes[channel];
-                instruction += QStringLiteral(" Маршрут X%1 · ИСД type=2 · сигнал %2, возврат %3.")
-                    .arg(route.connector).arg(route.signalRelay).arg(route.returnRelay);
-                if (route.sourceBusRelay)
-                    instruction += QStringLiteral(" Шина type=3: CH%1 → CH%2.")
-                        .arg(route.sourceBusRelay).arg(route.targetBusRelay);
+            enterMeasurementStage();
+        }
+    }
+
+    void enterMeasurementStage()
+    {
+        const auto index = currentStage - 3;
+        const auto [check, channel] = voltagePoints.at(index);
+        const auto& target = pointTargets.at(index);
+        const int expected = digitalExpectations.at(index);
+        const bool automatic = target && usesAutomaticVoltage(check);
+        page->setStage(currentStage, QString::fromStdString(run.steps[currentStage].title),
+            QString::fromStdString(checks[check].addresses.at(channel)),
+            expected < 0 ? QStringLiteral("В") : QStringLiteral("бит"),
+            expected < 0 ? QStringLiteral("ЯГР мин., В") : QStringLiteral("M16"),
+            expected < 0 ? QStringLiteral("ЯГР макс., В") : QStringLiteral("Ожидаемое состояние"),
+            automatic && automaticMeasurementShown);
+        waitingForPoint = true;
+        if (automatic) {
+            if (!pointCanStart()) {
+                endSession(QStringLiteral("Стенд потерял готовность перед автоматической точкой."), RunVerdict::Error);
+                return;
             }
-            setProgress(instruction);
+            waitingForPoint = false;
+            startAutomaticVoltagePoint(check, channel, *target);
+            return;
+        }
+        page->setPointActionText(QStringLiteral("Действие выполнено · измерить"));
+        if (expected >= 0) {
+            setProgress(digitalInstruction(check, expected));
+        } else if (target) {
+            setProgress(QStringLiteral("Подайте %1 В на выбранный вход и подключите В7 к точке замера.")
+                .arg(*target, 0, 'f', 2));
+        } else {
+            setProgress(QStringLiteral("Подайте стабильное напряжение на выбранный вход и подключите В7 к точке замера."));
         }
     }
 
@@ -2330,7 +2336,7 @@ struct BrpTuWindow::Impl {
                 waitingForPoint = false;
                 forcedOkActive = false;
                 page->setRetryAvailable(true, false);
-                setProgress(QStringLiteral("Пауза. %1 Проверьте В7 и выключите активный БП перед повтором.")
+                setProgress(QStringLiteral("Пауза. %1 Устраните указанную причину, затем повторите проверку стенда.")
                     .arg(detail));
                 return;
             }
@@ -2344,16 +2350,11 @@ struct BrpTuWindow::Impl {
     {
         if (!pointCanStart()) return;
         const auto [check, channel] = voltagePoints[currentStage - 3];
-        const bool automatic = usesAutomaticVoltage(check) && pointTargets[currentStage - 3];
-        if (!automatic && !simulation
+        if (!simulation
             && !recordStageEvent("OPERATOR_ACTION_CONFIRMED",
                 QStringLiteral("Оператор подтвердил подготовку. %1").arg(stageProgress)))
             return;
         waitingForPoint = false;
-        if (automatic) {
-            startAutomaticVoltagePoint(check, channel, *pointTargets[currentStage - 3]);
-            return;
-        }
         const int expectedBit = digitalExpectations[currentStage - 3];
         setProgress(expectedBit < 0 ? QStringLiteral("Считываются В7 и кадр M16.")
                                    : QStringLiteral("Проверяется состояние дискретного входа M16."));
@@ -2407,8 +2408,8 @@ struct BrpTuWindow::Impl {
                 if (result.stimulus) detail += stimulusDetail(*result.stimulus);
                 finishPoint(detail + receivedVoltages(result), RunVerdict::Error);
             } else if (!result.before || !result.after || !result.codes.count || result.codes.fillCount) {
-                finishPoint(pointName() + QStringLiteral(" Нет полного набора свежих отсчётов. Воздействие снято.")
-                    + receivedVoltages(result));
+                finishPoint(pointName() + QStringLiteral(" Нет полного набора свежих отсчётов M16. Воздействие снято.")
+                    + receivedVoltages(result), RunVerdict::Error);
             } else {
                 {
                     std::lock_guard<std::mutex> lock(dataMutex);

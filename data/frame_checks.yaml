@@ -8,12 +8,8 @@ checks:
     cell: ЯГР1
     addresses: [M16P1A10B20T01, M16P1A10B30T01, M16P1A10B40T01, M16P1A10B50T01]
     channel_names: [ПОС1, ПОС2, ПОС3, ПОС4]
-    # Схема кабеля ЯГР-3, распиновка БРП v1.2, ИСД Э3 и KMTable.
-    isd_relay_routes:
-      - {connector: 5, signal: 1, return: 5}
-      - {connector: 5, signal: 2, return: 6}
-      - {connector: 5, signal: 3, return: 7}
-      - {connector: 5, signal: 4, return: 8}
+    # По кабелю ЯГР-3 обе прежние контактные ветви вели к возврату.
+    # До проверки цепи подачи оставляем подготовку ПОС оператору.
     voltage_point_tu: 3.2.1.6.3
     unverified_conversion: true
     scale: {min_v: 0, max_v: 3.3, min_code: 0, max_code: 1023, tolerance_percent: 1}

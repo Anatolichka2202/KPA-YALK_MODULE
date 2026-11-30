@@ -281,12 +281,13 @@ void testManualIsdConfiguration()
     auto* bbPr = real.findChild<QPushButton*>("brpIssueBbPr");
     require(host && host->text() == QStringLiteral("192.168.0.101"),
             "ISD host was not initialized from the stand profile");
-    require(routes && routes->count() == 6 && probe && off && pulse && arm,
+    require(routes && routes->count() == 2 && probe && off && pulse && arm,
             "manual ISD probe, route map or controlled relays are missing");
     for (int index = 0; index < routes->count(); ++index)
         require(!routes->itemText(index).startsWith(QStringLiteral("ББ СУ"))
-            && !routes->itemText(index).startsWith(QStringLiteral("ББ ПР")),
-            "a route requiring the common bus leaked into direct relay operation");
+            && !routes->itemText(index).startsWith(QStringLiteral("ББ ПР"))
+            && !routes->itemText(index).startsWith(QStringLiteral("ПОС")),
+            "a common-bus or unverified route leaked into direct relay operation");
     require(probe->isEnabled() && off->isEnabled() && !pulse->isEnabled(),
             "manual ISD relay must never energize without preparation and operator arm");
     arm->setChecked(true);
