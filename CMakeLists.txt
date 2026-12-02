@@ -6,8 +6,11 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(CTest)
-option(BRP_ENABLE_MANUAL_TESTS "Include the BRP diagnostics screen" ON)
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Widgets SerialPort Network Sql Concurrent)
+option(BRP_ENABLE_MANUAL_TESTS "Включить инженерный режим, историю и диагностику БРП" OFF)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Widgets SerialPort Network Concurrent)
+if(BRP_ENABLE_MANUAL_TESTS)
+    find_package(Qt6 6.8 REQUIRED COMPONENTS Sql)
+endif()
 qt_standard_project_setup()
 
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/yaml-cpp/CMakeLists.txt")
@@ -57,28 +60,55 @@ qt_add_library(brp_ui STATIC
     ui/test_page.cpp
     ui/tu_flow_widget.cpp
     ui/run_journal_overlay.cpp
-    ui/metadata_service.cpp
-    ui/metadata_service.h
     ui/encoding_utils.cpp
 )
 target_compile_definitions(brp_ui PUBLIC BRP_ENABLE_MANUAL_TESTS=$<BOOL:${BRP_ENABLE_MANUAL_TESTS}>)
 target_include_directories(brp_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ui")
 target_link_libraries(brp_ui
     PUBLIC Qt6::Widgets
-    PRIVATE brp_frames tu_hardware yaml-cpp Qt6::SerialPort Qt6::Sql Qt6::Concurrent
+    PRIVATE brp_frames tu_hardware yaml-cpp Qt6::SerialPort Qt6::Concurrent
 )
+if(BRP_ENABLE_MANUAL_TESTS)
+    target_sources(brp_ui PRIVATE ui/metadata_service.cpp ui/metadata_service.h)
+    target_link_libraries(brp_ui PRIVATE Qt6::Sql)
+endif()
 
 qt_add_executable(tu_app WIN32 app/main.cpp)
 target_link_libraries(tu_app PRIVATE brp_ui)
 
-# Данные проверки и общая SQLite-БД копируются рядом с исполняемым файлом.
-# Изменения YAML попадают в сборку и при отсутствии перекомпиляции.
+# Явный состав данных позволяет выпускать ТУ без инженерной базы и профилей.
+set(brp_runtime_files
+    data/stand_brp.yaml
+    data/frame_checks.yaml
+    data/brp_addresses.json
+)
+if(BRP_ENABLE_MANUAL_TESTS)
+    list(APPEND brp_runtime_files
+        data/e2010_monitor.json
+        data/parameters.db
+        data/yagr_wiring.yaml
+    )
+endif()
+list(TRANSFORM brp_runtime_files PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 add_custom_target(brp_runtime_data ALL
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_CURRENT_SOURCE_DIR}/data" "$<TARGET_FILE_DIR:tu_app>/data"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:tu_app>/data"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${brp_runtime_files} "$<TARGET_FILE_DIR:tu_app>/data"
     DEPENDS tu_app
     VERBATIM
 )
+if(NOT BRP_ENABLE_MANUAL_TESTS)
+    # При переключении конфигурации убираем только известные инженерные файлы из каталога сборки.
+    add_custom_command(TARGET brp_runtime_data POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E rm -f
+            "$<TARGET_FILE_DIR:tu_app>/data/e2010_monitor.json"
+            "$<TARGET_FILE_DIR:tu_app>/data/parameters.db"
+            "$<TARGET_FILE_DIR:tu_app>/data/yagr_wiring.yaml"
+        VERBATIM
+    )
+endif()
+install(TARGETS tu_app RUNTIME DESTINATION .)
+install(FILES ${brp_runtime_files} DESTINATION data)
 if(WIN32)
     add_custom_command(TARGET brp_runtime_data POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -86,6 +116,7 @@ if(WIN32)
             "$<TARGET_FILE_DIR:tu_app>"
         VERBATIM
     )
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lusbapi/Lusbapi64.dll" DESTINATION .)
 endif()
 
 if(BUILD_TESTING)

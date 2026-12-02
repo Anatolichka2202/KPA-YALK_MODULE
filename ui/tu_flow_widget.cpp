@@ -69,6 +69,7 @@ QString verdictText(tu::RunVerdict verdict)
     return QStringLiteral("НЕ ВЫПОЛНЕНО");
 }
 
+#if BRP_ENABLE_MANUAL_TESTS
 QString savedVerdict(const QJsonObject& object)
 {
     const auto value = object.value(QStringLiteral("verdict")).toString();
@@ -171,6 +172,7 @@ void showRunHistory(QWidget* parent)
     dialog->setWindowModality(Qt::WindowModal);
     dialog->show();
 }
+#endif
 
 QColor verdictColor(tu::RunVerdict verdict)
 {
@@ -255,11 +257,13 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
         "#tuSerialEntry QLineEdit:focus{border-color:#58a5ff;}"));
 
     auto* footer = new QHBoxLayout;
+#if BRP_ENABLE_MANUAL_TESTS
     auto* history = new QPushButton(QStringLiteral("История проверок"), serialCard);
     history->setObjectName(QStringLiteral("brpHistoryOpen"));
     history->setMinimumHeight(42);
     connect(history, &QPushButton::clicked, this, [this] { showRunHistory(this); });
     footer->addWidget(history);
+#endif
 #if BRP_ENABLE_MANUAL_TESTS
     auto* manual = new QPushButton(QStringLiteral("Ручное управление"), serialCard);
     manual->setObjectName(QStringLiteral("brpManualOpen"));
@@ -290,7 +294,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     connect(manualSerial_, &QLineEdit::returnPressed, check_, &QPushButton::click);
     pages_->addWidget(selectionPage_);
 
-    // TU v0.5 READY: just the serial, stand state and start action.
+    // Экран готовности: номер изделия, состояние стенда и запуск.
     readinessPage_ = new QWidget(pages_);
     auto* readiness = new QVBoxLayout(readinessPage_);
     readiness->setContentsMargins(18, 14, 18, 30);
@@ -336,7 +340,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     readiness->addStretch();
     pages_->addWidget(readinessPage_);
 
-    // TU v0.5 OPERATOR: shown only after the automatic route has completed.
+    // Экран оформления протокола появляется после завершения маршрута.
     operatorPage_ = new QWidget(pages_);
     auto* operatorOuter = new QVBoxLayout(operatorPage_);
     operatorOuter->setContentsMargins(18, 14, 18, 30);
@@ -390,7 +394,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     operatorOuter->addStretch();
     pages_->addWidget(operatorPage_);
 
-    // TU v0.5 REPORT: deliberately visually separated from the dark work area.
+    // Готовый протокол визуально отделён от тёмной рабочей области.
     reportPage_ = new QWidget(pages_);
     reportPage_->setObjectName(QStringLiteral("tuReportPage"));
     reportPage_->setStyleSheet(QStringLiteral(

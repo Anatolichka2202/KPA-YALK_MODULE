@@ -10,7 +10,9 @@
 #include "hardware/akip1160.h"
 #include "hardware/isd_router.h"
 #include "hardware/v7_meter.h"
+#if BRP_ENABLE_MANUAL_TESTS
 #include "metadata_service.h"
+#endif
 #include "miltech/orbita_sample_bridge.h"
 #include "miltech/orbita_sample_simulator.h"
 #include "orbita_stand/sample_source.h"
@@ -30,9 +32,11 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QHeaderView>
+#if BRP_ENABLE_MANUAL_TESTS
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
+#endif
 #include <QTableWidget>
 #include <QElapsedTimer>
 #include <QFile>
@@ -364,7 +368,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                         for (unsigned n = 0; n < 10 && !cancelled.load(); ++n)
                             std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
-                    return; // executeAnalogPoint always removes power and then relays.
+                    return; // executeAnalogPoint отключит источник, затем разомкнёт реле.
                 }
                 publish(result, QStringLiteral("Захват M16."));
                 result.codes = capture();
@@ -441,9 +445,9 @@ BbPrCommandResult issueBbPrPulse(const QDir& root, const QString& host, const st
     }
 }
 
-// Manual wiring checkout. Only routes grounded by frame_checks.yaml are offered.
-// The pulse switches the documented contact pair; it does not synthesize
-// a voltage or claim that a BRP output was physically measured.
+// Ручная проверка коммутации использует маршруты из frame_checks.yaml.
+// Импульс замыкает контактную пару без подачи напряжения.
+// Подтверждение ИСД относится к исполнению команды.
 struct ManualIsdResult {
     bool confirmed = false;
     QString message;
@@ -473,7 +477,7 @@ ManualIsdResult executeManualIsdRoute(QString host, YagrRelayRoute route, bool p
         isd = std::make_unique<tu::hardware::IsdRouter>(
             tu::hardware::IsdConfig{host.toStdString()});
         if (pulse) {
-            // Close return first, then signal. No automatic DAC/AKIP commands.
+            // Сначала замыкаем возврат, затем сигнал. Команды ЦАП и АКИП здесь не используются.
             isd->setSwitch(2, route.returnRelay, true);
             isd->setSwitch(2, route.signalRelay, true);
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -1050,7 +1054,7 @@ struct BrpTuWindow::Impl {
         QObject::connect(saveProfiles, &QAction::triggered, &window, [this] { profileFile(true); });
         plotEnabled = new QCheckBox(QStringLiteral("График"), interfaceBox);
         plotEnabled->setObjectName(QStringLiteral("brpMonitorGraphToggle"));
-        plotEnabled->setChecked(true); // Show live columns by default.
+        plotEnabled->setChecked(true); // При открытии монитора видны столбцы текущих значений.
         plotEnabled->hide();
         plotView = new QComboBox(interfaceBox);
         plotView->setObjectName(QStringLiteral("brpMonitorPlotView"));
@@ -1085,7 +1089,13 @@ struct BrpTuWindow::Impl {
         plotOptionsLayout->setContentsMargins(0, 0, 0, 0);
         plotOptionsLayout->addWidget(new QLabel(QStringLiteral("Вид графика:"), plotOptions));
         plotOptionsLayout->addWidget(plotView);
-        QObject::connect(loadE2010, &QAction::triggered, &window, [this] { selectE2010Profile(); });
+        QObject::connect(loadE2010, &QAction::triggered, &window, [this] {
+            selectBuiltInProfile(QStringLiteral("data/e2010_monitor.json"));
+        });
+        auto* loadBrp = menu->addAction(QStringLiteral("Загрузить группу БРП · ТУ M16"));
+        QObject::connect(loadBrp, &QAction::triggered, &window, [this] {
+            selectBuiltInProfile(QStringLiteral("data/brp_addresses.json"));
+        });
         plotOptionsLayout->addWidget(trendChannel, 1);
         trendWindow = new QComboBox(plotOptions);
         trendWindow->setObjectName(QStringLiteral("brpMonitorTrendWindow"));
@@ -1252,8 +1262,8 @@ struct BrpTuWindow::Impl {
             isdHost = new QLineEdit(instruments);
             isdHost->setObjectName(QStringLiteral("brpIsdHost"));
             isdHost->setPlaceholderText(QStringLiteral("IP адрес ИСД"));
-            // Never leave an editable controller address blank when it already
-            // exists in the station profile. An edited address invalidates OFF.
+            // Подставляем адрес ИСД из профиля стенда.
+            // При смене адреса подтверждение OFF прежнего прибора теряет силу.
             try {
                 const auto config = loadStand(root);
                 isdHost->setText(QString::fromStdString(config["isd"]["host"].as<std::string>()));
@@ -1357,7 +1367,7 @@ struct BrpTuWindow::Impl {
             QObject::connect(manualIsdArm, &QCheckBox::toggled, &window, [this] { updateCaptureControls(); });
             QObject::connect(manualIsdRoute, &QComboBox::currentIndexChanged, &window,
                 [this] {
-                    // Confirmation applies to one physical route, never to all relays.
+                    // После смены маршрута оператор подтверждает его подключение заново.
                     if (manualIsdArm) manualIsdArm->setChecked(false);
                     updateManualHoldTargets();
                     updateCaptureControls();
@@ -1396,6 +1406,8 @@ struct BrpTuWindow::Impl {
             QFile config(root.filePath(QStringLiteral("data/frame_checks.yaml")));
             if (!config.open(QIODevice::ReadOnly)) throw std::runtime_error("Файл кадровых проверок БРП не открыт");
             checks = loadFrameChecks(config.readAll().toStdString());
+            loadTuAddressGroup();
+#if BRP_ENABLE_MANUAL_TESTS
             if (dryChannel) {
                 try { loadYagrWiring(); }
                 catch (const std::exception& error) {
@@ -1430,7 +1442,6 @@ struct BrpTuWindow::Impl {
                 updateCaptureControls();
             }
 
-#if BRP_ENABLE_MANUAL_TESTS
             const auto dbPath = root.filePath(QStringLiteral("data/parameters.db"));
             if (!QFileInfo::exists(dbPath) || !metadata.open(dbPath))
                 appendLog(QStringLiteral("База параметров Орбита недоступна. Показаны адреса из списка БРП."));
@@ -1450,9 +1461,9 @@ struct BrpTuWindow::Impl {
 
     ~Impl()
     {
-        // The window normally postpones closing until the asynchronous decoder
-        // teardown finishes. During application destruction, still protect the
-        // callback's Impl lifetime until the worker has exited.
+        // Закрытие окна обычно ждёт завершения декодера.
+        // При уничтожении приложения дополнительно ждём рабочий поток,
+        // чтобы его обработчики завершились до уничтожения Impl.
         refresh.stop();
         send.stop();
         powerMonitor.stop();
@@ -1482,6 +1493,7 @@ struct BrpTuWindow::Impl {
         source.reset();
     }
 
+#if BRP_ENABLE_MANUAL_TESTS
     void refreshProfiles()
     {
         const QSignalBlocker blocker(profileCombo);
@@ -1563,10 +1575,42 @@ struct BrpTuWindow::Impl {
         status->setText(error);
     }
 
-    void selectE2010Profile()
+#endif
+
+    void loadTuAddressGroup()
+    {
+        QFile file(root.filePath(QStringLiteral("data/brp_addresses.json")));
+        if (!file.open(QIODevice::ReadOnly)) throw std::runtime_error("Не открыта группа адресов БРП");
+        AddressSetModel group;
+        QString error;
+        if (!group.restore(file.readAll(), &error)) throw std::runtime_error(error.toStdString());
+        const auto& addresses = group.at(group.activeIndex()).specs;
+        if (group.count() != 1 || addresses.empty())
+            throw std::runtime_error("Для ТУ нужен один непустой набор адресов БРП");
+        std::vector<std::pair<std::size_t, std::size_t>> channels;
+        for (const auto& spec : addresses) {
+            const auto before = channels.size();
+            for (std::size_t checkIndex = 0; checkIndex < checks.size(); ++checkIndex) {
+                const auto& list = checks[checkIndex].addresses;
+                const auto found = std::find(list.cbegin(), list.cend(), spec.address);
+                if (found != list.cend())
+                    channels.emplace_back(checkIndex, std::distance(list.cbegin(), found));
+            }
+            if (channels.size() != before + 1)
+                throw std::runtime_error("Адрес группы БРП должен однозначно соответствовать карте ТУ: " + spec.address);
+        }
+        std::size_t expectedCount = 0;
+        for (const auto& check : checks) expectedCount += check.addresses.size();
+        if (channels.size() != expectedCount)
+            throw std::runtime_error("Группа БРП должна содержать все адреса кадровых проверок");
+        tuAddressChannels = std::move(channels);
+    }
+
+#if BRP_ENABLE_MANUAL_TESTS
+    void selectBuiltInProfile(const QString& path)
     {
         if (bridge) return;
-        QFile file(root.filePath(QStringLiteral("data/e2010_monitor.json")));
+        QFile file(root.filePath(path));
         AddressSetModel preset;
         QString error;
         if (!file.open(QIODevice::ReadOnly)) error = file.errorString();
@@ -1581,10 +1625,10 @@ struct BrpTuWindow::Impl {
             interfaceMode->setCurrentIndex(3);
             refreshProfiles();
             showProfileAddresses();
-            status->setText(QStringLiteral("Е20-10 · 20 каналов. Канал 7 — Ептм."));
+            status->setText(QStringLiteral("%1 · %2 каналов").arg(profile.title).arg(profile.specs.size()));
             return;
         }
-        status->setText(QStringLiteral("Профиль Е20-10: %1").arg(error));
+        status->setText(QStringLiteral("Ошибка загрузки профиля: %1").arg(error));
     }
 
     void browseDatabase(const QString& databasePath = {})
@@ -1773,6 +1817,8 @@ struct BrpTuWindow::Impl {
         }
     }
 
+#endif
+
     void appendLog(const QString& message)
     {
         if (log) log->appendPlainText(message);
@@ -1835,9 +1881,9 @@ struct BrpTuWindow::Impl {
             appendLog(QStringLiteral("ББ ПР: ИМИТАЦИЯ запроса выдачи. Аппаратная команда не отправлялась."));
             return;
         }
-        // The documented BB PR analog relay pair is NOT an independently
-        // proven pulse-output channel. Offer its manual route rather than
-        // inventing the missing bb_pr_signal mapping.
+        // Маршрут измерения аналогового входа ББ ПР описан отдельно
+        // от цепи выдачи импульса. Для выдачи нужен подтверждённый
+        // маршрут bb_pr_signal в профиле стенда.
         try {
             const auto profile = loadStand(root);
             if (!profile["bb_pr_signal"] || !profile["bb_pr_signal"].IsMap()) {
@@ -1990,7 +2036,7 @@ struct BrpTuWindow::Impl {
 
     void startScenario(const QString& serialNumber)
     {
-        if (currentStage >= 0 || bridge || stoppingStream || powerWatcher || unconfirmedPowerDevice
+        if (tuAddressChannels.empty() || currentStage >= 0 || bridge || stoppingStream || powerWatcher || unconfirmedPowerDevice
             || powerTelemetryWatcher || preparingIsd || manualIsdBusy || bbPrBusy
             || checkingRecovery || probing || meterBusy) return;
         if (!simulation) {
@@ -2082,8 +2128,8 @@ struct BrpTuWindow::Impl {
             }
         }
 
-        // A discrete input has two observable states. Missing ISD wiring is
-        // an explicit operator action, followed by automated fresh M16 capture.
+        // Для дискретного входа формируем по шагу на состояние 0 и 1.
+        // Оператор готовит вход, затем программа захватывает свежие группы M16.
         for (std::size_t index = 0; index < checks.size(); ++index) {
             const auto& check = checks[index];
             if (check.bits != 1) continue;
@@ -2102,8 +2148,8 @@ struct BrpTuWindow::Impl {
             }
         }
 
-        // Save the initial run before any equipment is activated. No silent
-        // fallback to an in-memory-only run if the result directory is unavailable.
+        // Проверяем запись первого протокола перед активацией оборудования.
+        // При недоступном каталоге результатов испытание не запускается.
         if (!persistRun()) {
             standPowerLock.reset();
             page->flow()->setEquipmentStatus(QStringLiteral("Подключение"), false,
@@ -2346,7 +2392,7 @@ struct BrpTuWindow::Impl {
     bool persistRun()
     {
         try {
-            writeTuCheckpoint(run);
+            writeTuProgress(run);
             return true;
         } catch (const std::exception& error) {
             appendLog(QStringLiteral("ОШИБКА СОХРАНЕНИЯ РЕЗУЛЬТАТОВ: %1")
@@ -2363,7 +2409,7 @@ struct BrpTuWindow::Impl {
         attempt.nodeId = step.nodeId + ".attempt_" + std::to_string(step.children.size() + 1);
         attempt.title = "Попытка " + std::to_string(step.children.size() + 1);
         attempt.tuRequirement = step.tuRequirement;
-        attempt.verdict = result; // Always preserve the actual pre-override verdict.
+        attempt.verdict = result; // Сохраняем фактический вердикт до решения оператора.
         attempt.message = detail.toStdString();
         attempt.measurements = measurements;
         step.children.push_back(std::move(attempt));
@@ -2464,7 +2510,7 @@ struct BrpTuWindow::Impl {
             setProgress(QStringLiteral("НЕ НОРМА: повторите пункт или продолжите с отказом."));
             return;
         }
-        // Equipment faults are not DUT failures and cannot be overridden.
+        // Ошибка стенда блокирует принудительный ОК.
         if (currentStage >= 2 && result == RunVerdict::Error) {
             // Измерение В7 не управляет выходами. При внешнем основном питании
             // сохраняем поток и разрешаем повтор после проверки стенда.
@@ -2858,6 +2904,7 @@ struct BrpTuWindow::Impl {
             manualHoldTarget->addItem(QStringLiteral("2 В · одна диагностическая выборка"), 2.0);
     }
 
+#if BRP_ENABLE_MANUAL_TESTS
     void startManualHold()
     {
         if (simulation || currentStage >= 0 || manualIsdBusy || probing || preparingIsd || meterBusy
@@ -2884,7 +2931,7 @@ struct BrpTuWindow::Impl {
             return;
         }
         trendChannel->setCurrentIndex(trendChannel->findData(address));
-        // The selected target is restricted to the configured diagnostic points.
+        // Разрешены заданные в профиле точки и отдельная диагностическая точка Ептм.
         const auto target = manualHoldTarget->currentData().toDouble();
         const auto& targets = check.hardwarePointTargets.empty() ? check.pointTargets : check.hardwarePointTargets;
         const bool singleDiagnostic = check.number == 5 && target == 2.0;
@@ -3011,6 +3058,8 @@ struct BrpTuWindow::Impl {
         }));
     }
 
+#endif
+
     void startManualIsdProbe()
     {
         if (simulation || currentStage >= 0 || manualIsdBusy || preparingIsd || probing) return;
@@ -3070,7 +3119,7 @@ struct BrpTuWindow::Impl {
             watcher->deleteLater();
             manualIsdBusy = false;
             if (!result.confirmed) invalidateIsdPreparation();
-            // Pulse and OFF both require renewed confirmation before another ON.
+            // После импульса или OFF оператор подтверждает следующий запуск.
             if (manualIsdArm) manualIsdArm->setChecked(false);
             appendLog(result.message);
             updateCaptureControls();
@@ -3113,6 +3162,7 @@ struct BrpTuWindow::Impl {
             currentStage >= 0 ? discoveredStand : YAML::Node{}));
     }
 
+#if BRP_ENABLE_MANUAL_TESTS
     void displayCheck(int index)
     {
         if (channelList) channelList->clear();
@@ -3137,6 +3187,8 @@ struct BrpTuWindow::Impl {
             : check.scale ? QStringLiteral("Сравнить с В7") : QStringLiteral("Считать коды из кадра"));
         updateCaptureControls();
     }
+
+#endif
 
     void startInterface()
     {
@@ -3215,8 +3267,8 @@ struct BrpTuWindow::Impl {
                 rawTrendLastGroup = {};
                 rawTrendGroupStart = 0.0;
             }
-            // The real RS-485 mode must decode the response just like the
-            // simulator. Previously the real branch only wrote bytes to COM.
+            // При работе с COM коды счётчика читаются из ответной телеметрии.
+            // Реальное оборудование и имитатор используют одинаковый декодер M16.
             observeCounter = shouldObserveCounter(yasmMode, monitor, monitorCounter);
             monitorCounterActive = monitorCounter;
             updateTrendVisibility();
@@ -3224,6 +3276,7 @@ struct BrpTuWindow::Impl {
             counterResultLogged = false;
             nextCounter = 0;
             gatePassed = false;
+#if BRP_ENABLE_MANUAL_TESTS
             if (monitor) {
                 decoder = std::make_unique<orbita::Orbita>(
                     m8Mode ? orbita::Informativity::M8 : orbita::Informativity::M16, sampleRate);
@@ -3283,8 +3336,8 @@ struct BrpTuWindow::Impl {
                     }
                     if (selected >= 0) trendChannel->setCurrentIndex(selected);
                 }
-                // Capture decoded values on each group; GUI may redraw at 5 Hz.
-                // Exactly the codes returned by liborbita; no smoothing or reinterpretation.
+                // Коды обновляются с каждой группой. Интерфейс перерисовывается реже.
+                // В график передаём исходные коды liborbita без сглаживания.
                 QSet<QString> rawChannels;
                 for (auto it = monitorAnalog.cbegin(); it != monitorAnalog.cend(); ++it)
                     rawChannels.insert(it.key());
@@ -3312,8 +3365,10 @@ struct BrpTuWindow::Impl {
                         consume(words, group, cycle);
                     });
                 }
-            } else {
-                decoder = std::make_unique<orbita::Orbita>();
+            } else
+#endif
+            {
+                decoder = std::make_unique<orbita::Orbita>(orbita::Informativity::M16, sampleRate);
                 decoder->setGroupCallback([this](const auto& words, int group, int cycle) {
                     consume(words, group, cycle);
                 });
@@ -3449,7 +3504,7 @@ struct BrpTuWindow::Impl {
         ++groupCount;
         const auto& check = checks.at(activeCheck);
         CodeRange groupCodes;
-        groupCodes.collectRaw = check.scale.has_value();
+        groupCodes.collectRaw = codes.collectRaw;
         const auto elapsedNs = captureClock.nsecsElapsed();
         if (simulatedVoltagePoint) {
             // Меняются только полезные биты выбранного канала в уже принятой группе.
@@ -3621,8 +3676,8 @@ struct BrpTuWindow::Impl {
                         trendWindow->currentData().toDouble()});
                 }
             }
-            // M16 getErrors() exposes raw counters, not percentages;
-            // M8 returns percentages. Never label a raw count as e.g. 112 %.
+            // Для M16 getErrors() возвращает счётчики ошибок.
+            // Для M8 выводим проценты, поскольку декодер возвращает долю ошибок.
             const bool m8 = streamMode == 2;
             const auto heading = m8
                 ? QStringLiteral("M8 · групп %1 · ошибки фраз %2 %% · ошибки групп %3 %%")
@@ -3640,9 +3695,9 @@ struct BrpTuWindow::Impl {
             if (m8 || !pointActive) return;
         }
 
-        // Manual counter mode is a live oscilloscope-like diagnostic, not a
-        // time-limited TU verdict. Keep plotting received code pairs even if
-        // the 2049-value strict continuity criterion is not yet satisfied.
+        // Ручной график счётчика показывает принятые пары сразу.
+        // Он продолжает обновляться и после истечения времени контроля,
+        // даже если серия из 2049 непрерывных значений ещё не получена.
         if (!interfaceForScenario && streamMode == 0) {
             std::vector<unsigned> recent;
             unsigned consecutive = 0, groups = 0, marked = 0, pairs = 0, breaks = 0;
@@ -3865,9 +3920,8 @@ struct BrpTuWindow::Impl {
         {
             std::lock_guard<std::mutex> lock(dataMutex);
             coverage.clear();
-            for (std::size_t check = 0; check < checks.size(); ++check)
-                for (std::size_t channel = 0; channel < checks[check].addresses.size(); ++channel)
-                    coverage.push_back({check, channel, {}});
+            for (const auto& [check, channel] : tuAddressChannels)
+                coverage.push_back({check, channel, {}});
             coverageWindow = {};
             coverageActive = true;
             coverageClock.start();
@@ -3879,7 +3933,7 @@ struct BrpTuWindow::Impl {
     {
         std::lock_guard<std::mutex> lock(dataMutex);
         codes = {};
-        codes.collectRaw = checks.at(activeCheck).scale.has_value();
+        codes.collectRaw = BRP_ENABLE_MANUAL_TESTS && checks.at(activeCheck).scale.has_value();
         captureStartedUtc = QDateTime::currentDateTimeUtc();
         minimumTrace.clear();
         maximumTrace.clear();
@@ -3939,6 +3993,7 @@ struct BrpTuWindow::Impl {
         watcher->setFuture(QtConcurrent::run(readMeter, root));
     }
 
+#if BRP_ENABLE_MANUAL_TESTS
     QString saveAnalogDiagnostic(const CodeRange& sample, const FrameCheck& check, std::size_t channel,
         std::optional<double> before, std::optional<double> after,
         const std::optional<tu::hardware::PowerState>& stimulus, std::optional<double> target,
@@ -3997,6 +4052,8 @@ struct BrpTuWindow::Impl {
         }
     }
 
+#endif
+
     static QString stimulusDetail(const tu::hardware::PowerState& state)
     {
         return QStringLiteral(" АКИП при замере: %1, %2 В, %3 А.")
@@ -4027,6 +4084,7 @@ struct BrpTuWindow::Impl {
         auto verdict = RunVerdict::Incomplete;
         const auto target = currentStage >= 3 ? pointTargets.at(currentStage - 3) : std::nullopt;
         if (stimulus) detail += stimulusDetail(*stimulus);
+#if BRP_ENABLE_MANUAL_TESTS
         if (const auto stats = codes.statistics()) {
             detail += QStringLiteral(" Сырые коды: среднее %1, медиана %2, P95 %3, P99 %4.")
                 .arg(format(stats->mean), format(stats->median)).arg(stats->p95).arg(stats->p99);
@@ -4034,6 +4092,7 @@ struct BrpTuWindow::Impl {
         const auto diagnosticPath = saveAnalogDiagnostic(codes, check, activeChannel, referenceBefore,
             result.volts, stimulus, target, stimulus.has_value(), QStringLiteral("comparison"));
         if (!diagnosticPath.isEmpty()) detail += QStringLiteral(" Выборка: %1.").arg(diagnosticPath);
+#endif
         if (target && stimulus && (!stimulus->outputEnabled
                    || std::abs(stimulus->measuredVoltageV - *target) > check.targetWindowVolts)) {
             verdict = RunVerdict::Error;
@@ -4084,7 +4143,9 @@ struct BrpTuWindow::Impl {
                 {"yagr_min_v", format(compared.minimumVolts).toStdString()},
                 {"yagr_max_v", format(compared.maximumVolts).toStdString()}
             };
+#if BRP_ENABLE_MANUAL_TESTS
             if (!diagnosticPath.isEmpty()) value.attributes["diagnostic_csv"] = diagnosticPath.toStdString();
+#endif
             if (const auto stats = codes.statistics()) {
                 value.attributes["code_mean"] = format(stats->mean).toStdString();
                 value.attributes["code_median"] = format(stats->median).toStdString();
@@ -4110,10 +4171,10 @@ struct BrpTuWindow::Impl {
             serial.clear(QSerialPort::Output);
             serial.close();
         }
-        // GUI must never join the 10 MHz acquisition/decoder pipeline.
-        // Keep all three dependencies alive on the same background worker;
-        // the bridge stops the producer before the decoder and only then releases
-        // the borrowed references. No subsequent session may start until finished.
+        // Ожидание завершения тракта 10 Мвыб/с идёт в рабочем потоке.
+        // Источник, декодер и адаптер остаются живы до конца остановки.
+        // Адаптер сначала останавливает источник, затем декодер.
+        // Новый сеанс запускается после завершения остановки предыдущего.
         if (!stoppingStream && (bridge || decoder || source || poweredDevice || simulatedPowerActive)) {
             stoppingStream = true;
             const auto last = decoder ? decoder->getBoardTimeSeconds() : std::nullopt;
@@ -4193,7 +4254,7 @@ struct BrpTuWindow::Impl {
         ++interfaceSessionId;
         {
             std::lock_guard<std::mutex> lock(dataMutex);
-            yasm.reset(); // consume() accesses this field from the decoder thread.
+            yasm.reset(); // consume() обращается к этому полю из потока декодера.
             reading = gatePassed = false;
             observeCounter = false;
             monitorCounterActive = false;
@@ -4270,6 +4331,7 @@ struct BrpTuWindow::Impl {
         std::array<CodeRange, 2> samples;
     };
     std::vector<CoveragePoint> coverage;
+    std::vector<std::pair<std::size_t, std::size_t>> tuAddressChannels;
     std::vector<std::pair<std::size_t, std::size_t>> voltagePoints;
     std::vector<std::optional<double>> pointTargets;
     std::vector<int> digitalExpectations;
@@ -4285,7 +4347,9 @@ struct BrpTuWindow::Impl {
     QString stageProgress;
     QString scenarioIsdHost;
     YAML::Node discoveredStand;
+#if BRP_ENABLE_MANUAL_TESTS
     MetadataService metadata;
+#endif
     QHash<QString, QString> monitorNames, activeMonitorNames;
     AddressSetModel profiles;
     QWidget* profileBar = nullptr;
@@ -4379,7 +4443,7 @@ struct BrpTuWindow::Impl {
     bool closeWhenStopped = false;
     bool finalizeAfterStop = false;
     std::mutex dataMutex;
-    // Decoder callback writes bounded raw time-series; Qt reads at its own rate.
+    // Декодер пишет ограниченный буфер отсчётов. Qt читает его с частотой перерисовки.
     std::mutex trendMutex;
     std::unordered_map<std::string, std::deque<QPointF>> trendSamples;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> trendLastUpdate;
@@ -4442,8 +4506,8 @@ void BrpTuWindow::closeEvent(QCloseEvent* event)
         return;
     }
     if (impl_->manualIsdBusy || impl_->preparingIsd) {
-        // A command may still be active. Closing is allowed only after its
-        // worker has returned both relays to OFF or reported a fault.
+        // Перед закрытием ждём окончания команды ИСД.
+        // Рабочий поток должен подтвердить OFF реле или сообщить об ошибке.
         event->ignore();
         return;
     }

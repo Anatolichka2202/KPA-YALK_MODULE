@@ -146,9 +146,11 @@ struct TestPage::Impl {
         stopButton = new QPushButton(QStringLiteral("Остановить"), header);
         stopButton->setObjectName(QStringLiteral("danger"));
         stopButton->setProperty("tuStopAction", true);
+#if BRP_ENABLE_MANUAL_TESTS
         bbPrSignal = new QPushButton(QStringLiteral("ББ ПР · выдать сигнал"), header);
         bbPrSignal->setObjectName(QStringLiteral("brpIssueBbPrRuntime"));
         bbPrSignal->setEnabled(false);
+#endif
         skipHotspot = new QPushButton(header);
         skipHotspot->setObjectName(QStringLiteral("tuSkipRevealHotspot"));
         skipHotspot->setFixedSize(24, 24);
@@ -164,7 +166,7 @@ struct TestPage::Impl {
         headerLayout->addWidget(runTitle);
         headerLayout->addWidget(runSubtitle);
         headerLayout->addStretch();
-        headerLayout->addWidget(bbPrSignal);
+        if (bbPrSignal) headerLayout->addWidget(bbPrSignal);
         headerLayout->addWidget(skipHotspot);
         headerLayout->addWidget(skipButton);
         headerLayout->addWidget(stopButton);
@@ -261,7 +263,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         QObject::connect(runtimeBack, &QPushButton::clicked, q, [this] {
             if (!stopButton->isEnabled()) pages->setCurrentWidget(tuFlow);
         });
-        QObject::connect(bbPrSignal, &QPushButton::clicked, q, &TestPage::bbPrSignalRequested);
+        if (bbPrSignal) QObject::connect(bbPrSignal, &QPushButton::clicked, q, &TestPage::bbPrSignalRequested);
         QObject::connect(stopButton, &QPushButton::clicked, q, &TestPage::stopRequested);
         QObject::connect(skipHotspot, &QPushButton::clicked, q, [this] {
             if (skipButton->isEnabled()) skipButton->setVisible(!skipButton->isVisible());
@@ -606,7 +608,7 @@ void TestPage::setRetryAvailable(bool available, bool allowContinue)
 
 void TestPage::setBbPrSignalAvailable(bool available)
 {
-    impl_->bbPrSignal->setEnabled(available);
+    if (impl_->bbPrSignal) impl_->bbPrSignal->setEnabled(available);
 }
 
 void TestPage::setSeries(const QVector<double>& first, const QVector<double>& second)

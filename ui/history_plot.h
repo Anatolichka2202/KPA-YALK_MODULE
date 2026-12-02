@@ -53,7 +53,7 @@ public:
     };
     struct TimedSeries {
         QString name;
-        QVector<QPointF> points; // x: monotonic elapsed seconds; y: unmodified decoded M16 code
+        QVector<QPointF> points; // x — время от начала захвата по монотонным часам, y — исходный код M16.
         double nowSeconds = 0.0;
         double windowSeconds = 15.0;
     };
@@ -110,8 +110,8 @@ public:
         update();
     }
 
-    // Static bar view for the most recent M16/M8 snapshot. Unlike a line graph,
-    // it does not suggest continuity between independent channel addresses.
+    // Столбцы показывают последний снимок M16/M8.
+    // Каждый столбец соответствует отдельному адресу.
     void setBars(QVector<BarValue> bars)
     {
         first_.clear();
@@ -218,7 +218,7 @@ protected:
                 p.drawText(area, Qt::AlignCenter, QStringLiteral("Нет подтверждённых отсчётов"));
                 return;
             }
-            // Auto-scale to the real local amplitude: never filter or smooth samples.
+            // Автомасштаб по амплитуде видимого окна. Сами отсчёты не меняются.
             const double centre = (low + high) / 2.0;
             const double margin = std::max(2.0, (high - low) * 0.15);
             if (high - low < 2.0) { low = centre - margin; high = centre + margin; }
@@ -306,7 +306,7 @@ protected:
         }
 
         if (!bars_.isEmpty()) {
-            // Zero-based scale, with an independent column for each channel.
+            // Шкала от нуля, отдельный столбец для каждого канала.
             const double maximum = [&] {
                 double value = 1.0;
                 for (const auto& bar : bars_)

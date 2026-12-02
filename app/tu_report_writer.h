@@ -8,11 +8,12 @@
 #include <QString>
 #include <optional>
 
-// Durable pre-report snapshot. Every run has its own immutable identifier;
-// a crash must not erase completed measurements.
-QString writeTuCheckpoint(const tu::ScenarioRunResult& result);
+// Текстовый протокол обновляется в ходе ТУ. JSON для просмотра истории ведётся в инженерной сборке.
+void writeTuProgress(const tu::ScenarioRunResult& result);
+#if BRP_ENABLE_MANUAL_TESTS
 QFileInfoList listTuCheckpoints();
 QJsonObject readTuCheckpoint(const QString& path);
+#endif
 
 // Маркер пишется до управления выходом, переживает остановку процесса
 // и удаляется после подтверждения OFF.

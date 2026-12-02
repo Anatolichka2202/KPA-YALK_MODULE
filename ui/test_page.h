@@ -43,7 +43,7 @@ public:
 
 signals:
     void stopRequested();
-    void skipCurrentStepRequested(); // Ctrl+Shift+Q now requests verdict override, not a skip.
+    void skipCurrentStepRequested(); // Ctrl+Shift+Q задаёт итоговый вердикт после измерения.
     void retryStageRequested();
     void continueStageRequested();
     void bbPrSignalRequested();

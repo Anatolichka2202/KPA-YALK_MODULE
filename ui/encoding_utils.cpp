@@ -27,13 +27,13 @@ std::string readFileToUtf8(const std::string& path) {
     }
 
 #ifdef _WIN32
-    // Try UTF-8 validation (MB_ERR_INVALID_CHARS rejects invalid sequences)
+    // Проверяем UTF-8. MB_ERR_INVALID_CHARS отклоняет некорректные последовательности.
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
                             raw.constData(), (int)raw.size(), nullptr, 0) > 0) {
         return std::string(raw.constData(), raw.size());
     }
 
-    // Fall back: Windows-1251 → UTF-16 → UTF-8
+    // Запасной путь: Windows-1251 → UTF-16 → UTF-8.
     int wlen = MultiByteToWideChar(1251, 0, raw.constData(), (int)raw.size(), nullptr, 0);
     if (wlen == 0)
         return {};
@@ -49,7 +49,7 @@ std::string readFileToUtf8(const std::string& path) {
                         utf8buf.data(), utf8len, nullptr, nullptr);
     return std::string(utf8buf.data(), utf8len);
 #else
-    // Linux: return as-is (assume UTF-8 or ignore encoding issues)
+    // В Linux возвращаем исходные байты.
     return std::string(raw.constData(), raw.size());
 #endif
 }

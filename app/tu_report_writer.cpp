@@ -191,6 +191,7 @@ void writeCsvSteps(QTextStream& csv, const std::vector<tu::StepRunResult>& steps
 } // namespace
 
 namespace {
+#if BRP_ENABLE_MANUAL_TESTS
 QJsonObject measurementJson(const tu::MeasurementResult& m)
 {
     QJsonObject attrs;
@@ -229,6 +230,7 @@ qint64 timeMs(std::chrono::system_clock::time_point at)
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
 }
+#endif
 
 QString protocolPath(const tu::ScenarioRunResult& result, const QString& extension)
 {
@@ -246,9 +248,11 @@ void saveProtocolText(const QString& path, const QString& protocol)
 }
 } // namespace
 
-QString writeTuCheckpoint(const tu::ScenarioRunResult& result)
+void writeTuProgress(const tu::ScenarioRunResult& result)
 {
     if (result.runId.empty()) throw std::invalid_argument("Пустой идентификатор прогона БРП");
+    saveProtocolText(protocolPath(result, QStringLiteral("txt")), makeProtocolText(result, {}));
+#if BRP_ENABLE_MANUAL_TESTS
     const QString folder = QDir(reportDirectory()).filePath(QStringLiteral("runs"));
     if (!QDir().mkpath(folder))
         throw std::runtime_error("Не удалось создать каталог истории прогонов БРП");
@@ -281,8 +285,7 @@ QString writeTuCheckpoint(const tu::ScenarioRunResult& result)
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
         throw std::runtime_error(QStringLiteral("Не удалось сохранить прогон: %1").arg(path).toUtf8().toStdString());
-    saveProtocolText(protocolPath(result, QStringLiteral("txt")), makeProtocolText(result, {}));
-    return path;
+#endif
 }
 
 void rememberPendingPowerOff(const tu::hardware::AkipConfig& supply, std::optional<PendingIsdRoute> route)
@@ -354,6 +357,7 @@ QString brpPowerLockPath()
     return QDir(reportDirectory()).filePath(QStringLiteral("brp-power.lock"));
 }
 
+#if BRP_ENABLE_MANUAL_TESTS
 QFileInfoList listTuCheckpoints()
 {
     const QDir directory(QDir(reportDirectory()).filePath(QStringLiteral("runs")));
@@ -373,6 +377,7 @@ QJsonObject readTuCheckpoint(const QString& path)
         throw std::runtime_error("Повреждённый или неподдерживаемый файл прогона.");
     return checkpoint;
 }
+#endif
 
 QString writeTuReport(const tu::ScenarioRunResult& result, const QString& operatorName)
 {

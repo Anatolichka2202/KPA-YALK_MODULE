@@ -18,8 +18,8 @@ constexpr int counterBaud = 500000;
 constexpr std::size_t groupWords = 2048;
 constexpr std::array<unsigned, 4> simulatedYasmPattern{0x12, 0x1B2, 0x15C, 0x67};
 
-// Decode the returning counter for both real and simulated acquisition.
-// Never gate this check on whether the station is running in simulation.
+// Декодируем принятый счётчик и на стенде, и в имитаторе.
+// Для обоих источников действуют одинаковые критерии последовательности.
 constexpr bool shouldObserveCounter(bool yasmMode, bool monitorMode, bool monitorCounter)
 {
     return (!yasmMode && !monitorMode) || monitorCounter;
@@ -35,7 +35,7 @@ public:
     void consume(const std::vector<uint16_t>& words, int group, int cycle);
     bool passed() const { return contiguous_ >= 2 * (counterLimit + 1) + 1; }
     std::vector<unsigned> trace() const { return {trace_.begin(), trace_.end()}; }
-    // Recent decoded values survive continuity gaps. For live diagnostics only.
+    // Последние коды остаются доступны для живого графика после разрыва последовательности.
     std::vector<unsigned> recent() const { return {recent_.begin(), recent_.end()}; }
     unsigned contiguous() const { return contiguous_; }
     unsigned groupsReceived() const { return groupsReceived_; }
@@ -108,8 +108,8 @@ struct AnalogPointIo {
 
 void executeAnalogPoint(const AnalogPointIo& io, const std::atomic_bool& cancelled);
 
-// The caller owns the instrument connection and OFF cleanup. Cancellation
-// returns false; a timeout or lost output throws before capture can begin.
+// Вызывающий код отвечает за соединение с прибором и подтверждение OFF.
+// Отмена возвращает false. Таймаут или потеря выхода прерывают операцию до захвата.
 bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
                           const std::atomic_bool& cancelled, unsigned timeoutMs,
                           unsigned pollMs, unsigned consecutiveSamples);
@@ -131,9 +131,9 @@ struct FrameCheck {
     unsigned bits;
     std::optional<VoltageScale> scale;
     std::string voltagePointRequirement;
-    std::vector<double> pointTargets; // Optional multi-point sweep from the profile.
+    std::vector<double> pointTargets; // Точки перебора, заданные в профиле.
     std::vector<double> hardwarePointTargets; // Подмножество точек, доступных на стенде.
-    double targetWindowVolts = 0.5; // Setup validation, not an acceptance tolerance.
+    double targetWindowVolts = 0.5; // Окно подтверждения уставки. Допуск ТУ задан отдельно.
 };
 
 std::vector<FrameCheck> loadFrameChecks(const std::string& yaml);

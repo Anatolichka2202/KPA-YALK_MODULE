@@ -383,11 +383,11 @@ IsdRouter::~IsdRouter() = default;
 
 std::string IsdRouter::probe()
 {
-    // The ISD firmware command protocol is HTTP GET /type=... .
-    // There is no confirmed read-only HTTP '/' endpoint on this stand.
-    // Test TCP reachability only: do not energize a contact to probe the ISD.
-    // This is NOT proof that the firmware accepted commands or that relay
-    // hardware and internal buses are operational.
+    // Команды прошивки ИСД передаются через HTTP GET /type=…
+    // Для проверки связи достаточно открыть TCP-соединение.
+    // Реле остаются в текущем состоянии.
+    // Ответ TCP подтверждает достижимость сетевого порта.
+    // Работоспособность прошивки, внутренних шин и контактов проверяется отдельно.
     const std::lock_guard<std::recursive_mutex> lock(impl_->requestMutex);
     QTcpSocket socket;
     socket.connectToHost(QString::fromStdString(impl_->config.host), impl_->config.port);

@@ -44,12 +44,12 @@ public:
     void setAnalog(unsigned channel, unsigned value, bool enabled);
     void setYalkVoltage(unsigned channel, double volts);
     void disableYalkOutput(unsigned channel);
-    // Observability only.  Commands remain one-shot: the sink cannot cause a
-    // retry or alter the acknowledgement decision.
+    // Обработчик только получает сведения о попытке.
+    // Повтор и решение об ACK остаются внутри транспорта.
     void setTraceSink(TraceSink sink);
-    // Called only when the controller receives no HTTP response from the ISD.
-    // Returning true means that the operator restarted the ISD and the router
-    // may restore the last confirmed addressed state before continuing.
+    // Вызывается при отсутствии HTTP-ответа ИСД.
+    // Значение true подтверждает перезапуск ИСД оператором.
+    // После этого можно восстановить последнее подтверждённое адресное состояние.
     void setRecoveryHandler(RecoveryHandler handler);
     void setRecoveryRestoredSink(RecoveryRestoredSink sink);
     void safeStop() noexcept;

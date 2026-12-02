@@ -1,0 +1,29 @@
+{
+  "schema": 2,
+  "active": 0,
+  "sets": [
+    {
+      "title": "БРП · ТУ M16",
+      "channels": [
+        {"address": "M16P1A10B20T01", "name": "ПОС1", "category": "Аналоговые", "enabled": true},
+        {"address": "M16P1A10B30T01", "name": "ПОС2", "category": "Аналоговые", "enabled": true},
+        {"address": "M16P1A10B40T01", "name": "ПОС3", "category": "Аналоговые", "enabled": true},
+        {"address": "M16P1A10B50T01", "name": "ПОС4", "category": "Аналоговые", "enabled": true},
+        {"address": "M16P1A10B60C11T01", "name": "ББ СУ", "category": "Аналоговые", "enabled": true},
+        {"address": "M16P1A10B60C21T01", "name": "ББ ПР", "category": "Аналоговые", "enabled": true},
+        {"address": "M16P1A10B60C31T01", "name": "Ептм", "category": "Аналоговые", "enabled": true},
+        {"address": "M16P1A10B60C41T01", "name": "Uрезерв1", "category": "Аналоговые", "enabled": true},
+        {"address": "M16P1A10B70C11T01", "name": "Uрезерв2", "category": "Аналоговые", "enabled": true},
+        {"address": "M16P1A10B70C31T01", "name": "Uрезерв3", "category": "Аналоговые", "enabled": true},
+        {"address": "M16P1A30B31T05P08", "name": "ПНА", "category": "Сигнальные", "enabled": true},
+        {"address": "M16P1A30B40C11T05P04", "name": "Команда 1", "category": "Сигнальные", "enabled": true},
+        {"address": "M16P1A30B40C11T05P08", "name": "Uск1", "category": "Сигнальные", "enabled": true},
+        {"address": "M16P1A30B40C11T05P07", "name": "Uск2", "category": "Сигнальные", "enabled": true},
+        {"address": "M16P1A30B40C11T05P06", "name": "Uск3", "category": "Сигнальные", "enabled": true},
+        {"address": "M16P1A30B40C11T05P05", "name": "Uск4", "category": "Сигнальные", "enabled": true},
+        {"address": "M16P1A30B40C21T05P07", "name": "Контроль стирания", "category": "Сигнальные", "enabled": true},
+        {"address": "M16P1A30B40C21T05P08", "name": "Исправность", "category": "Сигнальные", "enabled": true}
+      ]
+    }
+  ]
+}

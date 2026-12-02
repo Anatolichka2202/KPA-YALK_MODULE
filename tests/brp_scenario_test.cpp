@@ -114,8 +114,8 @@ void testIsdPreparation()
         });
     });
 
-    // Firmware need not implement GET /. A read-only probe must establish
-    // TCP reachability without sending any HTTP mutation or GET /.
+    // Первичная проверка ИСД устанавливает только TCP-соединение.
+    // Прошивка может не обслуживать GET /, поэтому HTTP-запросы здесь не нужны.
     {
         tu::hardware::IsdRouter isd({"127.0.0.1", server.serverPort(), 500});
         require(isd.probe().find("TCP-") != std::string::npos,
@@ -265,8 +265,8 @@ void testMissingPurumk()
 
 void testManualIsdConfiguration()
 {
-    // This checks only the HMI and the route map. No network access,
-    // relay command or physical output is performed by this test.
+    // Тест проверяет только интерфейс и карту маршрутов.
+    // Тест не открывает сетевых соединений и не управляет реле и питанием.
     BrpTuWindow real(false);
     real.show();
     auto* manual = real.findChild<QPushButton*>("brpManualOpen");
@@ -354,7 +354,7 @@ void testWindow()
     require(log->toPlainText().contains(QStringLiteral("ИМИТАЦИЯ запроса выдачи")),
             "BB PR simulator incorrectly claimed physical output");
     require(!capture->isEnabled(), "measurement was available before interface validation");
-    // Live counter is a monitor, not a 5-second acceptance gate.
+    // Ручной счётчик продолжает отображение по истечении пяти секунд.
     mode->setCurrentIndex(0);
     auto* counterPlot = window.findChild<QWidget*>("brpCounterPlot");
     require(counterPlot && counterPlot->isVisible(), "dedicated RS485 waveform is hidden");
@@ -410,7 +410,7 @@ void testWindow()
     auto* comToggle = window.findChild<QCheckBox*>("brpMonitorCounterToCom");
     require(graphToggle && graphToggle->isChecked(), "M16 bar graph must be on by default");
     require(comToggle && !comToggle->isChecked(), "COM stimulus cannot be enabled silently");
-    // Simulation verifies the M16 receive path without opening any physical COM.
+    // Имитатор проверяет приём M16 без открытия физического COM-порта.
     comToggle->setChecked(true);
     start->click();
     require(waitUntil([&] {
@@ -542,6 +542,7 @@ QPushButton* action(BrpTuWindow& window, const char* property)
     throw std::runtime_error(property);
 }
 
+#if BRP_ENABLE_MANUAL_TESTS
 void testScenarioAndReport()
 {
     const QTemporaryDir reports;
@@ -622,23 +623,23 @@ void testScenarioAndReport()
     require(!measure->isVisible() && skip->isEnabled(),
             "measurement must not be restarted while Ctrl+Shift+Q remains available");
     require(waitUntil([&] { return measure->isVisible(); }), "scenario did not advance after first V7 comparison");
-    // This is the +3.3 V point; the default simulator supplies only 0 V,
-    // so this point is intentionally INCOMPLETE and must not be force-passed.
+    // Имитатор по умолчанию выдаёт 0 В для точки +3,3 В.
+    // Ожидаем статус «НЕПОЛНАЯ» без принудительного ОК.
     measure->click();
     require(waitUntil([&] { return measure->isVisible(); }),
             "scenario did not reach the second POS zero-voltage point");
     revealSkip->click();
     require(skip->isVisible(), "skip action did not reveal");
     skip->click();
-    measure->click(); // POS2 zero point: valid measurement with audited forced OK.
-    // Four POS channels by two points and three 40 V channels by three points.
+    measure->click(); // Нулевая точка ПОС2. Проверяем запись принудительного ОК в журнал.
+    // По две точки для четырёх ПОС и по три точки для трёх входов 0–40 В.
     for (int point = 3; point < 17; ++point) {
         require(waitUntil([&] { return measure->isVisible(); }, 12000),
                 "scenario did not reach the next multi-point measurement");
         measure->click();
     }
-    // Discrete inputs are checked in states 0 and 1, with manual switching
-    // when no verified ISD route has been configured for the physical input.
+    // Для каждого дискретного входа проверяются состояния 0 и 1.
+    // При отсутствии подтверждённого маршрута оператор готовит состояние.
     auto* continueStage = window.findChild<QPushButton*>("brpContinueStage");
     auto* retryStage = window.findChild<QPushButton*>("brpRetryStage");
     require(continueStage && retryStage, "operator retry/continue controls missing");
@@ -747,14 +748,20 @@ void testScenarioAndReport()
         && !name->isVisible() && !buildReport->isVisible(), "interface failure lost its TXT or prompted for a report");
 }
 
+#else
 void testOperatorBuild()
 {
+    const QTemporaryDir reports;
+    require(reports.isValid(), "operator report fixture was not created");
+    const auto previous = qgetenv("TU_REPORT_DIR");
+    qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
     BrpTuWindow stand(false);
     stand.show();
     auto* rs485Port = stand.findChild<QComboBox*>("brpRs485Port");
     require(rs485Port && rs485Port->isVisible(), "RS-485 port is missing");
     rs485Port->setCurrentIndex(-1);
-    require(!stand.findChild<QPushButton*>("brpManualOpen"), "diagnostics leaked into production");
+    for (const auto* name : {"brpManualOpen", "brpHistoryOpen", "brpYagrWiring", "brpIssueBbPrRuntime"})
+        require(!stand.findChild<QPushButton*>(name), "engineering controls leaked into production");
     auto* serial = stand.findChild<QLineEdit*>("tuManualSerial");
     serial->setText(QStringLiteral("BRP-01"));
     action(stand, "tuStandAction")->click();
@@ -774,8 +781,17 @@ void testOperatorBuild()
     require(waitUntil([&] {
         return simulation.findChild<QPushButton*>("brpCompletionBack")->isVisible();
     }, 20000), "report entry is missing after asynchronous stop");
+    const QDir output(reports.path());
+    const auto protocols = output.entryInfoList({QStringLiteral("TU_*.txt")}, QDir::Files);
+    require(protocols.size() == 1 && readText(protocols.front().absoluteFilePath()).contains(QStringLiteral("Ептм"))
+        && !output.exists(QStringLiteral("runs")) && !output.exists(QStringLiteral("diagnostics")),
+        "operator build did not save its TXT or wrote engineering history");
+    if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
+    else qputenv("TU_REPORT_DIR", previous);
 }
+#endif
 
+#if BRP_ENABLE_MANUAL_TESTS
 void startHistoryRun(BrpTuWindow& window, const QString& serial)
 {
     window.show();
@@ -819,7 +835,7 @@ void testPosVoltageSweep()
     require(retry && waitUntil([&] { return retry->isVisible(); }), "out-of-tolerance POS point was not rejected");
     require(saved().at(3).toObject().value("verdict").toString() == "FAIL", "failed POS point was not persisted");
     retry->click();
-    // The failed first point was not accepted: retest it, then finish all 7 others.
+    // Повторяем первую точку после отказа, затем проверяем остальные семь.
     for (int i = 0; i < 8; ++i) {
         waitForPoint();
         measure->click();
@@ -968,6 +984,8 @@ void testHistoryAfterCrash()
     else qputenv("TU_REPORT_DIR", previous);
 }
 
+#endif
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -975,6 +993,7 @@ int main(int argc, char** argv)
     QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication application(argc, argv);
     try {
+#if BRP_ENABLE_MANUAL_TESTS
         if (application.arguments().contains(QStringLiteral("--checkpoint-child"))) {
             QLockFile lock(brpPowerLockPath());
             lock.setStaleLockTime(0);
@@ -988,8 +1007,9 @@ int main(int argc, char** argv)
             return application.exec();
         }
         testHistoryAfterCrash();
-        testPreviousVoltageRemainsVisible();
         testPosVoltageSweep();
+#endif
+        testPreviousVoltageRemainsVisible();
         testIsdPreparation();
 #if BRP_ENABLE_MANUAL_TESTS
         testMissingPurumk();

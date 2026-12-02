@@ -177,8 +177,8 @@ void Context::start() {
 
 void Context::stopDiscardPending() {
     if (!is_running_.load()) return;
-    // Called only after the station sample producer has stopped. A recording
-    // requires the lossless drain path, even if fast-stop was requested.
+    // Вызывается после остановки источника станции.
+    // При записи декодер дочитывает очередь даже по запросу быстрой остановки.
     if (isRecording()) {
         stop();
         return;

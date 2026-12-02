@@ -43,9 +43,8 @@ bool OrbitaSampleBridge::start()
     });
 
     try {
-        // A station-integrated decoder is started without selecting physical
-        // acquisition hardware inside liborbita. The source below is the sole
-        // producer for this bridge.
+        // Декодер запускается без собственного подключения к аппаратуре.
+        // Отсчёты поступают из единственного источника, переданного этому адаптеру.
         decoder_.start();
     } catch (const std::exception& error) {
         recordError(std::string("Orbita decoder start failed: ") + error.what());
@@ -85,21 +84,21 @@ bool OrbitaSampleBridge::start()
 
 void OrbitaSampleBridge::stop() noexcept
 {
-    // ISampleSource::stop() is noexcept by contract and must stop/join its
-    // producer before callbacks are detached.
+    // ISampleSource::stop() гарантирует завершение потока источника
+    // до отсоединения обработчиков отсчётов.
     source_.stop();
     detachCallbacks();
     try {
         decoder_.stop();
     } catch (...) {
-        // Teardown is best-effort/noexcept at the integration boundary.
+        // Исключение при завершении декодера не должно выходить из stop().
     }
     running_ = false;
 }
 
 void OrbitaSampleBridge::stopDiscardPending() noexcept
 {
-    // Must stop/join the sample producer before discarding decoder backlog.
+    // Перед удалением очереди декодера ждём завершения потока источника.
     source_.stop();
     detachCallbacks();
     try {
@@ -138,7 +137,7 @@ void OrbitaSampleBridge::recordError(const std::string& message) noexcept
         }
         if (callback) callback(message);
     } catch (...) {
-        // Error reporting from an acquisition thread must never unwind it.
+        // Ошибка при уведомлении не должна завершать поток захвата исключением.
     }
 }
 

@@ -72,7 +72,7 @@ void E2010SampleSource::notifyError(const std::string& message) noexcept
     try {
         if (errorCallback_) errorCallback_(message);
     } catch (...) {
-        // Hardware error propagation must not unwind the acquisition thread.
+        // Уведомление об ошибке оборудования не должно завершать поток захвата исключением.
     }
 }
 
@@ -269,9 +269,9 @@ bool E2010SampleSource::start()
 
 void E2010SampleSource::stop() noexcept
 {
-    // The reader thread can terminate itself after an I/O error and clear
-    // running_. Cleanup must therefore not depend on the value of running_.
-    // Always signal, join and release the OVERLAPPED/stop event handles.
+    // Поток чтения может сбросить running_ самостоятельно при ошибке ввода-вывода.
+    // Ресурсы освобождаются и в этом случае.
+    // Подаём сигнал остановки, ждём поток и закрываем дескрипторы событий.
     running_ = false;
     stopRequested_ = true;
     if (stopEvent_) SetEvent(stopEvent_);

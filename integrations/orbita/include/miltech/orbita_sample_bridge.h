@@ -14,9 +14,8 @@ class ISampleSource;
 
 namespace miltech::integration {
 
-// Narrow integration boundary between a station-owned raw sample source and
-// the Orbita protocol decoder. Neither side needs to know the concrete type of
-// the other side's hardware/provider.
+// Адаптер между источником сырых отсчётов станции и декодером Орбиты.
+// Источник и декодер используют общие интерфейсы.
 class OrbitaSampleBridge final {
 public:
     using ErrorCallback = std::function<void(const std::string&)>;
@@ -27,15 +26,15 @@ public:
     OrbitaSampleBridge(const OrbitaSampleBridge&) = delete;
     OrbitaSampleBridge& operator=(const OrbitaSampleBridge&) = delete;
 
-    // Starts liborbita in decode-only mode first and only then starts the
-    // station sample producer. Returns false on any startup failure; details
-    // are available through lastError().
+    // Сначала запускает liborbita в режиме декодирования, затем источник.
+    // При ошибке запуска возвращает false.
+    // Подробности доступны через lastError().
     bool start();
 
-    // Stops the producer before the decoder so no callback can feed a decoder
-    // that is already shutting down.
+    // Сначала останавливает источник, затем декодер,
+    // чтобы обработчик не передал отсчёты остановленному декодеру.
     void stop() noexcept;
-    // Live monitoring only: never call while recording lossless telemetry.
+    // Быстрая остановка предназначена для монитора. При записи используйте полную остановку.
     void stopDiscardPending() noexcept;
 
     bool isRunning() const noexcept;
