@@ -260,6 +260,17 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     methodLabel->setBuddy(voltageMethod_);
     serialLayout->addWidget(methodLabel);
     serialLayout->addWidget(voltageMethod_);
+#if BRP_ENABLE_MANUAL_TESTS
+    auto* scopeLabel = new QLabel(QStringLiteral("Объём инженерного прогона"), serialCard);
+    testScope_ = new QComboBox(serialCard);
+    testScope_->setObjectName(QStringLiteral("brpTestScope"));
+    testScope_->addItem(QStringLiteral("Весь БРП"), 0);
+    testScope_->addItem(QStringLiteral("ЯГР-3 + общие проверки"), 3);
+    testScope_->addItem(QStringLiteral("ЯГР-4 + общие проверки"), 4);
+    scopeLabel->setBuddy(testScope_);
+    serialLayout->addWidget(scopeLabel);
+    serialLayout->addWidget(testScope_);
+#endif
     serialCard->setStyleSheet(QStringLiteral(
         "#tuSerialEntry QPushButton#primary:disabled{background:#0e1e2c;color:#8ea6b7;border-color:#264257;}"
         "#tuSerialEntry QLineEdit:focus{border-color:#58a5ff;}"));
@@ -770,6 +781,15 @@ void TuFlowWidget::setRs485Selection(bool visible, const QString& defaultPort)
 bool TuFlowWidget::voltageAverageEnabled() const
 {
     return voltageMethod_->currentData().toBool();
+}
+
+int TuFlowWidget::testScope() const
+{
+#if BRP_ENABLE_MANUAL_TESTS
+    return testScope_->currentData().toInt();
+#else
+    return 0;
+#endif
 }
 
 QString TuFlowWidget::rs485Port() const

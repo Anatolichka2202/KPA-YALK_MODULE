@@ -308,6 +308,13 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         plot = new HistoryPlot(stagePage);
         plot->setObjectName(QStringLiteral("tuStageHistory"));
         stagePageLayout->addWidget(plot, 1);
+        commonOverview = new QLabel(stagePage);
+        commonOverview->setObjectName(QStringLiteral("brpCommonOverview"));
+        commonOverview->setTextFormat(Qt::RichText);
+        commonOverview->setWordWrap(true);
+        commonOverview->setStyleSheet(QStringLiteral("QLabel#brpCommonOverview { background:#102333; border:1px solid #264257; border-radius:6px; padding:8px; font-size:12px; }"));
+        commonOverview->hide();
+        stagePageLayout->addWidget(commonOverview);
 
         auto* powerPlots = new QHBoxLayout;
         powerVoltage = new HistoryPlot(stagePage);
@@ -440,6 +447,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
                 *bbPrSignal = nullptr;
     QLabel* boardTime = nullptr;
     QLabel* previousVoltage = nullptr;
+    QLabel* commonOverview = nullptr;
     QString voltagePlotTitle, displayedVoltageTitle;
     QLabel *runTitle = nullptr, *runSubtitle = nullptr, *contextCaption = nullptr, *context = nullptr,
            *progressCaption = nullptr, *progressText = nullptr, *tuTitle = nullptr, *tuSerial = nullptr,
@@ -546,6 +554,8 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
         "&nbsp;&nbsp;<span style='color:#eaf4fb;font-size:20px;font-weight:700'>%1</span>")
         .arg(title.toHtmlEscaped()));
     const bool voltage = unit == QStringLiteral("В");
+    impl_->commonOverview->setVisible(index < 3 && !voltage);
+    if (index == 0 && !voltage) impl_->commonOverview->setText(QStringLiteral("Ожидание свежих групп M16"));
     if (!graphTitle.isEmpty()) impl_->stageHeading->setText(graphTitle);
     if (voltage) impl_->voltagePlotTitle = QStringLiteral("%1 · %2").arg(title, graphTitle);
     keepPreviousVoltage = voltage && keepPreviousVoltage;
@@ -622,6 +632,11 @@ void TestPage::setVoltageSeries(const QVector<double>& raw, const QVector<double
                                 double before, double after, std::optional<double> tolerance)
 {
     impl_->plot->setVoltageSeries({raw, averages, before, after, tolerance});
+}
+
+void TestPage::setCommonOverview(const QString& html)
+{
+    if (impl_->commonOverview->text() != html) impl_->commonOverview->setText(html);
 }
 
 void TestPage::setBoardTime(const QString& text)

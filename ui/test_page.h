@@ -36,6 +36,7 @@ public:
     void setVoltageSeries(const QVector<double>& raw, const QVector<double>& averages,
                           double before, double after, std::optional<double> tolerance);
     void setBoardTime(const QString& text);
+    void setCommonOverview(const QString& html);
     void setVoltage(const QString& before, const QString& after, const QString& error);
     void appendPowerSample(const std::optional<tu::hardware::PowerState>& main,
                           const std::optional<tu::hardware::PowerState>& stimulus,

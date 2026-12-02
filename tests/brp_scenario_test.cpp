@@ -909,6 +909,9 @@ void testPosVoltageSweep()
         return Point{0, 0.0, 0.001};
     };
     BrpTuWindow window(std::move(sweep));
+    auto* scope = window.findChild<QComboBox*>("brpTestScope");
+    require(scope && scope->findData(3) >= 0, "engineering scope selector missing");
+    scope->setCurrentIndex(scope->findData(3));
     startHistoryRun(window, QStringLiteral("BRP-POS-SWEEP"));
     auto* measure = action(window, "brpPointAction");
     auto* retry = window.findChild<QPushButton*>("brpRetryStage");
@@ -935,6 +938,9 @@ void testPosVoltageSweep()
     }
     waitForPoint(); // Следующий этап после 8 точек ПОС.
     const auto steps = saved();
+    require(steps.size() == 17, "YAGR-3 scope must contain three common steps and 14 voltage points only");
+    require(!steps.at(16).toObject().value("title").toString().contains(QStringLiteral("Ептм")),
+            "YAGR-4 leaked into YAGR-3 scope");
     const std::array<QString, 4> addresses{
         "M16P1A10B20T01", "M16P1A10B30T01", "M16P1A10B40T01", "M16P1A10B50T01"};
     const std::array<QString, 2> codes{"0", "1023"};
