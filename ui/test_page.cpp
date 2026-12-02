@@ -346,10 +346,10 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         stageStack->addWidget(stagePage);
     }
 
-    void addTuRequirement(const QString& key, const QString& id)
+    void addTuRequirement(QVBoxLayout* section, const QString& key, const QString& id)
     {
         TuRequirementRow row;
-        row.frame = new QFrame(tuSidebar);
+        row.frame = new QFrame(section->parentWidget());
         row.frame->setProperty("tuRow", true);
         row.frame->setMinimumHeight(31);
         auto* layout = new QVBoxLayout(row.frame);
@@ -371,7 +371,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         auto* branch = new QHBoxLayout;
         branch->setContentsMargins(12, 0, 0, 0);
         branch->addWidget(row.frame);
-        tuRequirementLayout->addLayout(branch);
+        section->addLayout(branch);
     }
 
 
@@ -484,8 +484,8 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
     impl_->runTitle->setText(QStringLiteral("БРП SN %1").arg(serial));
     impl_->runSubtitle->setText(QString::fromStdString(result.scenarioTitle));
     impl_->tuSerial->setText(QStringLiteral("БРП · %1").arg(serial));
-    QString activeGroup;
-    QHash<QString, int> rowByRequirement;
+    QHash<QString, QVBoxLayout*> sections;
+    QHash<QString, QHash<QString, int>> rowsBySection;
     for (const auto& step : result.steps) {
         impl_->tuStepResults.push_back({step.verdict, step.forcedOk});
         if (step.tuRequirement.empty()) {
@@ -493,29 +493,31 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
             continue;
         }
         const auto requirement = QString::fromStdString(step.tuRequirement);
-        const auto existing = rowByRequirement.constFind(requirement);
-        if (existing != rowByRequirement.cend()) {
+        const auto group = step.equipmentGroup.empty() ? QStringLiteral("Общие проверки")
+                                                       : QString::fromStdString(step.equipmentGroup);
+        auto& sectionRows = rowsBySection[group];
+        const auto existing = sectionRows.constFind(requirement);
+        if (existing != sectionRows.cend()) {
             impl_->tuRowForStep.push_back(existing.value());
             continue;
         }
-        QString group;
         const auto key = QString::fromStdString(step.nodeId);
-        if (key.startsWith(QStringLiteral("row_")))
-            group = QStringLiteral("Аналоговые входы");
-        else if (key.startsWith(QStringLiteral("bit_")))
-            group = QStringLiteral("Дискретные входы");
-        else
-            group = QStringLiteral("Интерфейс и кадры");
-        if (group != activeGroup) {
-            activeGroup = group;
-            auto* label = caption(group, impl_->tuSidebar);
+        auto* section = sections.value(group);
+        if (!section) {
+            auto* container = new QWidget(impl_->tuSidebar);
+            section = new QVBoxLayout(container);
+            section->setContentsMargins(0, 0, 0, 0);
+            section->setSpacing(5);
+            auto* label = caption(group, container);
             label->setWordWrap(true);
-            impl_->tuRequirementLayout->addWidget(label);
+            section->addWidget(label);
+            impl_->tuRequirementLayout->addWidget(container);
+            sections.insert(group, section);
         }
         const int index = impl_->tuRows.size();
-        rowByRequirement.insert(requirement, index);
+        sectionRows.insert(requirement, index);
         impl_->tuRowForStep.push_back(index);
-        impl_->addTuRequirement(key, requirement);
+        impl_->addTuRequirement(section, key, requirement);
     }
     setRetryAvailable(false);
     impl_->runtimeBack->setEnabled(false);
@@ -601,7 +603,7 @@ void TestPage::setPointActionText(const QString& text)
 void TestPage::setRetryAvailable(bool available, bool allowContinue)
 {
     impl_->retry->setText(allowContinue ? QStringLiteral("Повторить пункт")
-                                      : QStringLiteral("Проверить стенд и повторить"));
+                                      : QStringLiteral("Проверить приборы и повторить"));
     impl_->retry->setVisible(available);
     impl_->proceed->setVisible(available && allowContinue);
 }

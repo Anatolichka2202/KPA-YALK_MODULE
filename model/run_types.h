@@ -54,6 +54,7 @@ struct StepRunResult {
     std::vector<StepRunResult> children;
     bool operatorSkipped = false;
     bool forcedOk = false; // Решение оператора. Фактические вердикты попыток и их измерения сохраняются.
+    std::string equipmentGroup; // Раздел списка этапов. Порядок исполнения задаётся порядком шагов.
 };
 
 struct ScenarioRunResult {

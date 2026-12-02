@@ -2087,12 +2087,19 @@ struct BrpTuWindow::Impl {
             + QUuid::createUuid().toString(QUuid::Id128).left(8)).toStdString();
         run.steps.push_back({yasmMode ? "yasm" : "rs485",
             yasmMode ? "ЯСМ · сверка внешнего теста" : "RS-485 · счётчик 0–1023", input->requirement});
+        if (yasmMode) run.steps.back().equipmentGroup = "ЯСМ";
         run.steps.push_back({"isd_off", "Сброс ИСД · ЦАП OFF", {}});
         run.steps.push_back({"m16_coverage", "M16 · наличие адресов БРП за два цикла",
             "3.2.1.6–3.2.1.13"});
         voltagePoints.clear();
         pointTargets.clear();
         digitalExpectations.clear();
+        const auto equipmentGroup = [](const FrameCheck& check) -> std::string {
+            // В ТУ ячейки названы ЯГР1/ЯГР2, на стенде кабели подписаны ЯГР‑3/ЯГР‑4.
+            if (check.cell == "ЯГР1") return "ЯГР‑3";
+            if (check.cell == "ЯГР2") return "ЯГР‑4";
+            return check.cell;
+        };
         std::vector<std::size_t> voltageOrder;
         for (std::size_t index = 0; index < checks.size(); ++index) {
             if (!checks[index].voltagePointRequirement.empty()) voltageOrder.push_back(index);
@@ -2120,6 +2127,7 @@ struct BrpTuWindow::Impl {
                     run.steps.push_back({
                         QStringLiteral("row_%1_%2_point_%3").arg(check.number).arg(channel + 1)
                             .arg(point + 1).toStdString(), title.toStdString(), check.voltagePointRequirement});
+                    run.steps.back().equipmentGroup = equipmentGroup(check);
                     voltagePoints.emplace_back(index, channel);
                     pointTargets.push_back(targeted ? std::optional<double>(targets[point])
                                                     : std::nullopt);
@@ -2141,6 +2149,7 @@ struct BrpTuWindow::Impl {
                         QStringLiteral("%1 · состояние %2")
                             .arg(QString::fromStdString(name)).arg(state).toStdString(),
                         check.requirement});
+                    run.steps.back().equipmentGroup = equipmentGroup(check);
                     voltagePoints.emplace_back(index, channel);
                     pointTargets.push_back(std::nullopt);
                     digitalExpectations.push_back(state);
@@ -2343,19 +2352,22 @@ struct BrpTuWindow::Impl {
         }
         checkingRecovery = true;
         page->setRetryAvailable(false);
-        setProgress(QStringLiteral("Проверяются выключенный выход активного АКИП и ответ В7."));
-        auto* watcher = new QFutureWatcher<QString>(&window);
+        setProgress(QStringLiteral("Проверяются OFF активного АКИП и ответ В7. Подключение кабеля проверьте отдельно."));
+        auto* watcher = new QFutureWatcher<MeterReading>(&window);
         const auto session = interfaceSessionId;
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, session] {
-            const auto error = watcher->result();
+            const auto meter = watcher->result();
             watcher->deleteLater();
             checkingRecovery = false;
             if (session != interfaceSessionId || !equipmentFaultPaused) return;
-            if (error.isEmpty()) retryCurrentStage();
-            else {
-                appendLog(error);
+            if (meter.error.isEmpty()) {
+                const auto message = QStringLiteral("Повтор: активный АКИП OFF, В7 ответил %1 В. Подключение кабеля не проверялось.")
+                    .arg(meter.volts, 0, 'f', 3);
+                if (recordStageEvent("INSTRUMENTS_RECHECKED", message)) retryCurrentStage();
+            } else {
+                appendLog(meter.error);
                 page->setRetryAvailable(true, false);
-                setProgress(QStringLiteral("Пауза. Стенд пока не готов: %1").arg(error));
+                setProgress(QStringLiteral("Пауза. Стенд пока не готов: %1").arg(meter.error));
             }
         });
         auto lastPowerRead = powerTelemetryWatcher ? powerTelemetryWatcher->future()
@@ -2365,9 +2377,9 @@ struct BrpTuWindow::Impl {
             if (lastPowerRead.isValid()) lastPowerRead.waitForFinished();
             try {
                 verifyStimulusSupplyOff(profile, rs485);
-                return readMeter(root).error;
+                return readMeter(root);
             } catch (const std::exception& error) {
-                return QString::fromUtf8(error.what());
+                return MeterReading{0.0, QString::fromUtf8(error.what())};
             }
         }));
     }
@@ -2467,7 +2479,9 @@ struct BrpTuWindow::Impl {
         const auto& target = pointTargets.at(index);
         const int expected = digitalExpectations.at(index);
         const bool automatic = target && usesAutomaticVoltage(check);
-        page->setStage(currentStage, QString::fromStdString(run.steps[currentStage].title),
+        const auto& step = run.steps[currentStage];
+        page->setStage(currentStage, QStringLiteral("%1 · %2")
+                .arg(QString::fromStdString(step.equipmentGroup), QString::fromStdString(step.title)),
             QString::fromStdString(checks[check].addresses.at(channel)),
             expected < 0 ? QStringLiteral("В") : QStringLiteral("бит"),
             expected < 0 ? QStringLiteral("ЯГР мин., В") : QStringLiteral("M16"),
@@ -4083,6 +4097,8 @@ struct BrpTuWindow::Impl {
             .arg(format(compared.minimumVolts), format(compared.maximumVolts), format(compared.maximumErrorVolts));
         auto verdict = RunVerdict::Incomplete;
         const auto target = currentStage >= 3 ? pointTargets.at(currentStage - 3) : std::nullopt;
+        if (!simulation && target && *target == 0.0)
+            detail += QStringLiteral(" Нулевой замер не подтверждает подключение кабеля.");
         if (stimulus) detail += stimulusDetail(*stimulus);
 #if BRP_ENABLE_MANUAL_TESTS
         if (const auto stats = codes.statistics()) {

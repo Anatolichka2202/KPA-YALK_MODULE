@@ -72,6 +72,31 @@ void testPreviousVoltageRemainsVisible()
             && after->text() == QStringLiteral("—"), "new point retained prior readings");
 }
 
+void testStageSections()
+{
+    TestPage page;
+    tu::ScenarioRunResult run;
+    run.steps = {{"common", "M16", "3.2.1.6–3.2.1.13"},
+        {"bb_su", "ББ СУ", "3.2.1.7.3"}, {"eptm", "Ептм", "3.2.1.7.3"},
+        {"pos1", "ПОС1", "3.2.1.6.3"}, {"yasm", "ЛПИ", "3.2.1.12.1"}};
+    run.steps[1].equipmentGroup = run.steps[3].equipmentGroup = "ЯГР‑3";
+    run.steps[2].equipmentGroup = "ЯГР‑4";
+    run.steps[4].equipmentGroup = "ЯСМ";
+    page.beginRun(run);
+    const auto* bbSu = page.findChild<QWidget*>("tuRequirement_bb_su");
+    const auto* eptm = page.findChild<QWidget*>("tuRequirement_eptm");
+    const auto* pos = page.findChild<QWidget*>("tuRequirement_pos1");
+    const auto* yasm = page.findChild<QWidget*>("tuRequirement_yasm");
+    require(bbSu && eptm && pos && yasm && bbSu->parentWidget() == pos->parentWidget()
+        && bbSu->parentWidget() != eptm->parentWidget() && eptm->parentWidget() != yasm->parentWidget(),
+        "steps from different cells were merged or YAGR-3 was split");
+    run.steps[1].verdict = tu::RunVerdict::Ok;
+    page.setStageResult(1, run.steps[1]);
+    require(page.findChild<QLabel*>("tuRequirementStatus_bb_su")->text() == QStringLiteral("НОРМА")
+        && page.findChild<QLabel*>("tuRequirementStatus_eptm")->text() == QStringLiteral("ОЖИДАЕТ"),
+        "YAGR-3 result changed the corresponding YAGR-4 row");
+}
+
 template <typename Predicate>
 bool waitUntil(Predicate condition, int timeout = 8000)
 {
@@ -1010,6 +1035,7 @@ int main(int argc, char** argv)
         testPosVoltageSweep();
 #endif
         testPreviousVoltageRemainsVisible();
+        testStageSections();
         testIsdPreparation();
 #if BRP_ENABLE_MANUAL_TESTS
         testMissingPurumk();
