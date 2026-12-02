@@ -273,8 +273,9 @@ void writeTuProgress(const tu::ScenarioRunResult& result)
     const QJsonObject value{{QStringLiteral("schema"), 1},
                             {QStringLiteral("run_id"), text(result.runId)},
                             {QStringLiteral("scenario"), text(result.scenarioId)},
+                            {QStringLiteral("scenario_title"), text(result.scenarioTitle)},
                             {QStringLiteral("serial"), text(result.objectSerial)},
-                            {QStringLiteral("simulation"), result.scenarioId == "brp.m16.sim"},
+                            {QStringLiteral("simulation"), result.scenarioId.rfind("brp.m16.sim", 0) == 0},
                             {QStringLiteral("started_ms"), timeMs(result.startedAt)},
                             {QStringLiteral("finished_ms"), result.finishedAt == std::chrono::system_clock::time_point{}
                                 ? QJsonValue(QJsonValue::Null) : QJsonValue(timeMs(result.finishedAt))},

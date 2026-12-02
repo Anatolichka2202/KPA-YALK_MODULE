@@ -252,6 +252,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     rs485Label_->setBuddy(rs485_);
     serialLayout->addWidget(rs485Label_);
     serialLayout->addWidget(rs485_);
+#if BRP_ENABLE_MANUAL_TESTS
     auto* methodLabel = new QLabel(QStringLiteral("Оценка аналоговых измерений"), serialCard);
     voltageMethod_ = new QComboBox(serialCard);
     voltageMethod_->setObjectName(QStringLiteral("brpVoltageMethod"));
@@ -260,7 +261,6 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     methodLabel->setBuddy(voltageMethod_);
     serialLayout->addWidget(methodLabel);
     serialLayout->addWidget(voltageMethod_);
-#if BRP_ENABLE_MANUAL_TESTS
     auto* scopeLabel = new QLabel(QStringLiteral("Объём инженерного прогона"), serialCard);
     testScope_ = new QComboBox(serialCard);
     testScope_->setObjectName(QStringLiteral("brpTestScope"));
@@ -698,7 +698,10 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
         if (step.verdict != tu::RunVerdict::Ok && step.verdict != tu::RunVerdict::NotRun) appendCause(step.message);
     for (const auto& event : result.events)
         if (event.nodeId == "akip" && event.verdict == tu::RunVerdict::Error) appendCause(event.message);
-    completionCause_->setText(cause.isEmpty() ? finalVerdict_ : finalVerdict_ + QLatin1Char('\n') + cause);
+    auto completion = cause.isEmpty() ? finalVerdict_ : finalVerdict_ + QLatin1Char('\n') + cause;
+    if (result.scenarioId.find(".yagr") != std::string::npos)
+        completion.prepend(QString::fromStdString(result.scenarioTitle) + QLatin1Char('\n'));
+    completionCause_->setText(completion);
     populateReportRows(result);
     const bool successful = result.verdict == tu::RunVerdict::Ok;
     operatorControls_->setVisible(successful);
@@ -721,9 +724,12 @@ void TuFlowWidget::showOperatorEntry()
 void TuFlowWidget::showReport()
 {
     reportDate_->setText(QDateTime::currentDateTime().toString(QStringLiteral("dd.MM.yyyy HH:mm")));
-    reportSerial_->setText(result_.scenarioId == "brp.m16.sim"
+    auto serial = result_.scenarioId.rfind("brp.m16.sim", 0) == 0
         ? QStringLiteral("БРП: SN %1 · имитация").arg(activeSerial_)
-        : QStringLiteral("БРП: SN %1").arg(activeSerial_));
+        : QStringLiteral("БРП: SN %1").arg(activeSerial_);
+    if (result_.scenarioId.find(".yagr") != std::string::npos)
+        serial += QStringLiteral(" · ") + QString::fromStdString(result_.scenarioTitle);
+    reportSerial_->setText(serial);
     reportOperator_->setText(QStringLiteral("Оператор: %1").arg(activeOperator_));
     reportVerdict_->setText(finalVerdict_);
     auto* verdictCard = reportVerdict_->parentWidget();
@@ -780,7 +786,11 @@ void TuFlowWidget::setRs485Selection(bool visible, const QString& defaultPort)
 
 bool TuFlowWidget::voltageAverageEnabled() const
 {
+#if BRP_ENABLE_MANUAL_TESTS
     return voltageMethod_->currentData().toBool();
+#else
+    return true;
+#endif
 }
 
 int TuFlowWidget::testScope() const

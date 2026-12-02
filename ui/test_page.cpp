@@ -366,7 +366,9 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         row.status = new QLabel(QStringLiteral("ОЖИДАЕТ"), row.frame);
         row.status->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         row.status->setStyleSheet(QStringLiteral("color:#61788a;font-size:10px;font-weight:700;"));
-        auto* point = new QLabel(id, row.frame);
+        auto* point = new QLabel(key == QStringLiteral("m16_coverage")
+            ? QStringLiteral("Наличие адресов M16") : id, row.frame);
+        if (key == QStringLiteral("m16_coverage")) point->setToolTip(id + QStringLiteral(" · только наличие данных"));
         point->setProperty("tuId", true);
         top->addWidget(point);
         top->addStretch();
@@ -566,7 +568,7 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
         startVoltagePlot();
     } else if (!graphTitle.isEmpty()) {
         impl_->plot->configure(graphTitle, unit, first, second);
-        impl_->plot->clear();
+        if (!(previous >= 0 && previous < 3 && index < 3 && previous != index)) impl_->plot->clear();
     }
     auto* metrics = impl_->referenceBefore->parentWidget();
     metrics->setVisible(voltage);

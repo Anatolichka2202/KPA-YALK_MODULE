@@ -51,8 +51,8 @@ private:
     QWidget* operatorPage_ = nullptr;
     QWidget* reportPage_ = nullptr;
     QComboBox* rs485_ = nullptr;
-    QComboBox* voltageMethod_ = nullptr;
 #if BRP_ENABLE_MANUAL_TESTS
+    QComboBox* voltageMethod_ = nullptr;
     QComboBox* testScope_ = nullptr;
 #endif
     QLabel* rs485Label_ = nullptr;

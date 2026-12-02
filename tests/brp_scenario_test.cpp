@@ -852,6 +852,8 @@ void testOperatorBuild()
     stand.show();
     auto* rs485Port = stand.findChild<QComboBox*>("brpRs485Port");
     require(rs485Port && rs485Port->isVisible(), "RS-485 port is missing");
+    require(!stand.findChild<QComboBox*>("brpTestScope") && !stand.findChild<QComboBox*>("brpVoltageMethod"),
+            "engineering scope or evaluation method leaked into production");
     rs485Port->setCurrentIndex(-1);
     for (const auto* name : {"brpManualOpen", "brpHistoryOpen", "brpYagrWiring", "brpIssueBbPrRuntime"})
         require(!stand.findChild<QPushButton*>(name), "engineering controls leaked into production");
@@ -921,6 +923,8 @@ void testPosVoltageSweep()
         require(files.size() == 1, "POS run did not produce exactly one checkpoint");
         const auto run = readTuCheckpoint(files.first().absoluteFilePath());
         require(run.value("serial").toString() == "BRP-POS-SWEEP", "POS checkpoint belongs to a different run");
+        require(run.value("scenario").toString() == "brp.m16.sim.yagr3" && run.value("simulation").toBool(),
+                "partial simulated scenario is not identified correctly");
         return run.value("steps").toArray();
     };
     const auto waitForPoint = [&] {

@@ -2363,7 +2363,8 @@ struct BrpTuWindow::Impl {
         page->setRetryAvailable(false);
         if (currentStage == 2) {
             page->setStage(2, QString::fromStdString(run.steps[2].title),
-                QStringLiteral("Контроль адресов M16"), QStringLiteral("код"));
+                QStringLiteral("Общий план · контроль адресов M16"), QStringLiteral("код"),
+                streamMode == 0 ? QStringLiteral("RS-485 / ЯФК") : QStringLiteral("ЯСМ"));
             beginCoverage();
             return;
         }
@@ -2487,7 +2488,7 @@ struct BrpTuWindow::Impl {
         } else if (currentStage == 1) {
             page->setStage(currentStage, QStringLiteral("Подготовка стенда · ИСД OFF"),
                 QStringLiteral("Общий план · телеметрия во время сброса ИСД"), QStringLiteral("код"),
-                QStringLiteral("RS-485 / ЯФК"));
+                streamMode == 0 ? QStringLiteral("RS-485 / ЯФК") : QStringLiteral("ЯСМ"));
             const auto detail = QStringLiteral("Сброс ИСД. Ожидание подтверждений OFF реле и ЦАП.");
             if (!recordStageEvent("ISD_PREPARE", detail)) return;
             setProgress(detail);
@@ -2497,7 +2498,8 @@ struct BrpTuWindow::Impl {
                 startIsdPreparation();
         } else if (currentStage == 2) {
             page->setStage(2, QString::fromStdString(run.steps[2].title),
-                QStringLiteral("Контроль адресов M16"), QStringLiteral("код"));
+                QStringLiteral("Общий план · контроль адресов M16"), QStringLiteral("код"),
+                streamMode == 0 ? QStringLiteral("RS-485 / ЯФК") : QStringLiteral("ЯСМ"));
             beginCoverage();
         } else {
             enterMeasurementStage();
@@ -3763,15 +3765,32 @@ struct BrpTuWindow::Impl {
                 && now - commonLastGroup < std::chrono::seconds(1);
             const bool counterFresh = monitorCounterUpdatedAt != std::chrono::steady_clock::time_point{}
                 && now - monitorCounterUpdatedAt < std::chrono::seconds(1);
-            if (counterFresh) saw = QVector<double>(commonCounterTrace.begin(), commonCounterTrace.end());
-            summary = QStringLiteral("<b>M16: %1</b> · цикл %2/4 · группа %3/32 · принято %4 · разрывов %5 · RS-485: %6")
+            if (streamMode == 1 && yasm) {
+                const auto trace = yasm->trace();
+                if (fresh) saw = QVector<double>(trace.begin(), trace.end());
+            } else if (counterFresh) saw = QVector<double>(commonCounterTrace.begin(), commonCounterTrace.end());
+            summary = QStringLiteral("<b>M16: %1</b> · цикл %2/4 · группа %3/32 · принято %4 · разрывов %5 · интерфейс: %6")
                 .arg(fresh ? QStringLiteral("свежие группы") : QStringLiteral("нет свежих данных"))
                 .arg(commonCycle).arg(commonGroup).arg(commonGroups).arg(commonGaps)
-                .arg(gatePassed ? (counterFresh ? QStringLiteral("два периода подтверждены, поток активен")
-                    : QStringLiteral("два периода подтверждены; новых кодов нет"))
-                    : QStringLiteral("ожидание двух периодов"));
+                .arg(streamMode == 1
+                    ? (gatePassed ? QStringLiteral("ЯСМ: последовательность подтверждена") : QStringLiteral("ЯСМ: ожидание"))
+                    : gatePassed ? (counterFresh ? QStringLiteral("RS-485: два периода подтверждены, поток активен")
+                        : QStringLiteral("RS-485: два периода подтверждены; новых кодов нет"))
+                        : QStringLiteral("RS-485: ожидание двух периодов"));
             if (currentStage == 2) {
-                summary += QStringLiteral(" · Контроль адресов: %1/%2 групп").arg(coverageWindow.received()).arg(M16PresenceWindow::target);
+                const auto present = std::count_if(coverage.begin(), coverage.end(), [](const auto& point) {
+                    return presentInBothWindows(point.samples);
+                });
+                summary += QStringLiteral("<br>Наличие адресов: %1/%2 · групп %3/%4 · пропусков %5 · разрывов %6")
+                    .arg(static_cast<qulonglong>(present)).arg(static_cast<qulonglong>(coverage.size()))
+                    .arg(coverageWindow.received()).arg(M16PresenceWindow::target)
+                    .arg(coverageWindow.missing()).arg(coverageWindow.interruptions());
+                if (coverageWindow.complete()) {
+                    const bool ok = coverageWindow.healthy() && fresh && !coverage.empty()
+                        && static_cast<std::size_t>(present) == coverage.size();
+                    summary += ok ? QStringLiteral(" · <b style='color:#65dba1'>НОРМА: все адреса присутствуют</b>")
+                        : QStringLiteral(" · <b style='color:#ef7474'>Контроль не подтверждён</b>");
+                }
             }
             for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
                 const auto [index, channel] = tuAddressChannels[i];
@@ -3788,7 +3807,9 @@ struct BrpTuWindow::Impl {
                 if (currentStage == 2 && i < coverage.size()) {
                     const auto& windows = coverage[i].samples;
                     const int present = int(windows[0].count > windows[0].fillCount) + int(windows[1].count > windows[1].fillCount);
-                    presence = QStringLiteral(" · %1/2 окон").arg(present);
+                    presence = present == 2
+                        ? QStringLiteral(" · <span style='color:#65dba1'>2/2 окон</span>")
+                        : QStringLiteral(" · %1/2 окон").arg(present);
                 }
                 cells.append(QStringLiteral("<td><b>%1</b> · %2%3</td>")
                     .arg(name.toHtmlEscaped(), value.toHtmlEscaped(), presence));
@@ -3802,7 +3823,7 @@ struct BrpTuWindow::Impl {
         }
         page->setCommonOverview(html + QStringLiteral("</table>"));
         // На первом этапе сохраняется полный график критерия двух периодов.
-        if (currentStage > 0 && streamMode == 0) page->setSeries(saw);
+        if (currentStage > 0) page->setSeries(saw);
     }
 
     void update()
