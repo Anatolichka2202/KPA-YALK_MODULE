@@ -57,6 +57,13 @@ public:
         double nowSeconds = 0.0;
         double windowSeconds = 15.0;
     };
+    struct VoltageSeries {
+        QVector<double> raw;
+        QVector<double> averages;
+        double before;
+        double after;
+        std::optional<double> tolerance;
+    };
 
     explicit HistoryPlot(QWidget* parent = nullptr) : QWidget(parent)
     {
@@ -74,6 +81,7 @@ public:
 
     void setSeries(const QVector<double>& first, const QVector<double>& second = {})
     {
+        voltage_.reset();
         bars_.clear();
         named_.clear();
         timed_.reset();
@@ -93,6 +101,7 @@ public:
 
     void setNamedSeries(QVector<NamedSeries> series)
     {
+        voltage_.reset();
         timed_.reset();
         bars_.clear();
         named_ = std::move(series);
@@ -101,6 +110,7 @@ public:
 
     void setTimedSeries(TimedSeries series)
     {
+        voltage_.reset();
         first_.clear();
         second_.clear();
         bars_.clear();
@@ -114,6 +124,7 @@ public:
     // Каждый столбец соответствует отдельному адресу.
     void setBars(QVector<BarValue> bars)
     {
+        voltage_.reset();
         first_.clear();
         second_.clear();
         named_.clear();
@@ -140,11 +151,18 @@ public:
 
     void clear()
     {
+        voltage_.reset();
         first_.clear();
         second_.clear();
         named_.clear();
         bars_.clear();
         timed_.reset();
+        update();
+    }
+
+    void setVoltageSeries(VoltageSeries series)
+    {
+        voltage_ = std::move(series);
         update();
     }
 
@@ -192,13 +210,17 @@ protected:
         p.setFont(QFont(QStringLiteral("Segoe UI"), 9, QFont::DemiBold));
         p.drawText(QRectF(12, 6, width() - 24, 20), Qt::AlignLeft | Qt::AlignVCenter, title_);
 
-        const auto area = plotArea();
+        const auto area = voltage_ ? plotArea().adjusted(0, 0, 0, -18) : plotArea();
         p.setPen(QPen(palette::line, 1));
         p.drawRect(area);
         for (int tick = 1; tick < 4; ++tick) {
             const double y = area.top() + tick * area.height() / 4.0;
             p.setPen(QPen(palette::lineSoft, 1, Qt::DashLine));
             p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y));
+        }
+        if (voltage_ && !voltage_->raw.isEmpty()) {
+            drawVoltageSeries(p, area, *voltage_);
+            return;
         }
 
         if (timed_) {
@@ -459,6 +481,82 @@ protected:
     }
 
 private:
+    void drawVoltageSeries(QPainter& painter, const QRectF& area, const VoltageSeries& series) const
+    {
+        const auto [low, high] = std::minmax_element(series.raw.cbegin(), series.raw.cend());
+        const double tolerance = series.tolerance.value_or(0);
+        const double lower = std::max(series.before, series.after) - tolerance;
+        const double upper = std::min(series.before, series.after) + tolerance;
+        double lo = std::min({*low, lower, series.before, series.after});
+        double hi = std::max({*high, upper, series.before, series.after});
+        const double padding = std::max(0.002, (hi - lo) * 0.1);
+        lo -= padding;
+        hi += padding;
+        const auto y = [&](double voltage) { return area.bottom() - (voltage - lo) * area.height() / (hi - lo); };
+        const auto x = [&](double index) { return area.left() + (index + 0.5) * area.width() / series.raw.size(); };
+        painter.setFont(QFont(QStringLiteral("Segoe UI"), 8));
+        for (int tick = 0; tick <= 4; ++tick) {
+            const double value = lo + (hi - lo) * tick / 4;
+            painter.setPen(palette::muted);
+            painter.drawText(QRectF(0, y(value) - 8, 47, 16), Qt::AlignRight | Qt::AlignVCenter,
+                QString::number(value, 'f', 3));
+        }
+        painter.save();
+        painter.setClipRect(area);
+        const auto horizontal = [&](double value, const QColor& color, Qt::PenStyle style) {
+            painter.setPen(QPen(color, 1.2, style));
+            painter.drawLine(QPointF(area.left(), y(value)), QPointF(area.right(), y(value)));
+        };
+        if (series.tolerance) {
+            horizontal(lower, palette::muted, Qt::DashLine);
+            horizontal(upper, palette::muted, Qt::DashLine);
+        }
+        horizontal(series.before, palette::amber, Qt::DashLine);
+        horizontal(series.after, palette::amber, Qt::DotLine);
+        painter.setPen(QPen(palette::blue2, 1));
+        QPainterPath raw;
+        raw.moveTo(x(0), y(series.raw.front()));
+        for (qsizetype i = 1; i < series.raw.size(); ++i) raw.lineTo(x(i), y(series.raw[i]));
+        painter.drawPath(raw);
+        if (!series.averages.isEmpty()) {
+            const double windowWidth = area.width() / series.averages.size();
+            QPainterPath mean;
+            mean.moveTo(area.left(), y(series.averages.front()));
+            for (qsizetype index = 0; index < series.averages.size(); ++index) {
+                const double left = area.left() + windowWidth * index;
+                mean.lineTo(left, y(series.averages[index]));
+                mean.lineTo(left + windowWidth, y(series.averages[index]));
+            }
+            painter.setPen(QPen(palette::cyan, 2));
+            painter.drawPath(mean);
+        }
+        if (series.tolerance) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(palette::red);
+            for (qsizetype i = 0; i < series.raw.size(); ++i)
+                if (series.raw[i] < lower || series.raw[i] > upper)
+                    painter.drawEllipse(QPointF(x(i), y(series.raw[i])), 3, 3);
+        }
+        painter.restore();
+        painter.setPen(palette::muted);
+        painter.drawText(QRectF(area.left(), area.bottom(), area.width(), 16),
+            Qt::AlignHCenter | Qt::AlignTop, QStringLiteral("Отсчёты 1–%1 · В").arg(series.raw.size()));
+        double left = area.left();
+        const auto legend = [&](const QString& label, const QColor& color) {
+            const int textWidth = painter.fontMetrics().horizontalAdvance(label);
+            painter.setPen(color);
+            painter.drawText(QRectF(left, area.bottom() + 16, textWidth + 1, 16), Qt::AlignVCenter, label);
+            left += textWidth + 13;
+        };
+        legend(QStringLiteral("Исходные"), palette::blue2);
+        legend(QStringLiteral("Среднее ×16"), palette::cyan);
+        legend(QStringLiteral("В7 до/после"), palette::amber);
+        if (series.tolerance) {
+            legend(QStringLiteral("Допуск"), palette::muted);
+            legend(QStringLiteral("Вне допуска"), palette::red);
+        }
+    }
+
     double overlayOpacity_ = .45;
     double verticalZoom_ = 1.0;
     std::function<void(int)> timeZoom_;
@@ -475,6 +573,7 @@ private:
     QVector<BarValue> bars_;
     std::optional<std::pair<double, double>> fixedRange_;
     std::optional<TimedSeries> timed_;
+    std::optional<VoltageSeries> voltage_;
 };
 
 

@@ -346,25 +346,28 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                         : QStringLiteral("В7 вне окна уставки. Записывается одна выборка M16, затем OFF."));
                     result.codes = capture();
                     if (cancelled.load()) return;
+                    if (result.before) result.after = tu::hardware::readV7Voltage(meter);
                     if (!result.codes.count || result.codes.fillCount)
                         throw std::runtime_error("Нет целостной выборки M16 при удержании.");
                     if (!meterError.isEmpty())
                         throw std::runtime_error(QStringLiteral("В7 не ответил: %1").arg(meterError).toStdString());
                     if (!v7AtTarget)
                         throw std::runtime_error("В7 вне окна уставки. Длительное удержание отменено.");
+                    if (!std::isfinite(*result.after) || std::abs(*result.after - target) > targetWindow)
+                        throw std::runtime_error("В7 вышел из окна после захвата M16.");
                     if (singleDiagnostic) return;
                     QElapsedTimer hold;
                     hold.start();
                     while (!cancelled.load() && hold.elapsed() < holdMilliseconds) {
                         if (!checkOutput())
                             throw std::runtime_error("АКИП вышел из окна удержания.");
-                        result.after = tu::hardware::readV7Voltage(meter);
-                        if (!std::isfinite(*result.after) || std::abs(*result.after - target) > targetWindow)
+                        const auto liveVoltage = tu::hardware::readV7Voltage(meter);
+                        if (!std::isfinite(liveVoltage) || std::abs(liveVoltage - target) > targetWindow)
                             throw std::runtime_error("В7 вышел из окна удержания.");
                         publish(result, QStringLiteral("Удержание: АКИП %1 В · %2 А; В7 %3 В · %4 с.")
                             .arg(result.stimulus->measuredVoltageV, 0, 'f', 3)
                             .arg(result.stimulus->measuredCurrentA, 0, 'f', 3)
-                            .arg(*result.after, 0, 'f', 3).arg(hold.elapsed() / 1000));
+                            .arg(liveVoltage, 0, 'f', 3).arg(hold.elapsed() / 1000));
                         for (unsigned n = 0; n < 10 && !cancelled.load(); ++n)
                             std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
@@ -1259,6 +1262,11 @@ struct BrpTuWindow::Impl {
         noiseButton->setToolTip(QStringLiteral("Запустите монитор M16 с отключённой передачей счётчика RS-485."));
         noiseButton->setEnabled(false);
         checksLayout->addRow(noiseButton);
+        manualVoltagePlot = new brp::ui::HistoryPlot(checksBox);
+        manualVoltagePlot->setObjectName(QStringLiteral("brpManualVoltagePlot"));
+        manualVoltagePlot->setMinimumHeight(250);
+        manualVoltagePlot->hide();
+        checksLayout->addRow(manualVoltagePlot);
         QObject::connect(noiseButton, &QPushButton::clicked, &window, [this] { showBatteryNoise(); });
         side->addWidget(checksBox);
 
@@ -2637,9 +2645,9 @@ struct BrpTuWindow::Impl {
                     {
                         std::lock_guard<std::mutex> lock(dataMutex);
                         if (cancelAnalog.load() || groupGap || captureClock.elapsed() >= captureTimeoutMs
-                            || groupCount == groupsPerSecond) {
+                            || groupCount == captureGroupTarget) {
                             reading = false;
-                            return groupCount == groupsPerSecond && !groupGap ? codes : CodeRange{};
+                            return groupCount == captureGroupTarget && !groupGap ? std::move(codes) : CodeRange{};
                         }
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -2686,7 +2694,8 @@ struct BrpTuWindow::Impl {
         if (sample.after && sample.codes.count && !sample.codes.fillCount) {
             const auto compared = compareVoltage(*checks.at(activeCheck).scale, sample.codes,
                 *sample.before, *sample.after);
-            difference = voltageText(compared.maximumErrorVolts);
+            difference = voltageText(page->flow()->voltageAverageEnabled()
+                ? compared.maximumAveragedErrorVolts : std::optional(compared.maximumErrorVolts));
         }
         page->setVoltage(voltageText(sample.before), voltageText(sample.after), difference);
     }
@@ -2851,10 +2860,10 @@ struct BrpTuWindow::Impl {
             CodeRange sample;
             {
                 const std::lock_guard<std::mutex> lock(dataMutex);
-                if (!streamLost && !groupGap && groupCount < groupsPerSecond
+                if (!streamLost && !groupGap && groupCount < captureGroupTarget
                     && captureClock.elapsed() < captureTimeoutMs) return;
                 reading = false;
-                if (!streamLost && !groupGap && groupCount == groupsPerSecond)
+                if (!streamLost && !groupGap && groupCount == captureGroupTarget)
                     sample = std::move(codes);
             }
             timer.stop();
@@ -2998,9 +3007,9 @@ struct BrpTuWindow::Impl {
                     for (;;) {
                         {
                             const std::lock_guard<std::mutex> guard(dataMutex);
-                            if (groupCount == groupsPerSecond || groupGap || captureClock.elapsed() >= captureTimeoutMs) {
+                            if (groupCount == captureGroupTarget || groupGap || captureClock.elapsed() >= captureTimeoutMs) {
                                 reading = false;
-                                return groupCount == groupsPerSecond && !groupGap ? codes : CodeRange{};
+                                return groupCount == captureGroupTarget && !groupGap ? std::move(codes) : CodeRange{};
                             }
                         }
                         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -3138,6 +3147,9 @@ struct BrpTuWindow::Impl {
             if (manualIsdArm) manualIsdArm->setChecked(false);
             if (result.codes.count) {
                 const auto& check = checks.at(activeCheck);
+                if (result.before && result.after && !result.codes.fillCount)
+                    showVoltageComparison(check, result.codes, *result.before, *result.after,
+                        compareVoltage(*check.scale, result.codes, *result.before, *result.after));
                 const auto path = saveAnalogDiagnostic(result.codes, check, activeChannel,
                     result.before, result.after, result.stimulus, target, result.cleanupConfirmed,
                     QStringLiteral("manual_hold"), route, meterLocation);
@@ -3188,9 +3200,9 @@ struct BrpTuWindow::Impl {
                             {
                                 std::lock_guard<std::mutex> lock(dataMutex);
                                 if (cancelManualHold.load() || groupGap || captureClock.elapsed() >= captureTimeoutMs
-                                    || groupCount == groupsPerSecond) {
+                                    || groupCount == captureGroupTarget) {
                                     reading = false;
-                                    return groupCount == groupsPerSecond && !groupGap ? codes : CodeRange{};
+                                    return groupCount == captureGroupTarget && !groupGap ? std::move(codes) : CodeRange{};
                                 }
                             }
                             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -3643,7 +3655,7 @@ struct BrpTuWindow::Impl {
                     point.samples[*window].consume(words, checks[point.check], point.channel);
             }
         }
-        if (!reading || groupCount == groupsPerSecond || groupGap) return;
+        if (!reading || groupCount == captureGroupTarget || groupGap) return;
         if (group < 1 || group > 32 || cycle < 1 || cycle > 4 || words.size() != groupWords) {
             groupGap = true;
             return;
@@ -3720,17 +3732,18 @@ struct BrpTuWindow::Impl {
 
         if (analogWatcher) {
             QVector<double> minimum, maximum;
-            int groups;
+            int groups, targetGroups;
             {
                 std::lock_guard<std::mutex> lock(dataMutex);
                 if (!reading || minimumTrace.isEmpty()) return;
                 minimum = minimumTrace;
                 maximum = maximumTrace;
                 groups = groupCount;
+                targetGroups = captureGroupTarget;
             }
             page->setSeries(minimum, maximum);
             if (!analogStop)
-                setProgress(QStringLiteral("Захват M16: %1 из %2 групп.").arg(groups).arg(groupsPerSecond));
+                setProgress(QStringLiteral("Захват M16: %1 из %2 групп.").arg(groups).arg(targetGroups));
             return;
         }
 
@@ -3964,15 +3977,16 @@ struct BrpTuWindow::Impl {
 
         bool complete;
         bool finished;
-        int groups;
+        int groups, targetGroups;
         QVector<double> minimum, maximum;
         {
             std::lock_guard<std::mutex> lock(dataMutex);
             if (!reading) return;
             groups = groupCount;
-            finished = groupCount >= groupsPerSecond || groupGap || captureClock.elapsed() >= captureTimeoutMs;
+            targetGroups = captureGroupTarget;
+            finished = groupCount >= targetGroups || groupGap || captureClock.elapsed() >= captureTimeoutMs;
             if (finished) reading = false;
-            complete = !groupGap && groupCount == groupsPerSecond && codes.count;
+            complete = !groupGap && groupCount == targetGroups && codes.count;
             if (currentStage >= 2) {
                 minimum = minimumTrace;
                 maximum = maximumTrace;
@@ -3981,7 +3995,7 @@ struct BrpTuWindow::Impl {
         if (currentStage >= 2) {
             page->setSeries(minimum, maximum);
             setProgress(finished ? QStringLiteral("Считывается второе показание В7.")
-                                 : QStringLiteral("Группы M16: %1 из %2").arg(groups).arg(groupsPerSecond));
+                                 : QStringLiteral("Группы M16: %1 из %2").arg(groups).arg(targetGroups));
         }
         if (!finished) return;
         const auto& check = checks.at(activeCheck);
@@ -4083,8 +4097,18 @@ struct BrpTuWindow::Impl {
     void beginFrameCapture(bool forceRaw = false)
     {
         std::lock_guard<std::mutex> lock(dataMutex);
+        const auto& check = checks.at(activeCheck);
         codes = {};
-        codes.collectRaw = BRP_ENABLE_MANUAL_TESTS && (forceRaw || checks.at(activeCheck).scale.has_value());
+        codes.collectRaw = forceRaw || check.scale.has_value();
+        captureGroupTarget = groupsPerSecond;
+        if (check.scale && !forceRaw) {
+            // ПОС и ББ дают разное число отсчётов на группу. Для сравнения с В7
+            // берём одинаковый объём данных из целых непрерывных групп.
+            const auto layout = check.layouts.at(activeChannel);
+            const auto perGroup = (groupWords - 1 - layout.firstWord) / layout.stride + 1;
+            captureGroupTarget = static_cast<int>(voltageCaptureSamples / perGroup);
+            codes.raw.reserve(voltageCaptureSamples);
+        }
         captureStartedUtc = QDateTime::currentDateTimeUtc();
         minimumTrace.clear();
         maximumTrace.clear();
@@ -4151,7 +4175,7 @@ struct BrpTuWindow::Impl {
         bool cleanupConfirmed, const QString& mode, std::optional<YagrRelayRoute> route = std::nullopt,
         const QString& meterLocation = {})
     {
-        if (simulation || sample.raw.empty()) return {};
+        if (sample.raw.empty()) return {};
         try {
             const auto folder = QFileInfo(brpPowerLockPath()).dir().filePath(QStringLiteral("diagnostics"));
             if (!QDir().mkpath(folder)) throw std::runtime_error("Не удалось создать каталог диагностики.");
@@ -4166,12 +4190,22 @@ struct BrpTuWindow::Impl {
             const auto val = [](const std::optional<double>& value) {
                 return value ? QString::number(*value, 'g', 12) : QString{};
             };
-            out << "# mode=" << mode << "\n# address=" << QString::fromStdString(check.addresses.at(channel))
+            const auto compared = check.scale && before && after && !sample.fillCount
+                ? std::optional(compareVoltage(*check.scale, sample, *before, *after)) : std::nullopt;
+            const auto averages = compared ? compared->averagedVolts
+                : check.scale ? averageVoltageWindows(*check.scale, sample) : std::vector<double>{};
+            out << "# mode=" << mode << "\n# source=" << (simulation ? "simulation" : "stand")
+                << "\n# address=" << QString::fromStdString(check.addresses.at(channel))
                 << "\n# capture_start_utc=" << captureStartedUtc.toString(Qt::ISODateWithMs)
                 << "\n# run=" << runId << "\n# point=" << step << "\n# point_id=" << pointId
                 << "\n# target_v=" << val(target) << "\n# v7_before_v=" << val(before)
                 << "\n# v7_after_v=" << val(after)
                 << "\n# sample_count=" << sample.count << "\n# fill_count=" << sample.fillCount
+                << "\n# evaluation_method=" << (page->flow()->voltageAverageEnabled() ? "average16" : "instantaneous")
+                << "\n# average_window_samples=" << static_cast<qulonglong>(voltageAverageSamples)
+                << "\n# average_window_count=" << static_cast<qulonglong>(averages.size())
+                << "\n# max_error_raw_v=" << val(compared ? std::optional(compared->maximumErrorVolts) : std::nullopt)
+                << "\n# max_error_avg16_v=" << val(compared ? compared->maximumAveragedErrorVolts : std::nullopt)
                 << "\n# route_off_confirmed=" << (cleanupConfirmed ? "yes" : "not_recorded");
             if (!meterLocation.isEmpty()) out << "\n# v7_location_operator=" << meterLocation;
             if (route)
@@ -4188,12 +4222,25 @@ struct BrpTuWindow::Impl {
                 out << "\n# mean=" << stats->mean << "\n# median=" << stats->median
                     << "\n# p95=" << stats->p95 << "\n# p99=" << stats->p99
                     << "\n# stddev_codes=" << stats->standardDeviation;
-            out << "\nindex,group,cycle,word_index,group_elapsed_ns,payload,code,fill\n";
+            out << "\nindex,group,cycle,word_index,group_elapsed_ns,payload,code,fill,"
+                   "voltage_v,window_index,window_average_v,raw_error_v,window_error_v,raw_out_of_tolerance\n";
             std::size_t index = 0;
-            for (const auto& raw : sample.raw)
+            for (const auto& raw : sample.raw) {
+                const auto windowIndex = index / voltageAverageSamples;
+                const auto volts = check.scale && raw.payload != 0x2AA
+                    ? std::optional(check.scale->volts(raw.code)) : std::nullopt;
+                const auto mean = windowIndex < averages.size() ? std::optional(averages[windowIndex]) : std::nullopt;
+                const auto error = compared && volts ? std::optional(voltageError(*volts, *before, *after)) : std::nullopt;
+                const auto meanError = compared && mean ? std::optional(voltageError(*mean, *before, *after)) : std::nullopt;
                 out << static_cast<qulonglong>(index++) << ',' << raw.group << ',' << raw.cycle
                     << ',' << raw.wordIndex << ',' << static_cast<qlonglong>(raw.elapsedNanoseconds)
-                    << ',' << raw.payload << ',' << raw.code << ',' << (raw.payload == 0x2AA ? 1 : 0) << '\n';
+                    << ',' << raw.payload << ',' << raw.code << ',' << (raw.payload == 0x2AA ? 1 : 0)
+                    << ',' << val(volts) << ',';
+                if (mean) out << static_cast<qulonglong>(windowIndex);
+                out << ',' << val(mean) << ',' << val(error) << ',' << val(meanError) << ',';
+                if (error && compared->toleranceVolts) out << (*error > *compared->toleranceVolts ? 1 : 0);
+                out << '\n';
+            }
             out.flush();
             if (out.status() != QTextStream::Ok || !file.commit())
                 throw std::runtime_error("Не удалось сохранить диагностическую выборку.");
@@ -4213,6 +4260,27 @@ struct BrpTuWindow::Impl {
             .arg(state.measuredVoltageV, 0, 'f', 3).arg(state.measuredCurrentA, 0, 'f', 3);
     }
 
+    void showVoltageComparison(const FrameCheck& check, const CodeRange& sample, double before,
+                               double after, const VoltageComparison& compared)
+    {
+        if (sample.raw.empty()) return;
+        QVector<double> raw;
+        raw.reserve(sample.raw.size());
+        for (const auto& reading : sample.raw) raw.append(check.scale->volts(reading.code));
+        const QVector<double> averages(compared.averagedVolts.begin(), compared.averagedVolts.end());
+        if (currentStage >= 2) {
+            page->setVoltageSeries(raw, averages, before, after, compared.toleranceVolts);
+        }
+#if BRP_ENABLE_MANUAL_TESTS
+        else if (manualVoltagePlot) {
+            manualVoltagePlot->configure(QString::fromStdString(check.addresses.at(activeChannel)),
+                QStringLiteral("В"), {});
+            manualVoltagePlot->setVoltageSeries({raw, averages, before, after, compared.toleranceVolts});
+            manualVoltagePlot->show();
+        }
+#endif
+    }
+
     void meterResult(const MeterReading& result, bool after,
                      const std::optional<tu::hardware::PowerState>& stimulus = std::nullopt)
     {
@@ -4228,11 +4296,24 @@ struct BrpTuWindow::Impl {
         }
         const auto& check = checks.at(activeCheck);
         const auto& scale = *check.scale;
+        if (codes.raw.size() != voltageCaptureSamples || codes.count != voltageCaptureSamples) {
+            finishPoint(pointName() + QStringLiteral(" Для оценки требуется %1 отсчётов M16, получено %2.")
+                .arg(voltageCaptureSamples).arg(codes.raw.size()), RunVerdict::Error);
+            return;
+        }
         const auto compared = compareVoltage(scale, codes, referenceBefore, result.volts);
         const auto format = [](double volts) { return QString::number(volts, 'f', 3); };
-        QString detail = QStringLiteral(" В7 до/после %1 / %2 В. Код %3–%4 (%5 отсч.), ЯГР %6–%7 В. Макс. |Δ| %8 В.")
+        const bool average = page->flow()->voltageAverageEnabled();
+        const auto selectedError = average ? compared.maximumAveragedErrorVolts : std::optional(compared.maximumErrorVolts);
+        const auto averagedText = compared.maximumAveragedErrorVolts
+            ? format(*compared.maximumAveragedErrorVolts) + QStringLiteral(" В") : QStringLiteral("нет оценки");
+        QString detail = QStringLiteral(" В7 до/после %1 / %2 В. Код %3–%4 (%5 отсч.), ЯГР %6–%7 В. Макс. |Δ| мгнов. %8 В.")
             .arg(format(referenceBefore), format(result.volts)).arg(codes.minimum).arg(codes.maximum).arg(codes.count)
             .arg(format(compared.minimumVolts), format(compared.maximumVolts), format(compared.maximumErrorVolts));
+        detail += QStringLiteral(" Макс. |Δ| по 16: %1 (%2 окон). Метод допуска: %3.")
+            .arg(averagedText).arg(compared.averagedVolts.size()).arg(average
+                ? QStringLiteral("среднее по 16") : QStringLiteral("мгновенные отсчёты"));
+        showVoltageComparison(check, codes, referenceBefore, result.volts, compared);
         auto verdict = RunVerdict::Incomplete;
         const auto target = currentStage >= 3 ? pointTargets.at(currentStage - 3) : std::nullopt;
         if (!simulation && target && *target == 0.0)
@@ -4267,8 +4348,10 @@ struct BrpTuWindow::Impl {
             } else if (std::abs(referenceBefore - result.volts) > limit) {
                 if (!simulation) verdict = RunVerdict::Error;
                 detail += QStringLiteral(" Уровень В7 изменился сильнее допуска %1 В. Точка не оценена.").arg(format(limit));
+            } else if (!selectedError) {
+                detail += QStringLiteral(" Нет целостной выборки для оценки по 16 отсчётам.");
             } else {
-                const bool passed = compared.maximumErrorVolts <= limit;
+                const bool passed = *selectedError <= limit;
                 verdict = passed ? RunVerdict::Ok : RunVerdict::Fail;
                 detail += QStringLiteral(" Допуск точки ±%1 В. %2.").arg(format(limit),
                     passed ? QStringLiteral("Точка в допуске") : QStringLiteral("Точка вне допуска"));
@@ -4280,12 +4363,12 @@ struct BrpTuWindow::Impl {
         if (currentStage >= 2) {
             const auto voltage = [](const QString& value) { return value + QStringLiteral(" В"); };
             page->setVoltage(voltage(format(referenceBefore)), voltage(format(result.volts)),
-                             voltage(format(compared.maximumErrorVolts)));
+                             selectedError ? voltage(format(*selectedError)) : QStringLiteral("—"));
             const auto& address = checks.at(activeCheck).addresses.at(activeChannel);
             tu::MeasurementResult value;
             value.parameterKey = address;
             value.title = "Максимальное расхождение ЯГР и В7";
-            value.measured = compared.maximumErrorVolts;
+            value.measured = selectedError.value_or(0.0);
             value.upperLimit = compared.toleranceVolts.value_or(0.0);
             value.unit = "В";
             value.verdict = verdict;
@@ -4295,7 +4378,13 @@ struct BrpTuWindow::Impl {
                 {"code_min", std::to_string(codes.minimum)}, {"code_max", std::to_string(codes.maximum)},
                 {"samples", std::to_string(codes.count)},
                 {"yagr_min_v", format(compared.minimumVolts).toStdString()},
-                {"yagr_max_v", format(compared.maximumVolts).toStdString()}
+                {"yagr_max_v", format(compared.maximumVolts).toStdString()},
+                {"max_error_raw_v", QString::number(compared.maximumErrorVolts, 'g', 12).toStdString()},
+                {"max_error_avg16_v", compared.maximumAveragedErrorVolts
+                    ? QString::number(*compared.maximumAveragedErrorVolts, 'g', 12).toStdString() : ""},
+                {"evaluation_method", average ? "average16" : "instantaneous"},
+                {"average_window_samples", std::to_string(voltageAverageSamples)},
+                {"average_window_count", std::to_string(compared.averagedVolts.size())}
             };
 #if BRP_ENABLE_MANUAL_TESTS
             if (!diagnosticPath.isEmpty()) value.attributes["diagnostic_csv"] = diagnosticPath.toStdString();
@@ -4545,6 +4634,7 @@ struct BrpTuWindow::Impl {
     QComboBox* manualHoldMeterLocation = nullptr;
     QPushButton *manualHoldStart = nullptr, *manualHoldStop = nullptr;
     QLabel* manualHoldStatus = nullptr;
+    brp::ui::HistoryPlot* manualVoltagePlot = nullptr;
     QString manualHoldAddress;
     std::atomic_bool cancelManualHold{false};
     QFutureWatcher<DrivenAnalogResult>* manualHoldWatcher = nullptr;
@@ -4617,7 +4707,7 @@ struct BrpTuWindow::Impl {
     unsigned nextCounter = 0;
     bool gatePassed = false, manualFramesReady = false;
     bool reading = false, groupGap = false;
-    int groupCount = 0, lastOrdinal = 0;
+    int groupCount = 0, lastOrdinal = 0, captureGroupTarget = groupsPerSecond;
     std::size_t activeCheck = 0, activeChannel = 0;
     unsigned state = 0;
     unsigned pointId = 0;

@@ -33,6 +33,8 @@ public:
     void setRetryAvailable(bool available, bool allowContinue = true);
     void setBbPrSignalAvailable(bool available);
     void setSeries(const QVector<double>& first, const QVector<double>& second = {});
+    void setVoltageSeries(const QVector<double>& raw, const QVector<double>& averages,
+                          double before, double after, std::optional<double> tolerance);
     void setBoardTime(const QString& text);
     void setVoltage(const QString& before, const QString& after, const QString& error);
     void appendPowerSample(const std::optional<tu::hardware::PowerState>& main,

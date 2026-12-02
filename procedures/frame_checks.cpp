@@ -426,17 +426,43 @@ double VoltageScale::volts(unsigned code) const
         * (maxVolts - minVolts) / (maxCode - minCode);
 }
 
+std::vector<double> averageVoltageWindows(const VoltageScale& scale, const CodeRange& codes)
+{
+    // Учитываем каждую позицию исходной выборки. Пропуск или заполнение
+    // делает окно неполным, поэтому соседние отсчёты не сдвигаются.
+    if (codes.raw.empty() || codes.fillCount || codes.raw.size() != codes.count
+        || codes.raw.size() % voltageAverageSamples) return {};
+    std::vector<double> averages;
+    averages.reserve(codes.raw.size() / voltageAverageSamples);
+    for (std::size_t start = 0; start < codes.raw.size(); start += voltageAverageSamples) {
+        double sum = 0;
+        for (std::size_t i = start; i < start + voltageAverageSamples; ++i)
+            sum += scale.volts(codes.raw[i].code);
+        averages.push_back(sum / voltageAverageSamples);
+    }
+    return averages;
+}
+
+double voltageError(double voltage, double before, double after)
+{
+    return std::max(std::abs(voltage - before), std::abs(voltage - after));
+}
+
 VoltageComparison compareVoltage(const VoltageScale& scale, const CodeRange& codes,
                                  double before, double after)
 {
     if (!codes.count || !std::isfinite(before) || !std::isfinite(after))
         throw std::invalid_argument("Для сравнения нужны отсчёты кадра и два показания В7");
-    VoltageComparison result{scale.volts(codes.minimum), scale.volts(codes.maximum), 0.0, {}};
-    // Сравниваем крайние отсчёты кадра с обоими показаниями В7, чтобы
-    // единичный выброс или изменение опорного уровня не скрылись при усреднении.
-    result.maximumErrorVolts = std::max({
-        std::abs(result.minimumVolts - before), std::abs(result.maximumVolts - before),
-        std::abs(result.minimumVolts - after), std::abs(result.maximumVolts - after)});
+    VoltageComparison result{};
+    result.minimumVolts = scale.volts(codes.minimum);
+    result.maximumVolts = scale.volts(codes.maximum);
+    result.maximumErrorVolts = std::max(voltageError(result.minimumVolts, before, after),
+        voltageError(result.maximumVolts, before, after));
+    result.averagedVolts = averageVoltageWindows(scale, codes);
+    if (!result.averagedVolts.empty()) {
+        const auto [low, high] = std::minmax_element(result.averagedVolts.begin(), result.averagedVolts.end());
+        result.maximumAveragedErrorVolts = std::max(voltageError(*low, before, after), voltageError(*high, before, after));
+    }
     if (scale.tolerancePercent)
         result.toleranceVolts = (scale.maxVolts - scale.minVolts) * *scale.tolerancePercent / 100.0;
     return result;

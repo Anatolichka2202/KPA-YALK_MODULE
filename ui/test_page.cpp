@@ -618,6 +618,12 @@ void TestPage::setSeries(const QVector<double>& first, const QVector<double>& se
     impl_->plot->setSeries(first, second);
 }
 
+void TestPage::setVoltageSeries(const QVector<double>& raw, const QVector<double>& averages,
+                                double before, double after, std::optional<double> tolerance)
+{
+    impl_->plot->setVoltageSeries({raw, averages, before, after, tolerance});
+}
+
 void TestPage::setBoardTime(const QString& text)
 {
     if (impl_->boardTime->text() != text) impl_->boardTime->setText(text);

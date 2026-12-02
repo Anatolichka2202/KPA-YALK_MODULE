@@ -238,6 +238,35 @@ int main(int argc, char** argv)
         const auto drift = compareVoltage(*byNumber(3).scale, codes, 20.02, 20.51);
         require(drift.maximumErrorVolts > *drift.toleranceVolts,
                 "V7 drift must affect the comparison");
+        const auto scale = *byNumber(3).scale;
+        auto rawWindow = codes;
+        rawWindow.raw.resize(voltageCaptureSamples, rawWindow.raw.front());
+        rawWindow.count = rawWindow.raw.size();
+        rawWindow.raw[15].code = rawWindow.maximum = 528;
+        rawWindow.raw[16].code = rawWindow.minimum = 496;
+        const auto baseline = scale.volts(512);
+        const auto expectedStep = (scale.volts(528) - baseline) / voltageAverageSamples;
+        const auto averaged = compareVoltage(scale, rawWindow, baseline, baseline + 0.02);
+        require(averaged.averagedVolts.size() == 32
+            && std::abs(averaged.averagedVolts[0] - (baseline + expectedStep)) < 1e-9
+            && std::abs(averaged.averagedVolts[1] - (baseline - expectedStep)) < 1e-9
+            && std::abs(averaged.averagedVolts[31] - baseline) < 1e-9,
+            "16-point windows overlap, shift or omit readings");
+        require(averaged.maximumAveragedErrorVolts && averaged.toleranceVolts
+            && std::abs(*averaged.maximumAveragedErrorVolts - (expectedStep + 0.02)) < 1e-9
+            && *averaged.maximumAveragedErrorVolts < *averaged.toleranceVolts
+            && averaged.maximumErrorVolts > *averaged.toleranceVolts
+            && rawWindow.raw.size() == 512 && rawWindow.raw[15].code == 528 && rawWindow.raw[16].code == 496,
+            "two-reference error, raw outliers or the distinction between evaluation methods is lost");
+        rawWindow.raw.pop_back();
+        --rawWindow.count;
+        require(!compareVoltage(scale, rawWindow, baseline, baseline).maximumAveragedErrorVolts,
+            "partial window was used in evaluation");
+        rawWindow.raw.push_back(rawWindow.raw.front());
+        ++rawWindow.count;
+        ++rawWindow.fillCount;
+        require(!compareVoltage(scale, rawWindow, baseline, baseline).maximumAveragedErrorVolts,
+            "fill data were silently used in evaluation");
         require(byNumber(1).scale->minVolts == 0.0 && byNumber(1).scale->maxVolts == 3.3
                 && byNumber(1).scale->tolerancePercent
                 && byNumber(1).pointTargets == std::vector<double>{0.0, 3.3}

@@ -198,8 +198,14 @@ struct VoltageComparison {
     double maximumVolts;
     double maximumErrorVolts;
     std::optional<double> toleranceVolts;
+    std::vector<double> averagedVolts;
+    std::optional<double> maximumAveragedErrorVolts;
 };
 
+inline constexpr std::size_t voltageAverageSamples = 16;
+inline constexpr std::size_t voltageCaptureSamples = 512;
+std::vector<double> averageVoltageWindows(const VoltageScale& scale, const CodeRange& codes);
+double voltageError(double voltage, double before, double after);
 VoltageComparison compareVoltage(const VoltageScale& scale, const CodeRange& codes,
                                  double before, double after);
 

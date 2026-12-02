@@ -252,6 +252,14 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     rs485Label_->setBuddy(rs485_);
     serialLayout->addWidget(rs485Label_);
     serialLayout->addWidget(rs485_);
+    auto* methodLabel = new QLabel(QStringLiteral("Оценка аналоговых измерений"), serialCard);
+    voltageMethod_ = new QComboBox(serialCard);
+    voltageMethod_->setObjectName(QStringLiteral("brpVoltageMethod"));
+    voltageMethod_->addItem(QStringLiteral("Среднее по 16 отсчётам"), true);
+    voltageMethod_->addItem(QStringLiteral("Мгновенные отсчёты"), false);
+    methodLabel->setBuddy(voltageMethod_);
+    serialLayout->addWidget(methodLabel);
+    serialLayout->addWidget(voltageMethod_);
     serialCard->setStyleSheet(QStringLiteral(
         "#tuSerialEntry QPushButton#primary:disabled{background:#0e1e2c;color:#8ea6b7;border-color:#264257;}"
         "#tuSerialEntry QLineEdit:focus{border-color:#58a5ff;}"));
@@ -757,6 +765,11 @@ void TuFlowWidget::setRs485Selection(bool visible, const QString& defaultPort)
     for (const auto& entry : QSerialPortInfo::availablePorts()) rs485_->addItem(entry.portName());
     rs485_->setCurrentIndex(rs485_->findText(defaultPort, Qt::MatchFixedString));
     rs485_->lineEdit()->setPlaceholderText(QStringLiteral("Выберите или введите COM-порт"));
+}
+
+bool TuFlowWidget::voltageAverageEnabled() const
+{
+    return voltageMethod_->currentData().toBool();
 }
 
 QString TuFlowWidget::rs485Port() const

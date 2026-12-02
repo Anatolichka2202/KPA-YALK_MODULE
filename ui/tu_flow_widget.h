@@ -27,6 +27,7 @@ public:
     void resetToSelection();
     void setRs485Selection(bool visible, const QString& defaultPort = {});
     QString rs485Port() const;
+    bool voltageAverageEnabled() const;
 
 signals:
     void manualRequested();
@@ -49,6 +50,7 @@ private:
     QWidget* operatorPage_ = nullptr;
     QWidget* reportPage_ = nullptr;
     QComboBox* rs485_ = nullptr;
+    QComboBox* voltageMethod_ = nullptr;
     QLabel* rs485Label_ = nullptr;
     QLineEdit* manualSerial_ = nullptr;
     QPushButton* check_ = nullptr;

@@ -20,6 +20,7 @@
 #include <QProcess>
 #include "app/tu_report_writer.h"
 #include <QHostAddress>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLockFile>
@@ -54,6 +55,7 @@ void testPreviousVoltageRemainsVisible()
     tu::ScenarioRunResult run;
     run.steps = {{"zero", "ББ СУ · 0 В", "3.2.1.7.3"}, {"mid", "ББ СУ · 20 В", "3.2.1.7.3"}};
     page.beginRun(run);
+    page.resize(1100, 700);
     page.show();
     page.setStage(0, QStringLiteral("ББ СУ · 0 В"), QStringLiteral("M16"), QStringLiteral("В"));
     page.setVoltage(QStringLiteral("-0.030 В"), {}, {});
@@ -62,7 +64,20 @@ void testPreviousVoltageRemainsVisible()
     auto* previous = page.findChild<QLabel*>("brpPreviousVoltage");
     require(before && after && previous && before->text() == QStringLiteral("-0.030 В")
             && after->text() == QStringLiteral("—"), "first V7 reading was not independently visible");
-    page.setSeries({0.1, 0.2}, {0.3, 0.4});
+    QVector<double> raw(512, 0.1);
+    raw[255] = 0.6;
+    QVector<double> averages(32, 0.1);
+    averages[15] += (0.6 - 0.1) / 16;
+    page.setVoltageSeries(raw, averages, 0.1, 0.12, 0.15);
+    auto* plot = page.findChild<QWidget*>("tuStageHistory");
+    require(plot && plot->isVisible(), "completed voltage graph is missing");
+    const auto rendered = plot->grab().toImage();
+    int redPixels = 0;
+    // Учитываем точки внутри поля графика. Красный элемент легенды находится ниже.
+    for (int y = 33; y < rendered.height() - 70; ++y)
+        for (int x = 53; x < rendered.width() - 14; ++x)
+            if (rendered.pixelColor(x, y) == QColor("#ef5a5a")) ++redPixels;
+    require(redPixels > 0, "a raw outlier was not highlighted on the voltage graph");
     page.setVoltage(QStringLiteral("-0.030 В"), QStringLiteral("0.024 В"), QStringLiteral("0.430 В"));
     page.setStage(1, QStringLiteral("ББ СУ · 20 В"), QStringLiteral("M16"), QStringLiteral("В"), {}, {}, true);
     require(previous->isVisible() && previous->text().contains(QStringLiteral("ББ СУ · 0 В"))
@@ -358,8 +373,14 @@ void testManualIsdConfiguration()
             "unavailable BB PR output selected an unrelated ISD route");
 }
 
+QString readText(const QString& path);
+
 void testWindow()
 {
+    const QTemporaryDir diagnostics;
+    require(diagnostics.isValid(), "diagnostics directory could not be created");
+    const auto previousReports = qgetenv("TU_REPORT_DIR");
+    qputenv("TU_REPORT_DIR", diagnostics.path().toLocal8Bit());
     BrpTuWindow window(true);
     window.show();
     auto* mode = window.findChild<QComboBox*>("brpInterfaceMode");
@@ -370,6 +391,10 @@ void testWindow()
     auto* log = window.findChild<QPlainTextEdit*>("brpLog");
     auto* status = window.findChild<QLabel*>("brpInterfaceStatus");
     auto* manual = window.findChild<QPushButton*>("brpManualOpen");
+    auto* voltageMethod = window.findChild<QComboBox*>("brpVoltageMethod");
+    require(voltageMethod && voltageMethod->currentData().toBool() && voltageMethod->count() == 2,
+            "average16 is not the default or the instantaneous method is missing");
+    voltageMethod->setCurrentIndex(1);
     require(mode && list && start && stop && capture && log && status && manual, "BRP controls are missing");
     manual->click();
     auto* bbPr = window.findChild<QPushButton*>("brpIssueBbPr");
@@ -411,6 +436,19 @@ void testWindow()
     capture->click();
     require(waitUntil([&] { return log->toPlainText().contains(QStringLiteral("Точка в допуске")); }),
             "simulated voltage did not pass the comparison");
+    auto* voltagePlot = window.findChild<QWidget*>("brpManualVoltagePlot");
+    require(voltagePlot && voltagePlot->isVisible(), "engineering capture did not show the voltage plot");
+    const QDir records(diagnostics.filePath(QStringLiteral("diagnostics")));
+    const auto files = records.entryList({QStringLiteral("*.csv")}, QDir::Files);
+    require(files.size() == 1, "engineering capture did not save its diagnostic CSV");
+    const auto csv = readText(records.filePath(files.first()));
+    require(csv.contains(QStringLiteral("# source=simulation"))
+        && csv.contains(QStringLiteral("# evaluation_method=instantaneous"))
+        && csv.contains(QStringLiteral("# average_window_count=32"))
+        && csv.contains(QStringLiteral("# max_error_raw_v=0"))
+        && csv.contains(QStringLiteral("# max_error_avg16_v="))
+        && csv.contains(QStringLiteral("\n511,"))
+        && !csv.contains(QStringLiteral("\n512,")), "diagnostic CSV lost the capture or both errors");
     list->setCurrentIndex(6); // Строка 10, сухие контакты.
     require(capture->isEnabled(), "discrete measurement did not become available");
     capture->click();
@@ -571,6 +609,8 @@ void testWindow()
             "E20-10 profile lost its channel order");
     require(addresses.endsWith(QStringLiteral("M16P1A30B40C21T05")),
             "E20-10 profile did not include the complete contact word");
+    if (previousReports.isNull()) qunsetenv("TU_REPORT_DIR");
+    else qputenv("TU_REPORT_DIR", previousReports);
 }
 
 QString readText(const QString& path)
@@ -669,6 +709,13 @@ void testScenarioAndReport()
     require(!measure->isVisible() && skip->isEnabled(),
             "measurement must not be restarted while Ctrl+Shift+Q remains available");
     require(waitUntil([&] { return measure->isVisible(); }), "scenario did not advance after first V7 comparison");
+    const auto firstVoltageTxt = readText(readLatestTranscript());
+    require(firstVoltageTxt.contains(QStringLiteral("512 отсч."))
+        && firstVoltageTxt.contains(QStringLiteral("Макс. |Δ| мгнов."))
+        && firstVoltageTxt.contains(QStringLiteral("Макс. |Δ| по 16"))
+        && firstVoltageTxt.contains(QStringLiteral("32 окон"))
+        && firstVoltageTxt.contains(QStringLiteral("Метод допуска: среднее по 16")),
+        "TU transcript lost its sample size, both errors or the default evaluation method");
     // Имитатор по умолчанию выдаёт 0 В для точки +3,3 В.
     // Ожидаем статус «НЕПОЛНАЯ» без принудительного ОК.
     measure->click();
@@ -901,8 +948,13 @@ void testPosVoltageSweep()
         const auto attributes = measurement.value("attributes").toObject();
         require(attributes.value("code_min").toString() == codes[i % 2]
             && attributes.value("code_max").toString() == codes[i % 2]
+            && attributes.value("samples").toString() == QStringLiteral("512")
+            && attributes.value("average_window_count").toString() == QStringLiteral("32")
+            && attributes.value("evaluation_method").toString() == QStringLiteral("average16")
+            && !attributes.value("max_error_raw_v").toString().isEmpty()
+            && !attributes.value("max_error_avg16_v").toString().isEmpty()
             && attributes.value("v7_before_v").toString() != attributes.value("v7_after_v").toString(),
-            "POS result lost its independent V7 readings or captured code");
+            "POS result lost its sample size, error metrics or V7 readings");
     }
     const auto attempts = steps.at(3).toObject().value("attempts").toArray();
     require(attempts.size() == 2 && attempts.first().toObject().value("verdict").toString() == "FAIL"
