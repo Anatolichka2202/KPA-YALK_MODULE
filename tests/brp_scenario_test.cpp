@@ -35,6 +35,7 @@
 #include <QTimer>
 #include <QtConcurrentRun>
 
+#include <algorithm>
 #include <array>
 #include <iostream>
 #include <utility>
@@ -297,6 +298,24 @@ void testManualIsdConfiguration()
             "X5 must not be controlled as an uncontrolled direct relay pulse");
     require(probe->isEnabled() && !holdStart->isEnabled() && !holdStop->isEnabled(),
             "manual hold must not energize without preparation, live M16 and operator arm");
+    auto* wiring = real.findChild<QPushButton*>("brpYagrWiring");
+    auto* dry = real.findChild<QComboBox*>("brpDryContactChannel");
+    auto* dryTest = real.findChild<QPushButton*>("brpDryContactTest");
+    require(wiring && dry && dry->count() == 4 && dryTest && !dryTest->isEnabled(),
+            "dry-contact checks must load four channels and require a prepared stand");
+    wiring->click();
+    const auto tables = real.findChildren<QTableWidget*>();
+    require(std::any_of(tables.cbegin(), tables.cend(), [](const auto* table) {
+        return table->rowCount() == 18 && table->columnCount() == 6
+            && table->item(5, 3)->text().contains(QStringLiteral("X5/13,18"))
+            && table->item(6, 5)->text().contains(QStringLiteral("num=41"))
+            && table->item(8, 5)->text().contains(QStringLiteral("num=25"));
+    }), "wiring table does not expose the documented cable and relay routes");
+    for (int index = 0; index < routes->count(); ++index)
+        if (routes->itemText(index).startsWith(QStringLiteral("Ептм"))) routes->setCurrentIndex(index);
+    require(target->findData(2.0) >= 0, "ETM manual 2 V point is missing");
+    routes->setCurrentIndex(bbSu);
+    require(target->findData(2.0) < 0, "ETM-only 2 V point leaked into YAGR-3");
     arm->setChecked(true);
     routes->setCurrentIndex(1);
     require(!arm->isChecked() && !pulse->isEnabled(),

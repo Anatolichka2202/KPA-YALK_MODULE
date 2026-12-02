@@ -1,0 +1,115 @@
+# Кабели SchDoc из БРП_РПУ, ИСД Э3 (листы 1–2), easyweb.c (KMTable).
+# Номера X56/X57 — контакты внутри ИСД. Последнее поле — логические адреса type=2.
+routes:
+  - cable: ЯГР‑3
+    signal: ПОС1
+    yagr_x1: "30 / 9"
+    isd_input: "X5/2,7 → 1К1,2К1"
+    isd_internal: "A2 X56 · K32 79–80, K28 71–72"
+    relay: [1, 5]
+  - cable: ЯГР‑3
+    signal: ПОС2
+    yagr_x1: "34 / 13"
+    isd_input: "X5/3,8 → 1К2,2К2"
+    isd_internal: "A2 X56 · K31 77–78, K27 69–70"
+    relay: [2, 6]
+  - cable: ЯГР‑3
+    signal: ПОС3
+    yagr_x1: "22 / 1"
+    isd_input: "X5/4,9 → 1К3,2К3"
+    isd_internal: "A2 X56 · K30 75–76, K26 67–68"
+    relay: [3, 7]
+  - cable: ЯГР‑3
+    signal: ПОС4
+    yagr_x1: "26 / 5"
+    isd_input: "X5/5,10 → 1К4,2К4"
+    isd_internal: "A2 X56 · K29 73–74, K25 65–66"
+    relay: [4, 8]
+  - cable: ЯГР‑3
+    signal: ББ СУ
+    yagr_x1: "38 / 17"
+    isd_input: "X5/12,17 → 3К1,4К1"
+    isd_internal: "A2 X56 · K24 63–64, K20 55–56"
+    relay: [9, 13]
+  - cable: ЯГР‑3
+    signal: ББ ПР
+    yagr_x1: "41 / 20"
+    isd_input: "X5/13,18 → 3К2,4К2"
+    isd_internal: "A2 X56 · K23 61–62, K19 53–54"
+    relay: [10, 14]
+  - cable: ЯГР‑4
+    signal: Ептм
+    yagr_x1: "41 / 20"
+    isd_input: "X6/22,27 → 11К1,12К1"
+    isd_internal: "A3 X57 · K24 63–64, K20 55–56"
+    relay: [41, 45]
+  - cable: ЯГР‑4
+    signal: ПНА
+    yagr_x1: "22 / 1"
+    isd_input: "X6/13,18 → 9К2,10К2"
+    isd_internal: "A3 X57 · K31 77–78, K27 69–70"
+    relay: [34, 38]
+  - cable: ЯГР‑4
+    signal: Uск1
+    yagr_x1: "28 / 7–10"
+    isd_input: "X6/2,1 → 7К1,7К0"
+    isd_internal: "A2 X56 · K8 31–32"
+    relay: [25]
+    dry_address: M16P1A30B40C11T05P08
+  - cable: ЯГР‑4
+    signal: Uск2
+    yagr_x1: "29 / 7–10"
+    isd_input: "X6/3,1 → 7К2,7К0"
+    isd_internal: "A2 X56 · K7 29–30"
+    relay: [26]
+    dry_address: M16P1A30B40C11T05P07
+  - cable: ЯГР‑4
+    signal: Uск3
+    yagr_x1: "30 / 7–10"
+    isd_input: "X6/4,1 → 7К3,7К0"
+    isd_internal: "A2 X56 · K6 27–28"
+    relay: [27]
+    dry_address: M16P1A30B40C11T05P06
+  - cable: ЯГР‑4
+    signal: Uск4
+    yagr_x1: "31 / 7–10"
+    isd_input: "X6/5,1 → 7К4,7К0"
+    isd_internal: "A2 X56 · K5 25–26"
+    relay: [28]
+    dry_address: M16P1A30B40C11T05P05
+  - cable: ЯГР‑4
+    signal: Команда 1
+    yagr_x1: "26 / 5"
+    isd_input: "X6/12,17 → 9К1,10К1"
+    isd_internal: "A3 X57 · K32 79–80, K28 71–72"
+    relay: [33, 37]
+  - cable: ЯГР‑4
+    signal: Контроль стирания
+    yagr_x1: "33 / 12–13"
+    isd_input: "X6/7,6 → 8К1,8К0"
+    isd_internal: "A2 X56 · K4 23–24"
+    relay: [29]
+  - cable: ЯГР‑4
+    signal: Исправность
+    yagr_x1: "34 / 12–13"
+    isd_input: "X6/8,6 → 8К2,8К0"
+    isd_internal: "A2 X56 · K3 21–22"
+    relay: [30]
+  - cable: ЯГР‑4
+    signal: Uрезерв1
+    yagr_x1: "36 / 0 В гр. 5"
+    isd_input: "X6/23,28 → 11К2,12К2"
+    isd_internal: "A3 X57 · K23 61–62, K19 53–54"
+    relay: [42, 46]
+  - cable: ЯГР‑4
+    signal: Uрезерв2
+    yagr_x1: "37 / 0 В гр. 5"
+    isd_input: "X6/24,28 → 11К3,12К2"
+    isd_internal: "A3 X57 · K22 59–60, K19 53–54"
+    relay: [43, 46]
+  - cable: ЯГР‑4
+    signal: Uрезерв3
+    yagr_x1: "38 / 17"
+    isd_input: "X6/25,28 → 11К4,12К2"
+    isd_internal: "A3 X57 · K21 57–58, K19 53–54"
+    relay: [44, 46]

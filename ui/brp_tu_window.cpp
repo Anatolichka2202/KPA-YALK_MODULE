@@ -250,7 +250,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                                    const std::atomic_bool& cancelled,
                                    const std::function<CodeRange()>& capture,
                                    const std::function<void(const DrivenAnalogResult&, const QString&)>& publish,
-                                   unsigned holdMilliseconds = 0)
+                                   unsigned holdMilliseconds = 0, bool singleDiagnostic = false)
 {
     DrivenAnalogResult result;
     try {
@@ -319,9 +319,15 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                 result.settleMilliseconds = settling.elapsed();
                 if (cancelled.load()) return;
                 publish(result, QStringLiteral("Считывается В7 до захвата M16."));
-                result.before = tu::hardware::readV7Voltage(meter);
+                QString meterError;
+                try {
+                    result.before = tu::hardware::readV7Voltage(meter);
+                } catch (const std::exception& error) {
+                    if (!holdMilliseconds) throw;
+                    meterError = QString::fromUtf8(error.what());
+                }
                 if (cancelled.load()) return;
-                const bool v7AtTarget = std::isfinite(*result.before)
+                const bool v7AtTarget = result.before && std::isfinite(*result.before)
                     && std::abs(*result.before - target) <= targetWindow;
                 if (!v7AtTarget && !holdMilliseconds)
                     throw std::runtime_error("В7 не подтвердил напряжение до захвата M16.");
@@ -338,8 +344,11 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                     if (cancelled.load()) return;
                     if (!result.codes.count || result.codes.fillCount)
                         throw std::runtime_error("Нет целостной выборки M16 при удержании.");
+                    if (!meterError.isEmpty())
+                        throw std::runtime_error(QStringLiteral("В7 не ответил: %1").arg(meterError).toStdString());
                     if (!v7AtTarget)
                         throw std::runtime_error("В7 вне окна уставки. Длительное удержание отменено.");
+                    if (singleDiagnostic) return;
                     QElapsedTimer hold;
                     hold.start();
                     while (!cancelled.load() && hold.elapsed() < holdMilliseconds) {
@@ -1257,6 +1266,8 @@ struct BrpTuWindow::Impl {
             prepare = new QPushButton(QStringLiteral("Подготовить ИСД · ЦАП OFF"), instruments);
             manualIsdProbeButton = new QPushButton(QStringLiteral("Связь ИСД"), instruments);
             manualIsdProbeButton->setObjectName(QStringLiteral("brpIsdProbe"));
+            auto* wiring = new QPushButton(QStringLiteral("Карта коммутации ЯГР‑3/4…"), instruments);
+            wiring->setObjectName(QStringLiteral("brpYagrWiring"));
             manualIsdRoute = new QComboBox(instruments);
             manualIsdRoute->setObjectName(QStringLiteral("brpIsdRoute"));
             manualIsdRoute->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
@@ -1275,6 +1286,7 @@ struct BrpTuWindow::Impl {
             routeLayout->addWidget(manualIsdPulseButton, 1);
             instrumentsLayout->addRow(QStringLiteral("ИСД"), isdHost);
             instrumentsLayout->addRow(manualIsdProbeButton);
+            instrumentsLayout->addRow(wiring);
             instrumentsLayout->addRow(prepare);
             instrumentsLayout->addRow(QStringLiteral("Маршрут ЯГР"), manualIsdRoute);
             instrumentsLayout->addRow(manualIsdArm);
@@ -1300,6 +1312,20 @@ struct BrpTuWindow::Impl {
             instrumentsLayout->addRow(QStringLiteral("Где подключён В7"), manualHoldMeterLocation);
             instrumentsLayout->addRow(holdButtons);
             instrumentsLayout->addRow(manualHoldStatus);
+            dryChannel = new QComboBox(instruments);
+            dryChannel->setObjectName(QStringLiteral("brpDryContactChannel"));
+            dryTest = new QPushButton(QStringLiteral("Проверить сухой контакт по M16"), instruments);
+            dryTest->setObjectName(QStringLiteral("brpDryContactTest"));
+            dryTest->setToolTip(QStringLiteral("ИСД переключает только реле Uск. Активный АКИП остаётся выключен. "
+                "Проверяются три состояния M16: 1 → 0 → 1."));
+            instrumentsLayout->addRow(QStringLiteral("ЯГР‑4 · Uск"), dryChannel);
+            instrumentsLayout->addRow(dryTest);
+            QObject::connect(wiring, &QPushButton::clicked, &window, [this] { showYagrWiring(); });
+            QObject::connect(dryTest, &QPushButton::clicked, &window, [this] { testDryContact(); });
+            QObject::connect(dryChannel, &QComboBox::currentIndexChanged, &window, [this] {
+                manualIsdArm->setChecked(false);
+                updateCaptureControls();
+            });
             QObject::connect(manualHoldStart, &QPushButton::clicked, &window, [this] { startManualHold(); });
             QObject::connect(manualHoldStop, &QPushButton::clicked, &window, [this] { cancelManualHold.store(true); });
             QObject::connect(manualHoldTarget, &QComboBox::currentIndexChanged, &window, [this] {
@@ -1370,6 +1396,15 @@ struct BrpTuWindow::Impl {
             QFile config(root.filePath(QStringLiteral("data/frame_checks.yaml")));
             if (!config.open(QIODevice::ReadOnly)) throw std::runtime_error("Файл кадровых проверок БРП не открыт");
             checks = loadFrameChecks(config.readAll().toStdString());
+            if (dryChannel) {
+                try { loadYagrWiring(); }
+                catch (const std::exception& error) {
+                    dryRoutes.clear();
+                    dryChannel->clear();
+                    wiringRows.clear();
+                    appendLog(QStringLiteral("Карта ЯГР недоступна: %1").arg(QString::fromUtf8(error.what())));
+                }
+            }
             if (manualIsdRoute) {
                 manualIsdRoutes.clear();
                 manualRouteChannels.clear();
@@ -2652,8 +2687,158 @@ struct BrpTuWindow::Impl {
                 && manualIsdArm && manualIsdArm->isChecked() && manualHoldTarget
                 && manualHoldTarget->currentIndex() >= 0 && bridge && streamMode == 3 && manualFramesReady);
             if (manualHoldStop) manualHoldStop->setEnabled(manualHoldWatcher != nullptr);
+            if (dryChannel) dryChannel->setEnabled(free);
+            if (dryTest) dryTest->setEnabled(free && !simulation && !meterBusy && isdReady
+                && manualIsdArm->isChecked() && dryChannel->currentIndex() >= 0
+                && bridge && streamMode == 3 && manualFramesReady);
         }
         updateScenario();
+    }
+
+    void loadYagrWiring()
+    {
+        QFile file(root.filePath(QStringLiteral("data/yagr_wiring.yaml")));
+        if (!file.open(QIODevice::ReadOnly)) throw std::runtime_error("Не открыт data/yagr_wiring.yaml");
+        const auto routes = YAML::Load(file.readAll().toStdString())["routes"];
+        if (!routes.IsSequence()) throw std::runtime_error("Не найдены маршруты ЯГР");
+        const QSignalBlocker blocker(dryChannel);
+        QSet<unsigned> usedDryRelays;
+        for (const auto& route : routes) {
+            const auto value = [&](const char* key) {
+                return QString::fromStdString(route[key].as<std::string>());
+            };
+            const auto relay = route["relay"].as<std::vector<unsigned>>();
+            QStringList commands;
+            for (const auto number : relay) {
+                if (!number || number > 48) throw std::runtime_error("Недопустимый канал ИСД в карте ЯГР");
+                commands.append(QStringLiteral("type=2 · num=%1").arg(number));
+            }
+            wiringRows.append({value("cable"), value("signal"), value("yagr_x1"),
+                value("isd_input"), value("isd_internal"), commands.join(QStringLiteral(", "))});
+            if (!route["dry_address"]) continue;
+            const auto address = route["dry_address"].as<std::string>();
+            const auto check = std::find_if(checks.cbegin(), checks.cend(), [](const auto& item) {
+                return item.number == 10 && item.bits == 1;
+            });
+            if (check == checks.cend() || relay.size() != 1 || relay.front() < 25 || relay.front() > 28
+                || usedDryRelays.contains(relay.front()))
+                throw std::runtime_error("Неверное реле сухого контакта ЯГР‑4");
+            const auto channel = std::find(check->addresses.cbegin(), check->addresses.cend(), address);
+            if (channel == check->addresses.cend()
+                || std::distance(check->addresses.cbegin(), channel) != int(relay.front()) - 25)
+                throw std::runtime_error("Адрес M16 не соответствует каналу Uск");
+            usedDryRelays.insert(relay.front());
+            dryRoutes.push_back({std::size_t(std::distance(checks.cbegin(), check)),
+                std::size_t(std::distance(check->addresses.cbegin(), channel)), relay.front()});
+            dryChannel->addItem(value("signal"));
+        }
+    }
+
+    void showYagrWiring()
+    {
+        auto* dialog = new QDialog(&window);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(QStringLiteral("Карта коммутации ЯГР‑3 / ЯГР‑4"));
+        auto* layout = new QVBoxLayout(dialog);
+        auto* description = new QLabel(QStringLiteral(
+            "По кабельным SchDoc, ИСД Э3 (листы 1–2) и KMTable. "
+            "X1 — разъём ячейки, X5/X6 — внешний разъём ИСД. "
+            "Команды замыкания и размыкания используют val=1 и val=0."), dialog);
+        description->setWordWrap(true);
+        layout->addWidget(description);
+        auto* table = new QTableWidget(wiringRows.size(), 6, dialog);
+        table->setHorizontalHeaderLabels({QStringLiteral("Кабель"), QStringLiteral("Вход"),
+            QStringLiteral("ЯГР X1"), QStringLiteral("Вход ИСД"),
+            QStringLiteral("Плата · реле · контакты"), QStringLiteral("Команда ИСД")});
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setAlternatingRowColors(true);
+        for (int row = 0; row < wiringRows.size(); ++row)
+            for (int column = 0; column < table->columnCount(); ++column)
+                table->setItem(row, column, new QTableWidgetItem(wiringRows.at(row).at(column)));
+        table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        layout->addWidget(table);
+        if (wiringRows.isEmpty()) description->setText(QStringLiteral("Карта отсутствует. См. журнал стенда."));
+        dialog->resize(1010, 510);
+        dialog->show();
+    }
+
+    void testDryContact()
+    {
+        if (!dryTest->isEnabled()) return;
+        const auto route = dryRoutes.at(dryChannel->currentIndex());
+        const auto name = dryChannel->currentText();
+        const auto host = isdHost->text().trimmed();
+        const auto rs485 = selectedPort();
+        {
+            const std::lock_guard<std::mutex> guard(dataMutex);
+            activeCheck = route.check;
+            activeChannel = route.channel;
+            simulatedVoltagePoint.reset();
+        }
+        manualIsdBusy = true;
+        updateCaptureControls();
+        appendLog(QStringLiteral("%1: проверка M16 · разомкнуто → замкнуто → разомкнуто.").arg(name));
+        auto* watcher = new QFutureWatcher<ManualIsdResult>(&window);
+        QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, name] {
+            const auto result = watcher->result();
+            watcher->deleteLater();
+            manualIsdBusy = false;
+            if (!result.confirmed) invalidateIsdPreparation();
+            manualIsdArm->setChecked(false);
+            appendLog(QStringLiteral("%1 · %2").arg(name, result.message));
+            updateCaptureControls();
+        });
+        watcher->setFuture(QtConcurrent::run([this, route, host, rs485] {
+            try {
+                QLockFile lock(brpPowerLockPath());
+                lock.setStaleLockTime(0);
+                if (!lock.tryLock() || readPendingPowerOff())
+                    throw std::runtime_error("Стенд занят или требуется восстановление OFF");
+                verifyStimulusSupplyOff(discoverPowerPorts(loadStand(root), rs485), rs485);
+                tu::hardware::IsdRouter router({host.toStdString()});
+                const auto sample = [this] {
+                    beginFrameCapture();
+                    for (;;) {
+                        {
+                            const std::lock_guard<std::mutex> guard(dataMutex);
+                            if (groupCount == groupsPerSecond || groupGap || captureClock.elapsed() >= captureTimeoutMs) {
+                                reading = false;
+                                return groupCount == groupsPerSecond && !groupGap ? codes : CodeRange{};
+                            }
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                };
+                router.setSwitch(2, route.relay, false);
+                const auto openBefore = sample();
+                if (!openBefore.count || openBefore.fillCount)
+                    return ManualIsdResult{true, QStringLiteral("До замыкания нет целого окна M16 · OFF подтверждён")};
+                CodeRange closed;
+                std::exception_ptr failure;
+                try {
+                    router.setSwitch(2, route.relay, true);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                    closed = sample();
+                } catch (...) { failure = std::current_exception(); }
+                router.setSwitch(2, route.relay, false);
+                if (failure) std::rethrow_exception(failure);
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                const auto openAfter = sample();
+                const auto describe = [](const CodeRange& window) {
+                    if (!window.count || window.fillCount) return QStringLiteral("нет целого M16");
+                    return QStringLiteral("%1–%2 (%3 отсч.)").arg(window.minimum).arg(window.maximum).arg(window.count);
+                };
+                const auto equal = [](const CodeRange& window, unsigned expected) {
+                    return window.count && !window.fillCount && window.minimum == expected && window.maximum == expected;
+                };
+                return ManualIsdResult{true, QStringLiteral("%1 · M16 %2 → %3 → %4 · OFF подтверждён")
+                    .arg(equal(openBefore, 1) && equal(closed, 0) && equal(openAfter, 1)
+                            ? QStringLiteral("Норма") : QStringLiteral("Ожидаемый переход 1 → 0 → 1 не подтверждён"),
+                         describe(openBefore), describe(closed), describe(openAfter))};
+            } catch (const std::exception& error) {
+                return ManualIsdResult{false, QStringLiteral("Ошибка стенда: %1").arg(QString::fromUtf8(error.what()))};
+            }
+        }));
     }
 
     void updateManualHoldTargets()
@@ -2669,6 +2854,8 @@ struct BrpTuWindow::Impl {
         const auto& targets = check.hardwarePointTargets.empty() ? check.pointTargets : check.hardwarePointTargets;
         for (const auto value : targets)
             manualHoldTarget->addItem(QStringLiteral("%1 В").arg(value, 0, 'f', 2), value);
+        if (check.number == 5)
+            manualHoldTarget->addItem(QStringLiteral("2 В · одна диагностическая выборка"), 2.0);
     }
 
     void startManualHold()
@@ -2700,7 +2887,8 @@ struct BrpTuWindow::Impl {
         // The selected target is restricted to the configured diagnostic points.
         const auto target = manualHoldTarget->currentData().toDouble();
         const auto& targets = check.hardwarePointTargets.empty() ? check.pointTargets : check.hardwarePointTargets;
-        if (std::find(targets.begin(), targets.end(), target) == targets.end()) return;
+        const bool singleDiagnostic = check.number == 5 && target == 2.0;
+        if (!singleDiagnostic && std::find(targets.begin(), targets.end(), target) == targets.end()) return;
         YAML::Node profile;
         unsigned holdMs = 0;
         try {
@@ -2742,7 +2930,7 @@ struct BrpTuWindow::Impl {
         auto* watcher = new QFutureWatcher<DrivenAnalogResult>(&window);
         manualHoldWatcher = watcher;
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
-            [this, watcher, target, route, meterLocation] {
+            [this, watcher, target, route, meterLocation, singleDiagnostic] {
             const auto result = watcher->result();
             manualHoldWatcher = nullptr;
             watcher->deleteLater();
@@ -2757,12 +2945,23 @@ struct BrpTuWindow::Impl {
                     QStringLiteral("manual_hold"), route, meterLocation);
                 if (!path.isEmpty()) appendLog(QStringLiteral("Диагностическая выборка: %1").arg(path));
             }
-            const auto message = result.cleanupPending
+            const auto outcome = result.cleanupPending
                 ? QStringLiteral("Снятие воздействия НЕ подтверждено. Требуется восстановление OFF: %1").arg(result.error)
                 : result.cleanupConfirmed
-                    ? (result.error.isEmpty() ? QStringLiteral("Удержание завершено, OFF подтверждён.")
-                       : QStringLiteral("Ошибка удержания; OFF подтверждён: %1").arg(result.error))
+                    ? (result.error.isEmpty()
+                        ? (singleDiagnostic ? QStringLiteral("Выборка получена, OFF подтверждён.")
+                                            : QStringLiteral("Удержание завершено, OFF подтверждён."))
+                        : QStringLiteral("Диагностика завершилась с ошибкой, OFF подтверждён. %1").arg(result.error))
                     : QStringLiteral("Удержание не запущено или подготовка прервана: %1").arg(result.error);
+            QStringList measurements;
+            if (result.stimulus) measurements.append(QStringLiteral("АКИП %1 В · %2 А")
+                .arg(result.stimulus->measuredVoltageV, 0, 'f', 3).arg(result.stimulus->measuredCurrentA, 0, 'f', 3));
+            if (result.before) measurements.append(QStringLiteral("В7 %1 В").arg(*result.before, 0, 'f', 4));
+            if (result.codes.count && !result.codes.fillCount)
+                measurements.append(QStringLiteral("M16 %1–%2 · %3 отсч.")
+                    .arg(result.codes.minimum).arg(result.codes.maximum).arg(result.codes.count));
+            const auto message = measurements.isEmpty() ? outcome
+                : measurements.join(QStringLiteral(" · ")) + QLatin1Char('\n') + outcome;
             manualHoldStatus->setText(message);
             appendLog(message);
             if (result.cleanupPending) closeWhenStopped = false;
@@ -2780,7 +2979,7 @@ struct BrpTuWindow::Impl {
             appendLog(QStringLiteral("В7 измеряет источник. Напряжение на входе ЯГР этой записью не подтверждается."));
         updateCaptureControls();
         const auto windowV = check.targetWindowVolts;
-        watcher->setFuture(QtConcurrent::run([this, profile, host, rs485, route, target, windowV, holdMs] {
+        watcher->setFuture(QtConcurrent::run([this, profile, host, rs485, route, target, windowV, holdMs, singleDiagnostic] {
             try {
                 if (cancelManualHold.load()) return DrivenAnalogResult{};
                 const auto discovered = discoverPowerPorts(profile, rs485);
@@ -2803,7 +3002,7 @@ struct BrpTuWindow::Impl {
                         QMetaObject::invokeMethod(&window, [this, phase] {
                             if (manualHoldWatcher) manualHoldStatus->setText(manualHoldAddress + QStringLiteral(" · ") + phase);
                         }, Qt::QueuedConnection);
-                    }, holdMs);
+                    }, holdMs, singleDiagnostic);
             } catch (const std::exception& error) {
                 DrivenAnalogResult result;
                 result.error = QString::fromUtf8(error.what());
@@ -4114,6 +4313,11 @@ struct BrpTuWindow::Impl {
               *channelList = nullptr, *expectedState = nullptr;
     QLineEdit *isdHost = nullptr, *yasmCodes = nullptr, *m8Addresses = nullptr;
     QComboBox* manualIsdRoute = nullptr;
+    QComboBox* dryChannel = nullptr;
+    QPushButton* dryTest = nullptr;
+    struct DryRoute { std::size_t check; std::size_t channel; unsigned relay; };
+    std::vector<DryRoute> dryRoutes;
+    QList<QStringList> wiringRows;
     QCheckBox* manualIsdArm = nullptr;
     QPushButton *manualIsdProbeButton = nullptr, *manualIsdOffButton = nullptr,
                 *manualIsdPulseButton = nullptr;
