@@ -1254,6 +1254,12 @@ struct BrpTuWindow::Impl {
         checksLayout->setRowVisible(expectedState, false);
         checkForm = checksLayout;
         checksLayout->addRow(capture);
+        noiseButton = new QPushButton(QStringLiteral("Шум ЯГР · внешняя батарея"), checksBox);
+        noiseButton->setObjectName(QStringLiteral("brpBatteryNoise"));
+        noiseButton->setToolTip(QStringLiteral("Запустите монитор M16 с отключённой передачей счётчика RS-485."));
+        noiseButton->setEnabled(false);
+        checksLayout->addRow(noiseButton);
+        QObject::connect(noiseButton, &QPushButton::clicked, &window, [this] { showBatteryNoise(); });
         side->addWidget(checksBox);
 
         if (!simulation) {
@@ -2721,6 +2727,9 @@ struct BrpTuWindow::Impl {
         capture->setToolTip(!simulation && frameReady && !isdReady
             ? QStringLiteral("Перед измерениями подтвердите адресные OFF ИСД и ЦАП.")
             : QString());
+        if (noiseButton) noiseButton->setEnabled(currentStage < 0 && bridge && streamMode == 3
+            && manualFramesReady && !monitorCounterActive && !pointActive && !manualIsdBusy
+            && !meterBusy && !preparingIsd && !probing);
         if (prepare) {
             const bool free = !preparingIsd && !manualIsdBusy && !pointActive
                 && !probing && currentStage < 0;
@@ -2754,6 +2763,134 @@ struct BrpTuWindow::Impl {
         }
         updateScenario();
     }
+
+#if BRP_ENABLE_MANUAL_TESTS
+    void showBatteryNoise()
+    {
+        if (!noiseButton->isEnabled()) return;
+        QDialog dialog(&window);
+        dialog.setWindowTitle(QStringLiteral("Шум ЯГР · батарея 23 В"));
+        auto* layout = new QVBoxLayout(&dialog);
+        auto* channel = new QComboBox(&dialog);
+        auto* hint = new QLabel(&dialog);
+        hint->setWordWrap(true);
+        auto* background = new QPushButton(QStringLiteral("Снять фон · батарея отключена"), &dialog);
+        auto* supplied = new QPushButton(QStringLiteral("Измерить · батарея подключена"), &dialog);
+        auto* results = new QPlainTextEdit(&dialog);
+        channel->setObjectName(QStringLiteral("brpBatteryNoiseChannel"));
+        background->setObjectName(QStringLiteral("brpBatteryNoiseBackground"));
+        supplied->setObjectName(QStringLiteral("brpBatteryNoiseSupplied"));
+        results->setObjectName(QStringLiteral("brpBatteryNoiseResults"));
+        results->setReadOnly(true);
+        layout->addWidget(channel);
+        layout->addWidget(hint);
+        layout->addWidget(background);
+        layout->addWidget(supplied);
+        layout->addWidget(results);
+
+        struct NoiseChannel {
+            std::size_t check;
+            std::size_t input;
+            QString pins;
+        };
+        std::vector<NoiseChannel> channels;
+        for (const auto& [checkIndex, input] : tuAddressChannels) {
+            const auto& check = checks.at(checkIndex);
+            if (check.bits != 10) continue;
+            const auto title = QString::fromStdString(check.channelNames.empty()
+                ? check.title : check.channelNames.at(input));
+            const auto cell = check.cell == "ЯГР1" ? QStringLiteral("ЯГР‑3") : QStringLiteral("ЯГР‑4");
+            QString pins;
+            if (check.scale && check.scale->minVolts == 0 && check.scale->maxVolts == 40) {
+                // Номера относятся к X1 ячейки со стороны рассечки. ИСД в этой схеме отсутствует.
+                if (check.number == 3) pins = QStringLiteral("X1/38 (+), X1/17 (возврат)");
+                if (check.number == 4 || check.number == 5) pins = QStringLiteral("X1/41 (+), X1/20 (возврат)");
+            }
+            channels.push_back({checkIndex, input, pins});
+            channel->addItem(QStringLiteral("%1 · %2").arg(cell, title));
+        }
+        if (channels.empty()) return;
+
+        QTimer timer;
+        timer.setInterval(80);
+        const auto refreshButtons = [&] {
+            const auto& selected = channels.at(static_cast<std::size_t>(channel->currentIndex()));
+            const bool ready = !timer.isActive() && bridge && bridge->isRunning()
+                && bridge->lastError().empty() && streamMode == 3 && !monitorCounterActive;
+            channel->setEnabled(!timer.isActive());
+            background->setEnabled(ready);
+            supplied->setEnabled(ready && !selected.pins.isEmpty());
+            hint->setText(selected.pins.isEmpty()
+                ? QStringLiteral("Только наблюдение кодов. Батарею 23 В к этому входу не подключать.")
+                : QStringLiteral("Рассечка со стороны ЯГР: %1. Снимите фон, затем подключите батарею через "
+                                 "защищённую цепь, изолированную от ИСД и АКИП. Перед сменой пары отключите батарею.")
+                      .arg(selected.pins));
+        };
+        QObject::connect(channel, &QComboBox::currentIndexChanged, &dialog, refreshButtons);
+        bool batteryConnected = false;
+        const auto startCapture = [&](bool withBattery) {
+            refreshButtons();
+            const auto& selected = channels.at(static_cast<std::size_t>(channel->currentIndex()));
+            if (!background->isEnabled() || (withBattery && !supplied->isEnabled())) return;
+            batteryConnected = withBattery;
+            {
+                const std::lock_guard<std::mutex> lock(dataMutex);
+                activeCheck = selected.check;
+                activeChannel = selected.input;
+                simulatedVoltagePoint.reset();
+            }
+            ++pointId;
+            beginFrameCapture(true);
+            timer.start();
+            refreshButtons();
+        };
+        QObject::connect(background, &QPushButton::clicked, &dialog, [&] { startCapture(false); });
+        QObject::connect(supplied, &QPushButton::clicked, &dialog, [&] { startCapture(true); });
+        QObject::connect(&timer, &QTimer::timeout, &dialog, [&] {
+            const bool streamLost = !bridge || !bridge->isRunning() || !bridge->lastError().empty();
+            CodeRange sample;
+            {
+                const std::lock_guard<std::mutex> lock(dataMutex);
+                if (!streamLost && !groupGap && groupCount < groupsPerSecond
+                    && captureClock.elapsed() < captureTimeoutMs) return;
+                reading = false;
+                if (!streamLost && !groupGap && groupCount == groupsPerSecond)
+                    sample = std::move(codes);
+            }
+            timer.stop();
+            const auto& selected = channels.at(static_cast<std::size_t>(channel->currentIndex()));
+            const auto& check = checks.at(selected.check);
+            QString summary = channel->currentText() + (batteryConnected
+                ? QStringLiteral(" · батарея 23 В (номинал)") : QStringLiteral(" · фон"));
+            const auto stats = sample.statistics();
+            if (!stats || sample.fillCount) {
+                results->appendPlainText(summary + QStringLiteral(" · нет полного окна M16 без пропусков или заполнения."));
+            } else {
+                summary += QStringLiteral(" · %1 отсч. · мин.–макс. %2–%3 · среднее %4 · СКО %5 · размах %6 код.")
+                    .arg(sample.count).arg(sample.minimum).arg(sample.maximum).arg(stats->mean, 0, 'f', 2)
+                    .arg(stats->standardDeviation, 0, 'f', 2).arg(sample.maximum - sample.minimum);
+                if (!selected.pins.isEmpty()) {
+                    const auto millivolts = (check.scale->volts(1) - check.scale->volts(0)) * 1000;
+                    summary += QStringLiteral(" · СКО %1 мВ").arg(stats->standardDeviation * millivolts, 0, 'f', 1);
+                }
+                results->appendPlainText(summary);
+                appendLog(summary);
+                const auto file = saveAnalogDiagnostic(sample, check, selected.input, {}, {}, {},
+                    batteryConnected ? std::optional<double>(23.0) : std::nullopt, false,
+                    batteryConnected ? QStringLiteral("battery_noise_23V") : QStringLiteral("battery_noise_background"));
+                if (!file.isEmpty()) results->appendPlainText(file);
+            }
+            refreshButtons();
+        });
+        refreshButtons();
+        dialog.resize(750, 360);
+        dialog.exec();
+        if (timer.isActive()) {
+            const std::lock_guard<std::mutex> lock(dataMutex);
+            reading = false;
+        }
+    }
+#endif
 
     void loadYagrWiring()
     {
@@ -3943,11 +4080,11 @@ struct BrpTuWindow::Impl {
         setProgress(QStringLiteral("Собираются свежие адресные отсчёты M16 за несколько циклов."));
     }
 
-    void beginFrameCapture()
+    void beginFrameCapture(bool forceRaw = false)
     {
         std::lock_guard<std::mutex> lock(dataMutex);
         codes = {};
-        codes.collectRaw = BRP_ENABLE_MANUAL_TESTS && checks.at(activeCheck).scale.has_value();
+        codes.collectRaw = BRP_ENABLE_MANUAL_TESTS && (forceRaw || checks.at(activeCheck).scale.has_value());
         captureStartedUtc = QDateTime::currentDateTimeUtc();
         minimumTrace.clear();
         maximumTrace.clear();
@@ -4049,7 +4186,8 @@ struct BrpTuWindow::Impl {
                     << "\n# akip_output=" << (stimulus->outputEnabled ? "ON" : "OFF");
             if (const auto stats = sample.statistics())
                 out << "\n# mean=" << stats->mean << "\n# median=" << stats->median
-                    << "\n# p95=" << stats->p95 << "\n# p99=" << stats->p99;
+                    << "\n# p95=" << stats->p95 << "\n# p99=" << stats->p99
+                    << "\n# stddev_codes=" << stats->standardDeviation;
             out << "\nindex,group,cycle,word_index,group_elapsed_ns,payload,code,fill\n";
             std::size_t index = 0;
             for (const auto& raw : sample.raw)
@@ -4470,6 +4608,7 @@ struct BrpTuWindow::Impl {
     std::vector<uint16_t> yasmFixture;
     bool observeCounter = false;
     bool monitorCounterActive = false;
+    QPushButton* noiseButton = nullptr;
     bool interfaceForScenario = false;
     int streamMode = 0;
     std::chrono::steady_clock::time_point monitorCounterUpdatedAt{};

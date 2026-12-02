@@ -152,6 +152,7 @@ struct CodeStatistics {
     double median;
     unsigned p95;
     unsigned p99;
+    double standardDeviation; // СКО всех кодов окна относительно их среднего.
 };
 
 struct CodeRange {

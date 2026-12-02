@@ -382,9 +382,15 @@ std::optional<CodeStatistics> CodeRange::statistics() const
         return values.at((p * values.size() + 99) / 100 - 1);
     };
     const auto n = values.size();
-    return CodeStatistics{std::accumulate(values.begin(), values.end(), 0.0) / n,
+    const double mean = std::accumulate(values.begin(), values.end(), 0.0) / n;
+    double squaredDeviation = 0;
+    for (const auto value : values) {
+        const double deviation = value - mean;
+        squaredDeviation += deviation * deviation;
+    }
+    return CodeStatistics{mean,
         (static_cast<double>(values[(n - 1) / 2]) + values[n / 2]) / 2.0,
-        percentile(95), percentile(99)};
+        percentile(95), percentile(99), std::sqrt(squaredDeviation / n)};
 }
 
 std::optional<int> M16PresenceWindow::observe(int group, int cycle, std::size_t wordCount)

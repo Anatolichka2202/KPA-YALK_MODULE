@@ -470,6 +470,27 @@ void testWindow()
     require(eptm >= 0, "Eptm missing from monitor trend selector");
     require(waitUntil([&] { return status->text().contains(QStringLiteral("Ептм ·"))
         && !status->text().contains(QStringLiteral("нет отсчёта")); }), "M16 columns did not receive data");
+    auto* noise = window.findChild<QPushButton*>("brpBatteryNoise");
+    require(noise && noise->isEnabled(), "passive M16 did not enable noise capture");
+    bool noiseVerified = false;
+    QTimer::singleShot(0, &window, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto* inputs = dialog->findChild<QComboBox*>("brpBatteryNoiseChannel");
+        auto* background = dialog->findChild<QPushButton*>("brpBatteryNoiseBackground");
+        auto* supplied = dialog->findChild<QPushButton*>("brpBatteryNoiseSupplied");
+        auto* result = dialog->findChild<QPlainTextEdit*>("brpBatteryNoiseResults");
+        if (inputs && background && supplied && result && inputs->count() == 10 && !supplied->isEnabled()) {
+            inputs->setCurrentIndex(inputs->findText(QStringLiteral("ББ СУ"), Qt::MatchContains));
+            if (supplied->isEnabled()) {
+                background->click();
+                noiseVerified = waitUntil([&] { return result->toPlainText().contains(QStringLiteral("СКО")); });
+            }
+        }
+        dialog->reject();
+    });
+    noise->click();
+    require(noiseVerified, "battery wizard did not distinguish safe input and capture background noise");
     const QPointF slot(52 + (eptm + 0.5) * (barsPlot->width() - 66) / trendChannel->count(), 64);
     QMouseEvent click(QEvent::MouseButtonPress, slot, barsPlot->mapToGlobal(slot.toPoint()),
                       Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);

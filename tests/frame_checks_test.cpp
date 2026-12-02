@@ -217,8 +217,12 @@ int main(int argc, char** argv)
                 "wrong code range or count");
         const auto stats = codes.statistics();
         require(codes.raw.size() == codes.count && stats && stats->mean == 512
-            && stats->median == 512 && stats->p95 == 512 && stats->p99 == 512,
+            && stats->median == 512 && stats->p95 == 512 && stats->p99 == 512 && stats->standardDeviation == 0,
             "diagnostic raw samples or statistics are incorrect");
+        auto mixed = codes;
+        for (std::size_t i = 0; i < mixed.raw.size(); ++i)
+            mixed.raw[i].code = i % 2 == 0 ? 510 : 514;
+        require(mixed.statistics()->standardDeviation == 2, "incorrect noise deviation");
         CodeRange combined;
         combined.collectRaw = true;
         combined.merge(codes);
