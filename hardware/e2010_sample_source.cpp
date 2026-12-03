@@ -1,5 +1,6 @@
 #include "e2010_sample_source.h"
 
+#include <chrono>
 #include <stdexcept>
 #include <utility>
 
@@ -39,6 +40,8 @@ E2010SampleSource::E2010SampleSource(std::map<std::string, std::string> configur
     channel_ = integerValue(configuration_, "channel", 0);
     sampleRateKHz_ = doubleValue(configuration_, "sample_rate_khz", 10000.0);
     bufferWords_ = sizeValue(configuration_, "buffer_words", 1024u * 1024u);
+    fifoPollMs_ = integerValue(configuration_, "fifo_poll_ms", 0);
+    if (fifoPollMs_ < 0) throw std::invalid_argument("E2010 fifo_poll_ms must be non-negative");
 
     if (slot_ < 0) throw std::invalid_argument("E2010 slot must be non-negative");
     if (channel_ < 0 || channel_ >= 4) {
@@ -338,6 +341,8 @@ void E2010SampleSource::close() noexcept
 void E2010SampleSource::readerLoop()
 {
     std::size_t index = 0;
+    using Clock = std::chrono::steady_clock;
+    auto nextStateCheck = Clock::now();
 
     try {
         while (!stopRequested_.load()) {
@@ -383,6 +388,20 @@ void E2010SampleSource::readerLoop()
             }
             // Порядок доставки совпадает с порядком постановки запросов.
             index = (index + 1) % requestCount_;
+            // Не выполняем запрос состояния из второго потока и не задерживаем
+            // повторную постановку ReadData. Опционально, для A/B на стенде.
+            if (fifoPollMs_ > 0 && Clock::now() >= nextStateCheck) {
+                DATA_STATE_E2010 state{};
+                if (!module_->GET_DATA_STATE(&state)) {
+                    notifyError("E2010: GET_DATA_STATE failed");
+                    break;
+                }
+                if (state.BufferOverrun & (1u << BUFFER_OVERRUN_E2010)) {
+                    notifyError("E2010: ADC buffer overrun");
+                    break;
+                }
+                nextStateCheck = Clock::now() + std::chrono::milliseconds(fifoPollMs_);
+            }
             if (samplesCallback_) samplesCallback_(std::move(samples));
         }
     } catch (const std::exception& error) {

@@ -3404,8 +3404,9 @@ struct BrpTuWindow::Impl {
 
 #endif
 
-    void startInterface()
+    void startInterface(bool recoveringCounter = false)
     {
+        if (!recoveringCounter) counterRecoveryAttempts = 0;
         try {
             interfaceForScenario = currentStage >= 0;
             streamMode = interfaceForScenario ? formalInterfaceMode() : selectedMode();
@@ -3457,6 +3458,10 @@ struct BrpTuWindow::Impl {
                     throw std::runtime_error("Неверная схема профиля E20-10");
                 if (monitor) sampleRate = config["e2010"]["sample_rate_khz"].as<double>() * 1000;
                 auto adcConfig = config["e2010"].as<std::map<std::string, std::string>>();
+                // Диагностика FIFO включена только в сеансах с активным счётчиком,
+                // если профиль явно не задаёт иной интервал (0 отключает опрос).
+                if (sendCounter && adcConfig.find("fifo_poll_ms") == adcConfig.end())
+                    adcConfig["fifo_poll_ms"] = "500";
                 if (currentStage < 0 && adcChannel && adcChannel->currentIndex() >= 0)
                     adcConfig["channel"] = std::to_string(adcChannel->currentData().toInt());
                 source = createE2010SampleSource(adcConfig);
@@ -3854,6 +3859,36 @@ struct BrpTuWindow::Impl {
         if (currentStage > 0) page->setSeries(saw);
     }
 
+    // Ограниченное восстановление: начальная проверка интерфейса, до любых
+    // воздействий на ЯГР. Не трогаем управляемое основное питание.
+    bool recoverCounterCapture(const std::string& sourceError)
+    {
+        const bool recoverable = sourceError == "E2010: ADC buffer overrun"
+            || sourceError == "E2010: data wait timeout"
+            || sourceError == "E2010: incomplete or invalid ADC read";
+        const bool formal = currentStage == 0 && streamMode == 0
+            && runPowerProfile && runPowerProfile->external && !gatePassed;
+        const bool manual = currentStage < 0 && (streamMode == 0 || (streamMode == 3 && monitorCounterActive));
+        if (!recoverable || simulation || counterRecoveryAttempts != 0 || stoppingStream
+            || poweredDevice || simulatedPowerActive || analogWatcher || manualHoldWatcher
+            || bbPrBusy || powerWatcher || preparingIsd || probing || pointActive || reading
+            || pendingDecision || (!formal && !manual))
+            return false;
+
+        const auto message = QStringLiteral("Сбой захвата: %1. Сброс E20-10 и повтор двух периодов счётчика.")
+            .arg(QString::fromStdString(sourceError));
+        if (formal && !recordStageEvent("ADC_CAPTURE_RESTART", message)) return true;
+        ++counterRecoveryAttempts;
+        restartCounterAfterStop = true;
+        appendLog(message);
+        if (formal) setProgress(message);
+        if (status) status->setText(message);
+        // Старый bridge остановит источник, отбросит очередь и дождётся
+        // завершения декодера. Следующий startInterface создаст новый тракт.
+        shutdown();
+        return true;
+    }
+
     void update()
     {
         if (counterTxWorker) {
@@ -3876,6 +3911,7 @@ struct BrpTuWindow::Impl {
                 cancelManualHold.store(true);
         }
         if (!sourceError.empty() || !bridge->isRunning()) {
+            if (recoverCounterCapture(sourceError)) return;
             endSession(QStringLiteral("Ошибка потока Орбита: %1").arg(QString::fromStdString(sourceError)));
             return;
         }
@@ -4644,6 +4680,13 @@ struct BrpTuWindow::Impl {
                     if (stopWatcher == watcher) stopWatcher = nullptr;
                     stoppingStream = false;
                     watcher->deleteLater();
+                    const bool restart = std::exchange(restartCounterAfterStop, false);
+                    if (restart && !closeWhenStopped && powerError.isEmpty() && !finalizeAfterStop) {
+                        if (currentStage == 0) powerMonitor.start(1000);
+                        appendLog(QStringLiteral("RS-485: новый сеанс захвата, предыдущая выборка отброшена."));
+                        startInterface(true);
+                        return;
+                    }
                     if (start) start->setEnabled(true);
                     if (stop) stop->setEnabled(false);
                     if (status) status->setText(!powerError.isEmpty()
@@ -4703,6 +4746,7 @@ struct BrpTuWindow::Impl {
     void endSession(const QString& message, RunVerdict result = RunVerdict::Error,
                     bool stageAlreadyRecorded = false)
     {
+        restartCounterAfterStop = false;
         if (manualHoldWatcher) {
             manualHoldStopStream = true;
             cancelManualHold.store(true);
@@ -4887,6 +4931,8 @@ struct BrpTuWindow::Impl {
     std::optional<tu::hardware::AkipConfig> unconfirmedPowerDevice;
     std::unique_ptr<QLockFile> standPowerLock;
     bool stoppingStream = false;
+    bool restartCounterAfterStop = false;
+    unsigned counterRecoveryAttempts = 0;
     bool closeWhenStopped = false;
     bool finalizeAfterStop = false;
     std::mutex dataMutex;

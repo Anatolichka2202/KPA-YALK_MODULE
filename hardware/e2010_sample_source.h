@@ -72,6 +72,7 @@ private:
     int channel_ = 0;
     double sampleRateKHz_ = 10000.0;
     std::size_t bufferWords_ = 1024u * 1024u;
+    int fifoPollMs_ = 0; // 0: прежний режим без управляющих запросов в процессе сбора.
 
     std::atomic_bool open_{false};
     std::atomic_bool running_{false};
