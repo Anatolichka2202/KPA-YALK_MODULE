@@ -261,6 +261,15 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     methodLabel->setBuddy(voltageMethod_);
     serialLayout->addWidget(methodLabel);
     serialLayout->addWidget(voltageMethod_);
+    auto* scopeLabel = new QLabel(QStringLiteral("Объём инженерного прогона"), serialCard);
+    testScope_ = new QComboBox(serialCard);
+    testScope_->setObjectName(QStringLiteral("brpTestScope"));
+    testScope_->addItem(QStringLiteral("Весь БРП"), 0);
+    testScope_->addItem(QStringLiteral("ЯГР-3 + общие проверки"), 3);
+    testScope_->addItem(QStringLiteral("ЯГР-4 + общие проверки"), 4);
+    scopeLabel->setBuddy(testScope_);
+    serialLayout->addWidget(scopeLabel);
+    serialLayout->addWidget(testScope_);
 #endif
     serialCard->setStyleSheet(QStringLiteral(
         "#tuSerialEntry QPushButton#primary:disabled{background:#0e1e2c;color:#8ea6b7;border-color:#264257;}"
@@ -689,7 +698,10 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
         if (step.verdict != tu::RunVerdict::Ok && step.verdict != tu::RunVerdict::NotRun) appendCause(step.message);
     for (const auto& event : result.events)
         if (event.nodeId == "akip" && event.verdict == tu::RunVerdict::Error) appendCause(event.message);
-    completionCause_->setText(cause.isEmpty() ? finalVerdict_ : finalVerdict_ + QLatin1Char('\n') + cause);
+    auto completion = cause.isEmpty() ? finalVerdict_ : finalVerdict_ + QLatin1Char('\n') + cause;
+    if (result.scenarioId.find(".yagr") != std::string::npos)
+        completion.prepend(QString::fromStdString(result.scenarioTitle) + QLatin1Char('\n'));
+    completionCause_->setText(completion);
     populateReportRows(result);
     const bool successful = result.verdict == tu::RunVerdict::Ok;
     operatorControls_->setVisible(successful);
@@ -712,9 +724,12 @@ void TuFlowWidget::showOperatorEntry()
 void TuFlowWidget::showReport()
 {
     reportDate_->setText(QDateTime::currentDateTime().toString(QStringLiteral("dd.MM.yyyy HH:mm")));
-    reportSerial_->setText(result_.scenarioId == "brp.m16.sim"
+    auto serial = result_.scenarioId.rfind("brp.m16.sim", 0) == 0
         ? QStringLiteral("БРП: SN %1 · имитация").arg(activeSerial_)
-        : QStringLiteral("БРП: SN %1").arg(activeSerial_));
+        : QStringLiteral("БРП: SN %1").arg(activeSerial_);
+    if (result_.scenarioId.find(".yagr") != std::string::npos)
+        serial += QStringLiteral(" · ") + QString::fromStdString(result_.scenarioTitle);
+    reportSerial_->setText(serial);
     reportOperator_->setText(QStringLiteral("Оператор: %1").arg(activeOperator_));
     reportVerdict_->setText(finalVerdict_);
     auto* verdictCard = reportVerdict_->parentWidget();
@@ -744,11 +759,13 @@ void TuFlowWidget::populateReportRows(const tu::ScenarioRunResult& result)
         reportTable_->insertRow(row);
         auto* requirement = new QTableWidgetItem(step.tuRequirement.empty() ? QString::fromStdString(step.title) : QStringLiteral("ТУ %1 — %2")
             .arg(QString::fromStdString(step.tuRequirement), QString::fromStdString(step.title)));
+        const bool workingOnly = verdict == tu::RunVerdict::Ok && tu::usedWorkingTolerance(step);
         auto* status = new QTableWidgetItem(step.forcedOk ? QStringLiteral("НОРМА · ПРИНУД.")
-            : step.operatorSkipped ? QStringLiteral("ПРОПУЩЕНО") : verdictText(verdict));
+            : step.operatorSkipped ? QStringLiteral("ПРОПУЩЕНО") : workingOnly
+                ? QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ") : verdictText(verdict));
         requirement->setToolTip(QString::fromStdString(step.message).toHtmlEscaped());
         status->setTextAlignment(Qt::AlignCenter);
-        status->setForeground(verdictColor(verdict));
+        status->setForeground(workingOnly ? QColor(QStringLiteral("#ff9d42")) : verdictColor(verdict));
         QFont statusFont = status->font();
         statusFont.setBold(true);
         status->setFont(statusFont);
@@ -772,6 +789,15 @@ void TuFlowWidget::setRs485Selection(bool visible, const QString& defaultPort)
 bool TuFlowWidget::voltageAverageEnabled() const
 {
     return !voltageMethod_ || voltageMethod_->currentData().toBool();
+}
+
+int TuFlowWidget::testScope() const
+{
+#if BRP_ENABLE_MANUAL_TESTS
+    return testScope_->currentData().toInt();
+#else
+    return 0;
+#endif
 }
 
 QString TuFlowWidget::rs485Port() const

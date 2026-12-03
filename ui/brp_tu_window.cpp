@@ -2095,6 +2095,11 @@ struct BrpTuWindow::Impl {
         run.objectSerial = serialNumber.toStdString();
         run.scenarioId = simulation ? "brp.m16.sim" : "brp.m16";
         run.scenarioTitle = simulation ? "Имитация · кадровые проверки" : "Кадровые проверки";
+        const int scope = page->flow()->testScope();
+        if (scope != 0) {
+            run.scenarioId += ".yagr" + std::to_string(scope);
+            run.scenarioTitle += " · ЯГР-" + std::to_string(scope) + " (частичный инженерный прогон, не полный ТУ)";
+        }
         run.startedAt = std::chrono::system_clock::now();
         run.runId = (QStringLiteral("BRP_") + (simulation ? QStringLiteral("SIM_") : QString())
             + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz_"))
@@ -2114,9 +2119,12 @@ struct BrpTuWindow::Impl {
             if (check.cell == "ЯГР2") return "ЯГР‑4";
             return check.cell;
         };
+        const auto inScope = [&](const FrameCheck& check) {
+            return scope == 0 || equipmentGroup(check) == "ЯГР-" + std::to_string(scope);
+        };
         std::vector<std::size_t> voltageOrder;
         for (std::size_t index = 0; index < checks.size(); ++index) {
-            if (!checks[index].voltagePointRequirement.empty()) voltageOrder.push_back(index);
+            if (inScope(checks[index]) && !checks[index].voltagePointRequirement.empty()) voltageOrder.push_back(index);
         }
         // Сначала проходим автоматические точки с подтверждённой характеристикой,
         // затем диагностические замеры, для которых ещё нет критерия приёмки.
@@ -2124,6 +2132,10 @@ struct BrpTuWindow::Impl {
             [this](std::size_t index) {
                 return usesAutomaticVoltage(index) && !checks[index].unverifiedConversion;
             });
+        // Сначала полностью ЯГР-3, затем ЯГР-4. Внутри ячейки сохраняем порядок выше.
+        std::stable_partition(voltageOrder.begin(), voltageOrder.end(), [&](std::size_t index) {
+            return equipmentGroup(checks[index]) == "ЯГР-3";
+        });
         for (const auto index : voltageOrder) {
             const auto& check = checks[index];
             const auto& targets = !simulation && !check.hardwarePointTargets.empty()
@@ -2154,7 +2166,7 @@ struct BrpTuWindow::Impl {
         // Оператор готовит вход, затем программа захватывает свежие группы M16.
         for (std::size_t index = 0; index < checks.size(); ++index) {
             const auto& check = checks[index];
-            if (check.bits != 1) continue;
+            if (check.bits != 1 || !inScope(check)) continue;
             for (std::size_t channel = 0; channel < check.addresses.size(); ++channel) {
                 const auto& name = check.channelNames.empty() ? check.title : check.channelNames[channel];
                 for (int state = 0; state <= 1; ++state) {
@@ -2351,7 +2363,8 @@ struct BrpTuWindow::Impl {
         page->setRetryAvailable(false);
         if (currentStage == 2) {
             page->setStage(2, QString::fromStdString(run.steps[2].title),
-                QStringLiteral("Контроль адресов M16"), QStringLiteral("код"));
+                QStringLiteral("Общий план · контроль адресов M16"), QStringLiteral("код"),
+                streamMode == 0 ? QStringLiteral("RS-485 / ЯФК") : QStringLiteral("ЯСМ"));
             beginCoverage();
             return;
         }
@@ -2457,6 +2470,14 @@ struct BrpTuWindow::Impl {
     void advanceStage()
     {
         ++currentStage;
+        if (currentStage == 3) {
+            // Пила нужна на всех общих этапах, но не при воздействии на входы ЯГР.
+            send.stop();
+            if (serial.isOpen()) serial.close();
+            std::lock_guard<std::mutex> lock(dataMutex);
+            commonOverviewActive = false;
+            observeCounter = false;
+        }
         forcedOkActive = false;
         pendingDecision = false;
         page->setRetryAvailable(false);
@@ -2465,21 +2486,20 @@ struct BrpTuWindow::Impl {
             endSession(QStringLiteral("Сбор кадров завершён."));
             finishScenario();
         } else if (currentStage == 1) {
-            page->setStage(currentStage, QStringLiteral("Подготовка стенда"), {});
+            page->setStage(currentStage, QStringLiteral("Подготовка стенда · ИСД OFF"),
+                QStringLiteral("Общий план · телеметрия во время сброса ИСД"), QStringLiteral("код"),
+                streamMode == 0 ? QStringLiteral("RS-485 / ЯФК") : QStringLiteral("ЯСМ"));
             const auto detail = QStringLiteral("Сброс ИСД. Ожидание подтверждений OFF реле и ЦАП.");
             if (!recordStageEvent("ISD_PREPARE", detail)) return;
             setProgress(detail);
             if (simulation)
                 completeStage(RunVerdict::Ok, QStringLiteral("Имитация подготовки ИСД."));
-            else if (preparedIsdHost == scenarioIsdHost) {
-                isdReady = true;
-                completeStage(RunVerdict::Ok,
-                    QStringLiteral("Использована подтверждённая подготовка ИСД текущего сеанса."));
-            } else
+            else
                 startIsdPreparation();
         } else if (currentStage == 2) {
             page->setStage(2, QString::fromStdString(run.steps[2].title),
-                QStringLiteral("Контроль адресов M16"), QStringLiteral("код"));
+                QStringLiteral("Общий план · контроль адресов M16"), QStringLiteral("код"),
+                streamMode == 0 ? QStringLiteral("RS-485 / ЯФК") : QStringLiteral("ЯСМ"));
             beginCoverage();
         } else {
             enterMeasurementStage();
@@ -3424,6 +3444,13 @@ struct BrpTuWindow::Impl {
             // Состояние обнуляется до подключения callback. Перед любым следующим
             // запуском shutdown ждёт завершения потока, который изменяет эти поля.
             counter = {};
+            commonOverviewActive = interfaceForScenario;
+            commonLatest.assign(tuAddressChannels.size(), {});
+            commonCounterTrace.clear();
+            commonLastGroup = {};
+            commonGroups = commonGaps = 0;
+            commonOrdinal = -1;
+            commonGroup = commonCycle = 0;
             monitorCounterUpdatedAt = {};
             {
                 std::lock_guard<std::mutex> lock(trendMutex);
@@ -3597,7 +3624,30 @@ struct BrpTuWindow::Impl {
         if (observeCounter) {
             const auto count = counter.decodedValues();
             counter.consume(words, group, cycle);
-            if (count != counter.decodedValues()) monitorCounterUpdatedAt = std::chrono::steady_clock::now();
+            if (count != counter.decodedValues()) {
+                monitorCounterUpdatedAt = std::chrono::steady_clock::now();
+                if (commonOverviewActive) {
+                    const auto recent = counter.recent();
+                    const auto added = std::min<std::size_t>(recent.size(), counter.decodedValues() - count);
+                    commonCounterTrace.insert(commonCounterTrace.end(), recent.end() - added, recent.end());
+                    while (commonCounterTrace.size() > 2049) commonCounterTrace.pop_front();
+                }
+            }
+        }
+        if (commonOverviewActive && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4
+            && words.size() == groupWords) {
+            const int ordinal = (cycle - 1) * 32 + group - 1;
+            if (commonOrdinal >= 0 && ordinal != (commonOrdinal + 1) % groupsPerSecond) ++commonGaps;
+            commonOrdinal = ordinal;
+            commonGroup = group;
+            commonCycle = cycle;
+            ++commonGroups;
+            commonLastGroup = std::chrono::steady_clock::now();
+            for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
+                const auto [check, channel] = tuAddressChannels[i];
+                commonLatest[i] = {};
+                commonLatest[i].consume(words, checks[check], channel);
+            }
         }
         if (!monitorAnalog.isEmpty() && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4
             && words.size() == groupWords) {
@@ -3705,6 +3755,80 @@ struct BrpTuWindow::Impl {
         detailTrend->setVisible(visible);
     }
 
+    void updateCommonOverview()
+    {
+        if (!interfaceForScenario || currentStage < 0 || currentStage > 2) return;
+        QVector<double> saw;
+        QStringList cells;
+        QString summary;
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(dataMutex);
+            const bool fresh = commonLastGroup != std::chrono::steady_clock::time_point{}
+                && now - commonLastGroup < std::chrono::seconds(1);
+            const bool counterFresh = monitorCounterUpdatedAt != std::chrono::steady_clock::time_point{}
+                && now - monitorCounterUpdatedAt < std::chrono::seconds(1);
+            if (streamMode == 1 && yasm) {
+                const auto trace = yasm->trace();
+                if (fresh) saw = QVector<double>(trace.begin(), trace.end());
+            } else if (counterFresh) saw = QVector<double>(commonCounterTrace.begin(), commonCounterTrace.end());
+            summary = QStringLiteral("<b>M16: %1</b> · цикл %2/4 · группа %3/32 · принято %4 · разрывов %5 · интерфейс: %6")
+                .arg(fresh ? QStringLiteral("свежие группы") : QStringLiteral("нет свежих данных"))
+                .arg(commonCycle).arg(commonGroup).arg(commonGroups).arg(commonGaps)
+                .arg(streamMode == 1
+                    ? (gatePassed ? QStringLiteral("ЯСМ: последовательность подтверждена") : QStringLiteral("ЯСМ: ожидание"))
+                    : gatePassed ? (counterFresh ? QStringLiteral("RS-485: два периода подтверждены, поток активен")
+                        : QStringLiteral("RS-485: два периода подтверждены; новых кодов нет"))
+                        : QStringLiteral("RS-485: ожидание двух периодов"));
+            if (currentStage == 2) {
+                const auto present = std::count_if(coverage.begin(), coverage.end(), [](const auto& point) {
+                    return presentInBothWindows(point.samples);
+                });
+                summary += QStringLiteral("<br>Наличие адресов: %1/%2 · групп %3/%4 · пропусков %5 · разрывов %6")
+                    .arg(static_cast<qulonglong>(present)).arg(static_cast<qulonglong>(coverage.size()))
+                    .arg(coverageWindow.received()).arg(M16PresenceWindow::target)
+                    .arg(coverageWindow.missing()).arg(coverageWindow.interruptions());
+                if (coverageWindow.complete()) {
+                    const bool ok = coverageWindow.healthy() && fresh && !coverage.empty()
+                        && static_cast<std::size_t>(present) == coverage.size();
+                    summary += ok ? QStringLiteral(" · <b style='color:#65dba1'>НОРМА: все адреса присутствуют</b>")
+                        : QStringLiteral(" · <b style='color:#ef7474'>Контроль не подтверждён</b>");
+                }
+            }
+            for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
+                const auto [index, channel] = tuAddressChannels[i];
+                const auto& check = checks[index];
+                const auto& range = commonLatest[i];
+                const auto name = QString::fromStdString(check.channelNames.empty() ? check.title : check.channelNames[channel]);
+                QString value = QStringLiteral("—");
+                if (fresh && range.count > range.fillCount) {
+                    value = range.fillCount ? QStringLiteral("есть заполнение")
+                        : range.minimum == range.maximum ? QString::number(range.minimum)
+                        : QStringLiteral("%1–%2").arg(range.minimum).arg(range.maximum);
+                } else if (fresh && range.count) value = QStringLiteral("заполнение");
+                QString presence;
+                if (currentStage == 2 && i < coverage.size()) {
+                    const auto& windows = coverage[i].samples;
+                    const int present = int(windows[0].count > windows[0].fillCount) + int(windows[1].count > windows[1].fillCount);
+                    presence = present == 2
+                        ? QStringLiteral(" · <span style='color:#65dba1'>2/2 окон</span>")
+                        : QStringLiteral(" · %1/2 окон").arg(present);
+                }
+                cells.append(QStringLiteral("<td><b>%1</b> · %2%3</td>")
+                    .arg(name.toHtmlEscaped(), value.toHtmlEscaped(), presence));
+            }
+        }
+        QString html = summary + QStringLiteral("<table width='100%' cellspacing='4'>");
+        for (int i = 0; i < cells.size(); ++i) {
+            if (i % 3 == 0) html += QStringLiteral("<tr>");
+            html += cells[i];
+            if (i % 3 == 2 || i + 1 == cells.size()) html += QStringLiteral("</tr>");
+        }
+        page->setCommonOverview(html + QStringLiteral("</table>"));
+        // На первом этапе сохраняется полный график критерия двух периодов.
+        if (currentStage > 0) page->setSeries(saw);
+    }
+
     void update()
     {
         const auto sourceError = bridge->lastError();
@@ -3732,6 +3856,8 @@ struct BrpTuWindow::Impl {
                                   : QStringLiteral("Бортовое время · ожидание маркера M16");
         if (interfaceForScenario) page->setBoardTime(boardText);
         else if (manualBoardTime && manualBoardTime->text() != boardText) manualBoardTime->setText(boardText);
+
+        updateCommonOverview();
 
         if (analogWatcher) {
             QVector<double> minimum, maximum;
@@ -3909,8 +4035,13 @@ struct BrpTuWindow::Impl {
             {
                 std::lock_guard<std::mutex> lock(dataMutex);
                 received = coverageWindow.received();
-                finished = coverageWindow.complete() || coverageClock.elapsed() >= 5500;
-                sufficient = coverageWindow.healthy();
+                // На реальном стенде оставляем общий план видимым не менее 4 с.
+                // Критерий двух окон не изменяется, за дополнительное время следим за свежестью.
+                finished = (coverageWindow.complete() && (simulation || coverageClock.elapsed() >= 4000))
+                    || coverageClock.elapsed() >= 5500;
+                sufficient = coverageWindow.healthy() && (simulation ||
+                    (commonLastGroup != std::chrono::steady_clock::time_point{}
+                    && std::chrono::steady_clock::now() - commonLastGroup < std::chrono::seconds(1)));
                 missing = coverageWindow.missing();
                 interruptions = coverageWindow.interruptions();
                 if (finished) {
@@ -3960,8 +4091,11 @@ struct BrpTuWindow::Impl {
             if (currentStage == 0) page->setSeries(series);
             if (!yasmMode && graph) graph->setSeries(series);
             if (gatePassed) {
-                send.stop();
-                if (serial.isOpen()) serial.close();
+                // В формальном прогоне сохраняем передачу пилы до конца общих проверок.
+                if (!interfaceForScenario || yasmMode) {
+                    send.stop();
+                    if (serial.isOpen()) serial.close();
+                }
                 const auto result = yasmMode
                     ? QStringLiteral("ЯСМ: ожидаемая последовательность получена в кадре.")
                     : QStringLiteral("RS-485: получены два непрерывных периода счётчика.");
@@ -4324,6 +4458,8 @@ struct BrpTuWindow::Impl {
                 ? QStringLiteral("среднее по 16") : QStringLiteral("мгновенные отсчёты"));
         showVoltageComparison(check, codes, referenceBefore, result.volts, compared);
         auto verdict = RunVerdict::Incomplete;
+        const double workingLimit = (scale.maxVolts - scale.minVolts) * 0.015;
+        bool workingOnly = false;
         const auto target = currentStage >= 3 ? pointTargets.at(currentStage - 3) : std::nullopt;
         if (!simulation && target && *target == 0.0)
             detail += QStringLiteral(" Нулевой замер не подтверждает подключение кабеля.");
@@ -4360,10 +4496,12 @@ struct BrpTuWindow::Impl {
             } else if (!selectedError) {
                 detail += QStringLiteral(" Нет целостной выборки для оценки по 16 отсчётам.");
             } else {
-                const bool passed = *selectedError <= limit;
+                const bool passed = *selectedError <= workingLimit;
+                workingOnly = passed && *selectedError > limit;
                 verdict = passed ? RunVerdict::Ok : RunVerdict::Fail;
-                detail += QStringLiteral(" Допуск точки ±%1 В. %2.").arg(format(limit),
-                    passed ? QStringLiteral("Точка в допуске") : QStringLiteral("Точка вне допуска"));
+                detail += QStringLiteral(" Предел ТУ ±%1 В. Рабочий предел 1,5 % — ±%2 В. %3.")
+                    .arg(format(limit), format(workingLimit), workingOnly ? QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ")
+                        : passed ? QStringLiteral("Точка в допуске ТУ") : QStringLiteral("Точка вне рабочего допуска"));
             }
         } else {
             detail += QStringLiteral(" Диагностическое сравнение.");
@@ -4378,10 +4516,13 @@ struct BrpTuWindow::Impl {
             value.parameterKey = address;
             value.title = "Максимальное расхождение ЯГР и В7";
             value.measured = selectedError.value_or(0.0);
-            value.upperLimit = compared.toleranceVolts.value_or(0.0);
+            value.upperLimit = compared.toleranceVolts ? workingLimit : 0.0;
             value.unit = "В";
             value.verdict = verdict;
             value.attributes = {
+                {"tu_limit_v", compared.toleranceVolts ? format(*compared.toleranceVolts).toStdString() : ""},
+                {"working_limit_v", compared.toleranceVolts ? format(workingLimit).toStdString() : ""},
+                {"tolerance_band", workingOnly ? "working_only" : ""},
                 {"v7_before_v", format(referenceBefore).toStdString()},
                 {"v7_after_v", format(result.volts).toStdString()},
                 {"code_min", std::to_string(codes.minimum)}, {"code_max", std::to_string(codes.maximum)},
@@ -4511,6 +4652,7 @@ struct BrpTuWindow::Impl {
             observeCounter = false;
             monitorCounterActive = false;
             coverageActive = false;
+            commonOverviewActive = false;
         }
     }
 
@@ -4587,6 +4729,13 @@ struct BrpTuWindow::Impl {
     std::vector<std::pair<std::size_t, std::size_t>> voltagePoints;
     std::vector<std::optional<double>> pointTargets;
     std::vector<int> digitalExpectations;
+    // Записывается только под dataMutex, читается на UI-потоке снимком.
+    bool commonOverviewActive = false;
+    std::vector<CodeRange> commonLatest;
+    std::deque<unsigned> commonCounterTrace;
+    std::chrono::steady_clock::time_point commonLastGroup{};
+    unsigned commonGroups = 0, commonGaps = 0;
+    int commonOrdinal = -1, commonGroup = 0, commonCycle = 0;
     M16PresenceWindow coverageWindow;
     bool coverageActive = false;
     QElapsedTimer coverageClock;

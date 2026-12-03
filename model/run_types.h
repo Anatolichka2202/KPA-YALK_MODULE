@@ -70,6 +70,15 @@ struct ScenarioRunResult {
     std::vector<RunEvent> events;
 };
 
+inline bool usedWorkingTolerance(const StepRunResult& step)
+{
+    for (const auto& value : step.measurements) {
+        const auto band = value.attributes.find("tolerance_band");
+        if (band != value.attributes.end() && band->second == "working_only") return true;
+    }
+    return false;
+}
+
 const char* toString(RunVerdict verdict) noexcept;
 RunVerdict combineVerdicts(RunVerdict current, RunVerdict next) noexcept;
 

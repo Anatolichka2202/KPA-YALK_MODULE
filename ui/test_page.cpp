@@ -308,6 +308,13 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         plot = new HistoryPlot(stagePage);
         plot->setObjectName(QStringLiteral("tuStageHistory"));
         stagePageLayout->addWidget(plot, 1);
+        commonOverview = new QLabel(stagePage);
+        commonOverview->setObjectName(QStringLiteral("brpCommonOverview"));
+        commonOverview->setTextFormat(Qt::RichText);
+        commonOverview->setWordWrap(true);
+        commonOverview->setStyleSheet(QStringLiteral("QLabel#brpCommonOverview { background:#102333; border:1px solid #264257; border-radius:6px; padding:8px; font-size:12px; }"));
+        commonOverview->hide();
+        stagePageLayout->addWidget(commonOverview);
 
         auto* powerPlots = new QHBoxLayout;
         powerVoltage = new HistoryPlot(stagePage);
@@ -359,7 +366,9 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         row.status = new QLabel(QStringLiteral("ОЖИДАЕТ"), row.frame);
         row.status->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         row.status->setStyleSheet(QStringLiteral("color:#61788a;font-size:10px;font-weight:700;"));
-        auto* point = new QLabel(id, row.frame);
+        auto* point = new QLabel(key == QStringLiteral("m16_coverage")
+            ? QStringLiteral("Наличие адресов M16") : id, row.frame);
+        if (key == QStringLiteral("m16_coverage")) point->setToolTip(id + QStringLiteral(" · только наличие данных"));
         point->setProperty("tuId", true);
         top->addWidget(point);
         top->addStretch();
@@ -388,13 +397,14 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         QString text;
         QColor color = palette::dim;
         auto verdict = tu::RunVerdict::Ok;
-        bool waiting = false, measured = false, forced = false;
+        bool waiting = false, measured = false, forced = false, workingOnly = false;
         for (int step = 0; step < tuRowForStep.size(); ++step) {
             if (tuRowForStep.at(step) != index) continue;
             const auto& state = tuStepResults.at(step);
             waiting |= state.verdict == tu::RunVerdict::NotRun;
             measured |= state.verdict != tu::RunVerdict::NotRun;
             forced |= state.forcedOk;
+            workingOnly |= state.workingOnly;
             if (state.verdict != tu::RunVerdict::NotRun)
                 verdict = tu::combineVerdicts(verdict, state.verdict);
         }
@@ -411,6 +421,9 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         } else if (forced) {
             text = QStringLiteral("ОК · ПРИНУД.");
             color = palette::amber;
+        } else if (workingOnly) {
+            text = QStringLiteral("1,5 % · ВНЕ ТУ");
+            color = QColor(QStringLiteral("#ff9d42"));
         } else {
             text = verdictText(verdict);
             color = verdictColor(verdict);
@@ -428,6 +441,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
     struct TuStepState {
         tu::RunVerdict verdict = tu::RunVerdict::NotRun;
         bool forcedOk = false;
+        bool workingOnly = false;
     };
 
     TestPage* q;
@@ -440,6 +454,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
                 *bbPrSignal = nullptr;
     QLabel* boardTime = nullptr;
     QLabel* previousVoltage = nullptr;
+    QLabel* commonOverview = nullptr;
     QString voltagePlotTitle, displayedVoltageTitle;
     QLabel *runTitle = nullptr, *runSubtitle = nullptr, *contextCaption = nullptr, *context = nullptr,
            *progressCaption = nullptr, *progressText = nullptr, *tuTitle = nullptr, *tuSerial = nullptr,
@@ -546,6 +561,8 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
         "&nbsp;&nbsp;<span style='color:#eaf4fb;font-size:20px;font-weight:700'>%1</span>")
         .arg(title.toHtmlEscaped()));
     const bool voltage = unit == QStringLiteral("В");
+    impl_->commonOverview->setVisible(index < 3 && !voltage);
+    if (index == 0 && !voltage) impl_->commonOverview->setText(QStringLiteral("Ожидание свежих групп M16"));
     if (!graphTitle.isEmpty()) impl_->stageHeading->setText(graphTitle);
     if (voltage) impl_->voltagePlotTitle = QStringLiteral("%1 · %2").arg(title, graphTitle);
     keepPreviousVoltage = voltage && keepPreviousVoltage;
@@ -556,7 +573,7 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
         startVoltagePlot();
     } else if (!graphTitle.isEmpty()) {
         impl_->plot->configure(graphTitle, unit, first, second);
-        impl_->plot->clear();
+        if (!(previous >= 0 && previous < 3 && index < 3 && previous != index)) impl_->plot->clear();
     }
     auto* metrics = impl_->referenceBefore->parentWidget();
     metrics->setVisible(voltage);
@@ -576,7 +593,7 @@ void TestPage::startVoltagePlot()
 
 void TestPage::setStageResult(int index, const tu::StepRunResult& result)
 {
-    impl_->tuStepResults[index] = {result.verdict, result.forcedOk};
+    impl_->tuStepResults[index] = {result.verdict, result.forcedOk, tu::usedWorkingTolerance(result)};
     if (impl_->activeStage == index) impl_->activeStage = -1;
     impl_->refreshTuRow(impl_->tuRowForStep.at(index));
 }
@@ -622,6 +639,11 @@ void TestPage::setVoltageSeries(const QVector<double>& raw, const QVector<double
                                 double before, double after, std::optional<double> tolerance)
 {
     impl_->plot->setVoltageSeries({raw, averages, before, after, tolerance});
+}
+
+void TestPage::setCommonOverview(const QString& html)
+{
+    if (impl_->commonOverview->text() != html) impl_->commonOverview->setText(html);
 }
 
 void TestPage::setBoardTime(const QString& text)

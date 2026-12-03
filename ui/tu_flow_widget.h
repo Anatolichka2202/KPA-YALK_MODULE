@@ -28,6 +28,7 @@ public:
     void setRs485Selection(bool visible, const QString& defaultPort = {});
     QString rs485Port() const;
     bool voltageAverageEnabled() const;
+    int testScope() const; // 0: весь БРП, 3/4: инженерный прогон ячейки.
 
 signals:
     void manualRequested();
@@ -50,7 +51,10 @@ private:
     QWidget* operatorPage_ = nullptr;
     QWidget* reportPage_ = nullptr;
     QComboBox* rs485_ = nullptr;
+#if BRP_ENABLE_MANUAL_TESTS
     QComboBox* voltageMethod_ = nullptr;
+    QComboBox* testScope_ = nullptr;
+#endif
     QLabel* rs485Label_ = nullptr;
     QLineEdit* manualSerial_ = nullptr;
     QPushButton* check_ = nullptr;
