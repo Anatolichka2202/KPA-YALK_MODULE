@@ -25,6 +25,8 @@ public:
 
     virtual bool start() = 0;
     virtual void stop() noexcept = 0;
+    // Проверяется владельцем после завершения stop(), отдельно от ошибки чтения.
+    virtual const char* stopError() const noexcept { return nullptr; }
     virtual bool isRunning() const noexcept = 0;
 
     virtual void setSamplesCallback(SamplesCallback callback) = 0;

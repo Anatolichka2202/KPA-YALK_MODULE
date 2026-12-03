@@ -7,12 +7,18 @@
 namespace orbita::stand {
 namespace {
 
+constexpr std::size_t maximumBufferWords = 1024u * 1024u;
+
 int integerValue(const std::map<std::string, std::string>& configuration,
                  const std::string& key, int fallback)
 {
     const auto iterator = configuration.find(key);
     if (iterator == configuration.end()) return fallback;
-    return std::stoi(iterator->second);
+    std::size_t parsed = 0;
+    const int value = std::stoi(iterator->second, &parsed);
+    if (parsed != iterator->second.size())
+        throw std::invalid_argument("E2010 " + key + " must be an integer");
+    return value;
 }
 
 double doubleValue(const std::map<std::string, std::string>& configuration,
@@ -28,7 +34,11 @@ std::size_t sizeValue(const std::map<std::string, std::string>& configuration,
 {
     const auto iterator = configuration.find(key);
     if (iterator == configuration.end()) return fallback;
-    return static_cast<std::size_t>(std::stoull(iterator->second));
+    std::size_t parsed = 0;
+    const auto value = std::stoull(iterator->second, &parsed);
+    if (parsed != iterator->second.size() || value > maximumBufferWords)
+        throw std::invalid_argument("E2010 buffer_words must be an integer in 1..1048576");
+    return static_cast<std::size_t>(value);
 }
 
 } // namespace
@@ -39,7 +49,7 @@ E2010SampleSource::E2010SampleSource(std::map<std::string, std::string> configur
     slot_ = integerValue(configuration_, "slot", 0);
     channel_ = integerValue(configuration_, "channel", 0);
     sampleRateKHz_ = doubleValue(configuration_, "sample_rate_khz", 10000.0);
-    bufferWords_ = sizeValue(configuration_, "buffer_words", 1024u * 1024u);
+    bufferWords_ = sizeValue(configuration_, "buffer_words", maximumBufferWords);
     fifoPollMs_ = integerValue(configuration_, "fifo_poll_ms", 0);
     if (fifoPollMs_ < 0) throw std::invalid_argument("E2010 fifo_poll_ms must be non-negative");
 
@@ -90,6 +100,13 @@ bool E2010SampleSource::configureHardware()
 
     if (!module_->GET_MODULE_DESCRIPTION(&moduleDescription_)) {
         notifyError("E2010: GET_MODULE_DESCRIPTION failed");
+        return false;
+    }
+    // Lusbapi округляет размер запроса Rev.A, а нижнее ограничение
+    // повышает до 256. Применяем профиль без скрытой смены размера батча.
+    if (moduleDescription_.Module.Revision == REVISIONS_E2010[REVISION_A_E2010]
+        && bufferWords_ % 256u != 0) {
+        notifyError("E2010 Rev.A: buffer_words must be a multiple of 256");
         return false;
     }
 
@@ -234,21 +251,29 @@ bool E2010SampleSource::submitRead(std::size_t index)
     return true;
 }
 
+void E2010SampleSource::recordStopError(const char* message) noexcept
+{
+    if (!stopError_) stopError_ = message;
+}
+
 void E2010SampleSource::stopAndDrainIo() noexcept
 {
     if (!module_) return;
     // CancelIoEx лишь запрашивает отмену. Буфер и OVERLAPPED должны
     // оставаться живыми до завершения каждого принятого драйвером запроса.
     for (std::size_t i = 0; i < requestCount_; ++i) {
-        if (pending_[i]) CancelIoEx(moduleHandle_, &overlap_[i]);
+        if (pending_[i] && !CancelIoEx(moduleHandle_, &overlap_[i])
+            && GetLastError() != ERROR_NOT_FOUND) {
+            recordStopError("E2010: CancelIoEx failed");
+        }
     }
-    if (!module_->STOP_ADC()) notifyError("E2010: STOP_ADC failed");
+    if (!module_->STOP_ADC()) recordStopError("E2010: STOP_ADC failed");
     for (std::size_t i = 0; i < requestCount_; ++i) {
         if (!pending_[i]) continue;
         DWORD bytesTransferred = 0;
         if (!GetOverlappedResult(moduleHandle_, &overlap_[i], &bytesTransferred, TRUE)
             && GetLastError() != ERROR_OPERATION_ABORTED) {
-            notifyError("E2010: I/O completion during stop failed");
+            recordStopError("E2010: I/O completion during stop failed");
         }
         pending_[i] = false;
     }
@@ -260,10 +285,12 @@ bool E2010SampleSource::start()
     if (!open() || !module_) return false;
 
     if (readerThread_.joinable()) readerThread_.join();
+    stopError_ = nullptr;
     closeIoEvents();
     // Lusbapi 3.3, §§4.5.2–4.5.3: STOP_ADC перед новым сбором.
     if (!module_->STOP_ADC()) {
-        notifyError("E2010: STOP_ADC before start failed");
+        recordStopError("E2010: STOP_ADC before start failed");
+        notifyError(stopError_);
         return false;
     }
     stopEvent_ = CreateEvent(nullptr, TRUE, FALSE, nullptr);
@@ -272,6 +299,9 @@ bool E2010SampleSource::start()
         return false;
     }
 
+    // Таймаут приложения в мс. Lusbapi использует TimeOut только
+    // для синхронного ReadData, поэтому в асинхронном запросе он равен 0.
+    readWaitMs_ = static_cast<DWORD>(static_cast<double>(bufferWords_) / adcParams_.AdcRate) + 1000u;
     for (std::size_t index = 0; index < requestCount_; ++index) {
         ZeroMemory(&overlap_[index], sizeof(OVERLAPPED));
         overlap_[index].hEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
@@ -284,8 +314,7 @@ bool E2010SampleSource::start()
         requests_[index].NumberOfWordsToPass = static_cast<DWORD>(bufferWords_);
         requests_[index].NumberOfWordsPassed = 0;
         requests_[index].Overlapped = &overlap_[index];
-        requests_[index].TimeOut =
-            static_cast<DWORD>(static_cast<double>(bufferWords_) / adcParams_.AdcRate) + 1000u;
+        requests_[index].TimeOut = 0;
     }
 
     // Lusbapi 3.3, §4.5.6: очередь независимых запросов до START_ADC.
@@ -348,7 +377,7 @@ void E2010SampleSource::readerLoop()
         while (!stopRequested_.load()) {
             HANDLE waitObjects[2] = {stopEvent_, overlap_[index].hEvent};
             const DWORD waitResult = WaitForMultipleObjects(
-                2, waitObjects, FALSE, requests_[index].TimeOut);
+                2, waitObjects, FALSE, readWaitMs_);
             if (waitResult == WAIT_OBJECT_0) break;
             if (waitResult == WAIT_TIMEOUT) {
                 // Таймаут ожидания не означает завершения overlapped I/O.
@@ -371,7 +400,7 @@ void E2010SampleSource::readerLoop()
             const auto words = static_cast<std::size_t>(bytesTransferred / sizeof(int16_t));
             // Неполный/повреждённый батч нельзя выдавать за непрерывный поток.
             if (bytesTransferred % sizeof(int16_t) != 0 || words == 0
-                || words != requests_[index].NumberOfWordsToPass
+                || words != bufferWords_ || words != requests_[index].NumberOfWordsToPass
                 || words > buffers_[index].size()) {
                 notifyError("E2010: incomplete or invalid ADC read");
                 break;

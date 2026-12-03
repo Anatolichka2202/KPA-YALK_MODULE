@@ -6,6 +6,7 @@
 #include "test_page.h"
 #include "tu_flow_widget.h"
 #include "frame_checks.h"
+#include "counter_capture_recovery.h"
 #include "encoding_utils.h"
 #include "hardware/akip1160.h"
 #include "hardware/isd_router.h"
@@ -82,6 +83,11 @@ using tu::RunVerdict;
 constexpr int groupsPerSecond = 128;
 const auto rs485Address = QStringLiteral("M16P2");
 constexpr int counterTimeoutMs = 5000;
+
+struct CaptureStopResult {
+    QString powerError;
+    QString adcError;
+};
 constexpr int captureTimeoutMs = 3000;
 
 YAML::Node loadStand(const QDir& root)
@@ -900,7 +906,8 @@ struct BrpTuWindow::Impl {
                 endSession(QStringLiteral("Выход из ручного режима: снятие воздействия."));
                 return;
             }
-            if (bridge) endSession(QStringLiteral("Сбор остановлен при выходе из ручного режима."));
+            if (bridge || counterRecovery.pending())
+                endSession(QStringLiteral("Сбор остановлен при выходе из ручного режима."));
             page->showFlow();
         });
 
@@ -2762,7 +2769,8 @@ struct BrpTuWindow::Impl {
         for (const auto& step : run.steps)
             run.verdict = tu::combineVerdicts(run.verdict,
                 step.verdict == RunVerdict::NotRun ? RunVerdict::Incomplete : step.verdict);
-        if (unconfirmedPowerDevice || !powerOffRecorded) run.verdict = RunVerdict::Error;
+        if (unconfirmedPowerDevice || !powerOffRecorded || !adcStopError.isEmpty())
+            run.verdict = RunVerdict::Error;
         if (!persistRun()) run.verdict = RunVerdict::Error;
         standPowerLock.reset();
         page->finishRun(run);
@@ -3406,7 +3414,8 @@ struct BrpTuWindow::Impl {
 
     void startInterface(bool recoveringCounter = false)
     {
-        if (!recoveringCounter) counterRecoveryAttempts = 0;
+        if (!recoveringCounter) counterRecovery = {};
+        adcStopError.clear();
         try {
             interfaceForScenario = currentStage >= 0;
             streamMode = interfaceForScenario ? formalInterfaceMode() : selectedMode();
@@ -3863,30 +3872,36 @@ struct BrpTuWindow::Impl {
     // воздействий на ЯГР. Не трогаем управляемое основное питание.
     bool recoverCounterCapture(const std::string& sourceError)
     {
-        const bool recoverable = sourceError == "E2010: ADC buffer overrun"
-            || sourceError == "E2010: data wait timeout"
-            || sourceError == "E2010: incomplete or invalid ADC read";
         const bool formal = currentStage == 0 && streamMode == 0
             && runPowerProfile && runPowerProfile->external && !gatePassed;
-        bool captureBusy, counterConfirmed;
+        const bool manual = currentStage < 0
+            && (streamMode == 0 || (streamMode == 3 && monitorCounterActive));
+        const bool standIdle = (formal || manual) && !simulation && !stoppingStream
+            && !poweredDevice && !unconfirmedPowerDevice && !simulatedPowerActive
+            && !analogWatcher && !manualHoldWatcher && !bbPrBusy && !powerWatcher
+            && !preparingIsd && !probing && !pointActive && !meterBusy && !manualIsdBusy
+            && !checkingRecovery && !pendingDecision;
+        if (!standIdle) return false;
+        bool standAllowsRetry = false;
+        try {
+            standAllowsRetry = !readPendingPowerOff();
+        } catch (const std::exception& error) {
+            appendLog(QStringLiteral("Повтор захвата запрещён: состояние OFF неизвестно. %1")
+                .arg(QString::fromUtf8(error.what())));
+        }
         {
             std::lock_guard<std::mutex> lock(dataMutex);
-            captureBusy = reading;
-            counterConfirmed = counter.passed();
+            if (!counterRecovery.schedule(sourceError, standAllowsRetry, reading, counter.passed()))
+                return false;
+            // После решения об отбрасывании тракта декодер уже не может
+            // подтвердить счётчик на остатке его очереди.
+            observeCounter = false;
+            stopCounterTransmission();
         }
-        const bool manual = currentStage < 0 && !counterConfirmed
-            && (streamMode == 0 || (streamMode == 3 && monitorCounterActive));
-        if (!recoverable || simulation || counterRecoveryAttempts != 0 || stoppingStream
-            || poweredDevice || simulatedPowerActive || analogWatcher || manualHoldWatcher
-            || bbPrBusy || powerWatcher || preparingIsd || probing || pointActive || captureBusy
-            || meterBusy || manualIsdBusy || checkingRecovery || pendingDecision || (!formal && !manual))
-            return false;
 
         const auto message = QStringLiteral("Сбой захвата: %1. Сброс E20-10 и повтор двух периодов счётчика.")
             .arg(QString::fromStdString(sourceError));
         if (formal && !recordStageEvent("ADC_CAPTURE_RESTART", message)) return true;
-        ++counterRecoveryAttempts;
-        restartCounterAfterStop = true;
         appendLog(message);
         if (formal) setProgress(message);
         if (status) status->setText(message);
@@ -4668,11 +4683,13 @@ struct BrpTuWindow::Impl {
             const bool recordOff = device.has_value() || simulatedPower;
             auto lastPowerRead = powerTelemetryWatcher ? powerTelemetryWatcher->future()
                                                        : QFuture<PowerTelemetry>{};
-            auto* watcher = new QFutureWatcher<QString>(&window);
+            auto* watcher = new QFutureWatcher<CaptureStopResult>(&window);
             stopWatcher = watcher;
             QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
                 [this, watcher, recordOff, simulatedPower, device] {
-                    const auto powerError = watcher->result();
+                    const auto result = watcher->result();
+                    const auto& powerError = result.powerError;
+                    adcStopError = result.adcError;
                     if (recordOff) {
                         const bool offFailed = !powerError.isEmpty();
                         unconfirmedPowerDevice = offFailed ? device : std::nullopt;
@@ -4687,18 +4704,29 @@ struct BrpTuWindow::Impl {
                     if (stopWatcher == watcher) stopWatcher = nullptr;
                     stoppingStream = false;
                     watcher->deleteLater();
-                    const bool restart = std::exchange(restartCounterAfterStop, false);
-                    if (restart && !closeWhenStopped && powerError.isEmpty() && !finalizeAfterStop) {
+                    const bool retryPending = counterRecovery.pending();
+                    if (counterRecovery.completeStop(!closeWhenStopped && !finalizeAfterStop
+                        && powerError.isEmpty() && adcStopError.isEmpty())) {
                         if (currentStage == 0) powerMonitor.start(1000);
                         appendLog(QStringLiteral("RS-485: новый сеанс захвата, предыдущая выборка отброшена."));
                         startInterface(true);
                         return;
                     }
+                    if (!adcStopError.isEmpty()) {
+                        const auto detail = QStringLiteral("Остановка Е20-10 не подтверждена: %1").arg(adcStopError);
+                        if (retryPending && currentStage >= 0) {
+                            endSession(detail, RunVerdict::Error);
+                            return;
+                        }
+                        appendLog(detail);
+                    }
                     if (start) start->setEnabled(true);
                     if (stop) stop->setEnabled(false);
                     if (status) status->setText(!powerError.isEmpty()
                         ? QStringLiteral("Поток остановлен. Отключение АКИП не подтверждено: %1").arg(powerError)
-                        : QStringLiteral("Поток Орбиты остановлен; оборудование освобождено."));
+                        : !adcStopError.isEmpty()
+                            ? QStringLiteral("Остановка Е20-10 не подтверждена: %1").arg(adcStopError)
+                            : QStringLiteral("Поток Орбиты остановлен; оборудование освобождено."));
                     if (finalizeAfterStop) {
                         finalizeAfterStop = false;
                         finishScenario();
@@ -4729,10 +4757,12 @@ struct BrpTuWindow::Impl {
                     }
                     if (tx) tx->wait();
                     if (oldBridge) oldBridge->stopDiscardPending();
+                    const auto* stopError = oldSource ? oldSource->stopError() : nullptr;
+                    const auto adcError = stopError ? QString::fromUtf8(stopError) : QString{};
                     oldBridge.reset();
                     oldDecoder.reset();
                     oldSource.reset();
-                    return powerError;
+                    return CaptureStopResult{powerError, adcError};
                 }));
         }
         pointActive = false;
@@ -4753,7 +4783,7 @@ struct BrpTuWindow::Impl {
     void endSession(const QString& message, RunVerdict result = RunVerdict::Error,
                     bool stageAlreadyRecorded = false)
     {
-        restartCounterAfterStop = false;
+        counterRecovery.cancel();
         if (manualHoldWatcher) {
             manualHoldStopStream = true;
             cancelManualHold.store(true);
@@ -4923,7 +4953,8 @@ struct BrpTuWindow::Impl {
     std::unique_ptr<ISampleSource> source;
     std::unique_ptr<orbita::Orbita> decoder;
     std::unique_ptr<miltech::integration::OrbitaSampleBridge> bridge;
-    QFutureWatcher<QString>* stopWatcher = nullptr;
+    QFutureWatcher<CaptureStopResult>* stopWatcher = nullptr;
+    QString adcStopError;
     QFutureWatcher<PowerStartResult>* powerWatcher = nullptr;
     QFutureWatcher<PowerTelemetry>* powerTelemetryWatcher = nullptr;
     std::optional<tu::hardware::PowerState> lastMainPowerSample;
@@ -4938,8 +4969,7 @@ struct BrpTuWindow::Impl {
     std::optional<tu::hardware::AkipConfig> unconfirmedPowerDevice;
     std::unique_ptr<QLockFile> standPowerLock;
     bool stoppingStream = false;
-    bool restartCounterAfterStop = false;
-    unsigned counterRecoveryAttempts = 0;
+    CounterCaptureRecovery counterRecovery;
     bool closeWhenStopped = false;
     bool finalizeAfterStop = false;
     std::mutex dataMutex;
@@ -5013,6 +5043,8 @@ void BrpTuWindow::closeEvent(QCloseEvent* event)
     }
     if (impl_->stoppingStream) {
         impl_->closeWhenStopped = true;
+        if (impl_->counterRecovery.pending())
+            impl_->endSession(QStringLiteral("Окно закрыто во время остановки захвата."), RunVerdict::Aborted);
         event->ignore();
         return;
     }

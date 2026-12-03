@@ -31,6 +31,7 @@ public:
 
     bool start() override;
     void stop() noexcept override;
+    const char* stopError() const noexcept override { return stopError_; }
     bool isRunning() const noexcept override { return running_.load(); }
 
     void setSamplesCallback(SamplesCallback callback) override;
@@ -48,6 +49,7 @@ private:
     void releaseHardware() noexcept;
     void closeIoEvents() noexcept;
     bool submitRead(std::size_t index);
+    void recordStopError(const char* message) noexcept;
     void stopAndDrainIo() noexcept;
 
     HMODULE lusbapiDll_ = nullptr;
@@ -63,6 +65,7 @@ private:
     OVERLAPPED overlap_[requestCount_]{};
     IO_REQUEST_LUSBAPI requests_[requestCount_]{};
     bool pending_[requestCount_]{};
+    DWORD readWaitMs_ = 0;
     ADC_PARS_E2010 adcParams_{};
     MODULE_DESCRIPTION_E2010 moduleDescription_{};
 #endif
@@ -73,6 +76,7 @@ private:
     double sampleRateKHz_ = 10000.0;
     std::size_t bufferWords_ = 1024u * 1024u;
     int fifoPollMs_ = 0; // 0: прежний режим без управляющих запросов в процессе сбора.
+    const char* stopError_ = nullptr;
 
     std::atomic_bool open_{false};
     std::atomic_bool running_{false};

@@ -88,5 +88,5 @@ jobs:
       - name: Compile Windows hardware path
         run: cmake --build build-windows --config Release --parallel 2
 
-      - name: Test serial worker lifecycle without equipment
-        run: ctest --test-dir build-windows -C Release -R "^brp[.]serial_tx_worker$" --output-on-failure
+      - name: Test counter recovery and serial worker lifecycle without equipment
+        run: ctest --test-dir build-windows -C Release -R "^brp[.](counter_capture|serial_tx_worker)$" --output-on-failure
