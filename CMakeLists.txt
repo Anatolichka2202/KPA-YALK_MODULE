@@ -31,6 +31,8 @@ qt_add_library(tu_hardware STATIC
     hardware/akip1160.cpp
     hardware/isd_router.cpp
     hardware/e2010_sample_source.cpp
+    hardware/serial_tx_worker.cpp
+    hardware/serial_tx_worker.h
     hardware/visa_instrument.cpp
     hardware/v7_meter.cpp
 )
@@ -131,6 +133,11 @@ if(BUILD_TESTING)
     add_test(NAME orbita.m8 COMMAND orbita_m8_test)
     set_tests_properties(orbita.m8 PROPERTIES TIMEOUT 15)
 
+    qt_add_executable(serial_tx_worker_test tests/serial_tx_worker_test.cpp)
+    target_link_libraries(serial_tx_worker_test PRIVATE tu_hardware Qt6::Core)
+    add_test(NAME brp.serial_tx_worker COMMAND serial_tx_worker_test)
+    set_tests_properties(brp.serial_tx_worker PROPERTIES TIMEOUT 15)
+
     qt_add_executable(brp_scenario_test tests/brp_scenario_test.cpp)
     target_link_libraries(brp_scenario_test PRIVATE
         brp_ui tu_hardware Qt6::Network Qt6::Concurrent)
@@ -138,7 +145,7 @@ if(BUILD_TESTING)
     add_test(NAME brp.scenario COMMAND brp_scenario_test -platform offscreen)
     set_tests_properties(brp.scenario PROPERTIES TIMEOUT 120)
     if(WIN32)
-        set_tests_properties(brp.frame_checks brp.scenario orbita.m8 PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(brp.frame_checks brp.scenario orbita.m8 brp.serial_tx_worker PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     endif()
 endif()

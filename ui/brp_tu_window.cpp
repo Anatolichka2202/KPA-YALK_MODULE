@@ -10,6 +10,7 @@
 #include "hardware/akip1160.h"
 #include "hardware/isd_router.h"
 #include "hardware/v7_meter.h"
+#include "hardware/serial_tx_worker.h"
 #if BRP_ENABLE_MANUAL_TESTS
 #include "metadata_service.h"
 #endif
@@ -53,7 +54,6 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
-#include <QSerialPort>
 #include <QSerialPortInfo>
 #include <QTimer>
 #include <QUuid>
@@ -1439,7 +1439,6 @@ struct BrpTuWindow::Impl {
             [this] { updateCaptureControls(); });
 #endif
         QObject::connect(&refresh, &QTimer::timeout, &window, [this] { update(); });
-        QObject::connect(&send, &QTimer::timeout, &window, [this] { writeCounter(); });
         QObject::connect(&powerMonitor, &QTimer::timeout, &window, [this] { samplePower(); });
 
         try {
@@ -1505,7 +1504,8 @@ struct BrpTuWindow::Impl {
         // При уничтожении приложения дополнительно ждём рабочий поток,
         // чтобы его обработчики завершились до уничтожения Impl.
         refresh.stop();
-        send.stop();
+        stopCounterTransmission();
+        if (counterTxWorker) counterTxWorker->wait();
         powerMonitor.stop();
         if (manualHoldWatcher) {
             cancelManualHold.store(true);
@@ -3430,16 +3430,9 @@ struct BrpTuWindow::Impl {
                 }
                 yasm.emplace(std::move(expected));
             }
-            if (sendCounter) {
-                const auto portName = selectedPort();
-                if (portName.isEmpty()) throw std::runtime_error("Выберите COM-порт RS-485");
-                serial.setPortName(portName);
-                if (!serial.setBaudRate(counterBaud) || !serial.setDataBits(QSerialPort::Data8)
-                    || !serial.setParity(QSerialPort::NoParity) || !serial.setStopBits(QSerialPort::OneStop)
-                    || !serial.setFlowControl(QSerialPort::NoFlowControl)
-                    || !serial.open(QIODevice::WriteOnly))
-                    throw std::runtime_error(serial.errorString().toStdString());
-            }
+            const auto counterPort = sendCounter ? selectedPort() : QString{};
+            if (sendCounter && counterPort.isEmpty())
+                throw std::runtime_error("Выберите COM-порт RS-485");
             if (simulation) {
                 if (m8Mode) {
                     source = miltech::integration::createOrbitaM8SampleSimulator([](std::size_t word) {
@@ -3495,7 +3488,7 @@ struct BrpTuWindow::Impl {
             updateTrendVisibility();
             counterTimeoutLogged = false;
             counterResultLogged = false;
-            nextCounter = 0;
+            counterTxStopRequested.store(false);
             gatePassed = false;
 #if BRP_ENABLE_MANUAL_TESTS
             if (monitor) {
@@ -3617,8 +3610,15 @@ struct BrpTuWindow::Impl {
             refresh.start(60);
             if (sendCounter) {
                 appendLog(QStringLiteral("RS-485: счётчик 0–1023 передаётся в %1; обратная телеметрия принимается только через Е20-10.")
-                    .arg(selectedPort()));
-                send.start(10);
+                    .arg(counterPort));
+                counterTxWorker = std::make_unique<tu::hardware::SerialTxWorker>(
+                    counterPort, counterBaud, 10, counterTxStopRequested,
+                    [next = 0u]() mutable {
+                        const auto bytes = counterBytes(next, 128);
+                        return QByteArray(reinterpret_cast<const char*>(bytes.data()),
+                                          static_cast<qsizetype>(bytes.size()));
+                    });
+                counterTxWorker->start();
             }
             updateScenario();
         } catch (const std::exception& error) {
@@ -3626,41 +3626,14 @@ struct BrpTuWindow::Impl {
         }
     }
 
-    void stopCounterTransmission()
+    void stopCounterTransmission() noexcept
     {
-        send.stop();
-        if (serial.isOpen()) {
-            serial.clear(QSerialPort::Output);
-            serial.close();
-        }
+        counterTxStopRequested.store(true);
     }
 
-    void writeCounter()
+    bool counterTransmissionStopped() const
     {
-        if (!send.isActive()) return;
-        // Поток декодера подтверждает критерий раньше, чем обновляется экран.
-        // Сразу после подтверждения следующая порция уже не ставится в очередь.
-        std::unique_lock<std::mutex> lock(dataMutex);
-        if (counter.passed()) {
-            lock.unlock();
-            stopCounterTransmission();
-            return;
-        }
-        if (serial.error() != QSerialPort::NoError) {
-            lock.unlock();
-            endSession(QStringLiteral("Ошибка COM-порта: %1").arg(serial.errorString()));
-            return;
-        }
-        if (serial.bytesToWrite()) return;
-        // Подаём порциями, чтобы системная очередь не накопила данные после
-        // остановки. 256 байт за 10 мс укладываются в 500 000 бод при 8N1.
-        const auto bytes = counterBytes(nextCounter, 128);
-        const auto n = static_cast<qint64>(bytes.size());
-        if (serial.write(reinterpret_cast<const char*>(bytes.data()), n) != n) {
-            lock.unlock();
-            endSession(QStringLiteral("Не удалось записать всю порцию в COM-порт: %1").arg(serial.errorString()));
-            return;
-        }
+        return !counterTxWorker || counterTxWorker->isFinished();
     }
 
     void consume(const std::vector<uint16_t>& words, int group, int cycle)
@@ -3679,7 +3652,11 @@ struct BrpTuWindow::Impl {
                     while (commonCounterTrace.size() > 2049) commonCounterTrace.pop_front();
                 }
             }
-            if (counter.passed()) observeCounter = false;
+            if (counter.passed()) {
+                observeCounter = false;
+                // Только атомарный сигнал: никаких вызовов COM или Qt GUI из декодера.
+                counterTxStopRequested.store(true);
+            }
         }
         if (commonOverviewActive && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4
             && words.size() == groupWords) {
@@ -3879,6 +3856,13 @@ struct BrpTuWindow::Impl {
 
     void update()
     {
+        if (counterTxWorker) {
+            const auto txError = counterTxWorker->lastError();
+            if (!txError.isEmpty()) {
+                endSession(txError);
+                return;
+            }
+        }
         const auto sourceError = bridge->lastError();
         if (manualHoldWatcher) {
             bool fresh = false;
@@ -3989,8 +3973,11 @@ struct BrpTuWindow::Impl {
                     " слов с меткой %4 · непрерывно %5/2049 · %6")
                     .arg(rs485Address, latest ? QString::number(*latest) : QStringLiteral("—"))
                     .arg(counter.decodedValues()).arg(counter.markedWords()).arg(counter.contiguous())
-                    .arg(counterConfirmed ? QStringLiteral("два периода 0–1023 ПОДТВЕРЖДЕНЫ · передача завершена")
-                                          : QStringLiteral("пока не подтверждено"));
+                    .arg(counterConfirmed
+                        ? (counterTransmissionStopped()
+                            ? QStringLiteral("два периода 0–1023 ПОДТВЕРЖДЕНЫ · передача завершена")
+                            : QStringLiteral("два периода 0–1023 ПОДТВЕРЖДЕНЫ · завершение передачи"))
+                        : QStringLiteral("пока не подтверждено"));
             }
             if (counterConfirmed) stopCounterTransmission();
             if (plotEnabled->isChecked()) {
@@ -4067,7 +4054,7 @@ struct BrpTuWindow::Impl {
                 .arg(groups).arg(marked).arg(pairs).arg(breaks).arg(consecutive)
                 .arg(passed ? QStringLiteral("ДВА ПЕРИОДА ПОДТВЕРЖДЕНЫ")
                             : QStringLiteral("проверка продолжается")));
-            if (passed && !counterResultLogged) {
+            if (passed && !counterResultLogged && counterTransmissionStopped()) {
                 stopCounterTransmission();
                 counterResultLogged = true;
                 appendLog(QStringLiteral("RS-485: два периода 0–1023 подтверждены. Передача счётчика прекращена, приём M16 продолжается."));
@@ -4145,6 +4132,8 @@ struct BrpTuWindow::Impl {
             std::vector<unsigned> trace;
             {
                 std::lock_guard<std::mutex> lock(dataMutex);
+                // Не переходим к следующему этапу, пока worker не освободил COM.
+                if (!yasmMode && counter.passed() && !counterTransmissionStopped()) return;
                 gatePassed = yasmMode ? yasm->passed() : counter.passed();
                 trace = yasmMode ? yasm->trace() : counter.trace();
             }
@@ -4621,7 +4610,7 @@ struct BrpTuWindow::Impl {
         // Источник, декодер и адаптер остаются живы до конца остановки.
         // Адаптер сначала останавливает источник, затем декодер.
         // Новый сеанс запускается после завершения остановки предыдущего.
-        if (!stoppingStream && (bridge || decoder || source || poweredDevice || simulatedPowerActive)) {
+        if (!stoppingStream && (bridge || decoder || source || counterTxWorker || poweredDevice || simulatedPowerActive)) {
             stoppingStream = true;
             const auto last = decoder ? decoder->getBoardTimeSeconds() : std::nullopt;
             const auto stoppedTime = last ? QStringLiteral("Бортовое время · %1 с (приём остановлен)").arg(*last)
@@ -4651,6 +4640,7 @@ struct BrpTuWindow::Impl {
                         powerOffRecorded = recordPower("POWER_OFF", detail,
                             offFailed ? RunVerdict::Error : RunVerdict::Ok);
                     }
+                    counterTxWorker.reset();
                     if (stopWatcher == watcher) stopWatcher = nullptr;
                     stoppingStream = false;
                     watcher->deleteLater();
@@ -4677,7 +4667,7 @@ struct BrpTuWindow::Impl {
             watcher->setFuture(QtConcurrent::run(
                 [oldBridge = std::move(oldBridge), oldDecoder = std::move(oldDecoder),
                  oldSource = std::move(oldSource), device = std::move(device),
-                 lastPowerRead = std::move(lastPowerRead)]() mutable {
+                 lastPowerRead = std::move(lastPowerRead), tx = counterTxWorker.get()]() mutable {
                     if (lastPowerRead.isValid()) lastPowerRead.waitForFinished();
                     auto powerError = device ? stopBrpPower(*device) : QString{};
                     if (device && powerError.isEmpty()) {
@@ -4687,6 +4677,7 @@ struct BrpTuWindow::Impl {
                             powerError = QString::fromUtf8(error.what());
                         }
                     }
+                    if (tx) tx->wait();
                     if (oldBridge) oldBridge->stopDiscardPending();
                     oldBridge.reset();
                     oldDecoder.reset();
@@ -4873,8 +4864,9 @@ struct BrpTuWindow::Impl {
     QFormLayout* checkForm = nullptr;
     QPlainTextEdit* log = nullptr;
     brp::ui::HistoryPlot* graph = nullptr;
-    QSerialPort serial;
-    QTimer send, refresh, powerMonitor;
+    std::atomic_bool counterTxStopRequested{false};
+    std::unique_ptr<tu::hardware::SerialTxWorker> counterTxWorker;
+    QTimer refresh, powerMonitor;
     QElapsedTimer gateClock, captureClock;
     QDateTime captureStartedUtc;
     std::unique_ptr<ISampleSource> source;
@@ -4915,7 +4907,6 @@ struct BrpTuWindow::Impl {
     std::chrono::steady_clock::time_point monitorCounterUpdatedAt{};
     bool counterTimeoutLogged = false;
     bool counterResultLogged = false;
-    unsigned nextCounter = 0;
     bool gatePassed = false, manualFramesReady = false;
     bool reading = false, groupGap = false;
     int groupCount = 0, lastOrdinal = 0, captureGroupTarget = groupsPerSecond;
