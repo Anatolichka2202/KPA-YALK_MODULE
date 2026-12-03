@@ -3868,11 +3868,18 @@ struct BrpTuWindow::Impl {
             || sourceError == "E2010: incomplete or invalid ADC read";
         const bool formal = currentStage == 0 && streamMode == 0
             && runPowerProfile && runPowerProfile->external && !gatePassed;
-        const bool manual = currentStage < 0 && (streamMode == 0 || (streamMode == 3 && monitorCounterActive));
+        bool captureBusy, counterConfirmed;
+        {
+            std::lock_guard<std::mutex> lock(dataMutex);
+            captureBusy = reading;
+            counterConfirmed = counter.passed();
+        }
+        const bool manual = currentStage < 0 && !counterConfirmed
+            && (streamMode == 0 || (streamMode == 3 && monitorCounterActive));
         if (!recoverable || simulation || counterRecoveryAttempts != 0 || stoppingStream
             || poweredDevice || simulatedPowerActive || analogWatcher || manualHoldWatcher
-            || bbPrBusy || powerWatcher || preparingIsd || probing || pointActive || reading
-            || pendingDecision || (!formal && !manual))
+            || bbPrBusy || powerWatcher || preparingIsd || probing || pointActive || captureBusy
+            || meterBusy || manualIsdBusy || checkingRecovery || pendingDecision || (!formal && !manual))
             return false;
 
         const auto message = QStringLiteral("Сбой захвата: %1. Сброс E20-10 и повтор двух периодов счётчика.")
