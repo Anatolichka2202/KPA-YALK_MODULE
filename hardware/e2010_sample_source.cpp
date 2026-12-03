@@ -1,6 +1,5 @@
 #include "e2010_sample_source.h"
 
-#include <chrono>
 #include <stdexcept>
 #include <utility>
 
@@ -217,42 +216,11 @@ bool E2010SampleSource::open()
     return true;
 }
 
-bool E2010SampleSource::submitRead(std::size_t index)
-{
-    auto& overlap = overlap_[index];
-    const HANDLE event = overlap.hEvent;
-    ZeroMemory(&overlap, sizeof(overlap));
-    overlap.hEvent = event;
-    ResetEvent(event);
-    requests_[index].NumberOfWordsToPass = static_cast<DWORD>(bufferWords_);
-    requests_[index].NumberOfWordsPassed = 0;
-    if (!module_->ReadData(&requests_[index])) return false;
-    pending_[index] = true;
-    return true;
-}
-
-void E2010SampleSource::stopAndDrainIo() noexcept
-{
-    if (!module_) return;
-    // Отменяем незавершённые запросы и ждём их завершения до закрытия событий.
-    for (std::size_t i = 0; i < requestCount_; ++i) {
-        if (pending_[i]) CancelIoEx(moduleHandle_, &overlap_[i]);
-    }
-    module_->STOP_ADC();
-    for (std::size_t i = 0; i < requestCount_; ++i) {
-        if (!pending_[i]) continue;
-        DWORD transferred = 0;
-        GetOverlappedResult(moduleHandle_, &overlap_[i], &transferred, TRUE);
-        pending_[i] = false;
-    }
-}
-
 bool E2010SampleSource::start()
 {
     if (running_.load()) return true;
     if (!open() || !module_) return false;
 
-    if (readerThread_.joinable()) readerThread_.join();
     closeIoEvents();
     stopEvent_ = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     if (!stopEvent_) {
@@ -260,9 +228,9 @@ bool E2010SampleSource::start()
         return false;
     }
 
-    for (std::size_t index = 0; index < requestCount_; ++index) {
+    for (int index = 0; index < 2; ++index) {
         ZeroMemory(&overlap_[index], sizeof(OVERLAPPED));
-        overlap_[index].hEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+        overlap_[index].hEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
         if (!overlap_[index].hEvent) {
             notifyError("E2010: cannot create I/O event");
             closeIoEvents();
@@ -277,34 +245,25 @@ bool E2010SampleSource::start()
             static_cast<DWORD>(static_cast<double>(bufferWords_) / adcParams_.AdcRate) + 1000u;
     }
 
-    // Очередь запросов в ядре Windows готова до запуска АЦП.
-    for (std::size_t index = 0; index < requestCount_; ++index) {
-        if (!submitRead(index)) {
-            notifyError("E2010: initial ReadData failed");
-            stopAndDrainIo();
-            closeIoEvents();
-            return false;
-        }
+    requestNumber_ = 0;
+    // Восстановлена схема захвата, на которой работала аппаратная проверка:
+    // один первый запрос, второй выдаётся до ожидания предыдущего.
+    if (!module_->ReadData(&requests_[requestNumber_])) {
+        notifyError("E2010: initial ReadData failed");
+        closeIoEvents();
+        return false;
     }
 
     if (!module_->START_ADC()) {
+        module_->STOP_ADC();
         notifyError("E2010: START_ADC failed");
-        stopAndDrainIo();
         closeIoEvents();
         return false;
     }
 
     stopRequested_ = false;
     running_ = true;
-    try {
-        readerThread_ = std::thread(&E2010SampleSource::readerLoop, this);
-    } catch (...) {
-        running_ = false;
-        stopAndDrainIo();
-        closeIoEvents();
-        notifyError("E2010: cannot start reader thread");
-        return false;
-    }
+    readerThread_ = std::thread(&E2010SampleSource::readerLoop, this);
     return true;
 }
 
@@ -330,76 +289,48 @@ void E2010SampleSource::close() noexcept
 
 void E2010SampleSource::readerLoop()
 {
-    using Clock = std::chrono::steady_clock;
-    auto nextStateCheck = Clock::now() + std::chrono::seconds(1);
-    std::size_t index = 0;
+    DWORD bytesTransferred = 0;
 
-    try {
-        while (!stopRequested_.load()) {
-            HANDLE waitObjects[2] = {stopEvent_, overlap_[index].hEvent};
-            const DWORD waitResult = WaitForMultipleObjects(
-                2, waitObjects, FALSE, requests_[index].TimeOut);
+    while (!stopRequested_.load()) {
+        requestNumber_ ^= 1;
 
-            if (waitResult == WAIT_OBJECT_0) break;
-            if (waitResult == WAIT_TIMEOUT) {
-                // TimeOut не завершает асинхронный запрос. Не переиспользуем OVERLAPPED.
-                notifyError("E2010: data wait timeout");
-                break;
-            }
-            if (waitResult != WAIT_OBJECT_0 + 1) {
-                notifyError("E2010: WaitForMultipleObjects failed");
-                break;
-            }
+        if (!module_->ReadData(&requests_[requestNumber_])) {
+            notifyError("E2010: ReadData failed");
+            break;
+        }
 
-            DWORD bytesTransferred = 0;
-            if (!GetOverlappedResult(moduleHandle_, &overlap_[index], &bytesTransferred, FALSE)) {
+        HANDLE waitObjects[2] = {
+            requests_[requestNumber_ ^ 1].Overlapped->hEvent,
+            stopEvent_
+        };
+        const DWORD waitResult = WaitForMultipleObjects(
+            2, waitObjects, FALSE, requests_[requestNumber_ ^ 1].TimeOut);
+
+        if (waitResult == WAIT_OBJECT_0) {
+            if (!GetOverlappedResult(
+                    moduleHandle_, requests_[requestNumber_ ^ 1].Overlapped,
+                    &bytesTransferred, FALSE)) {
                 notifyError("E2010: GetOverlappedResult failed, code="
                             + std::to_string(GetLastError()));
                 break;
             }
-            pending_[index] = false;
-
-            if (bytesTransferred % sizeof(int16_t) != 0
-                || bytesTransferred / sizeof(int16_t) != requests_[index].NumberOfWordsToPass
-                || bytesTransferred / sizeof(int16_t) > buffers_[index].size()) {
-                notifyError("E2010: incomplete or invalid ADC read");
-                break;
-            }
 
             const auto words = static_cast<std::size_t>(bytesTransferred / sizeof(int16_t));
-            const auto* begin = buffers_[index].data();
-            std::vector<int16_t> samples(begin, begin + words);
-
-            // Сначала возвращаем освободившийся буфер драйверу, потом передаём данные.
-            if (!submitRead(index)) {
-                notifyError("E2010: ReadData failed");
-                break;
+            if (words > 0 && samplesCallback_) {
+                const auto* begin = buffers_[requestNumber_ ^ 1].data();
+                samplesCallback_(std::vector<int16_t>(begin, begin + words));
             }
-            index = (index + 1) % requestCount_;
-
-            if (Clock::now() >= nextStateCheck) {
-                DATA_STATE_E2010 state{};
-                if (!module_->GET_DATA_STATE(&state)) {
-                    notifyError("E2010: GET_DATA_STATE failed");
-                    break;
-                }
-                if (state.BufferOverrun & (1u << BUFFER_OVERRUN_E2010)) {
-                    notifyError("E2010: ADC buffer overrun, samples lost; FIFO max="
-                                + std::to_string(state.MaxOfBufferFillingPercent) + "%");
-                    break;
-                }
-                nextStateCheck = Clock::now() + std::chrono::seconds(1);
-            }
-
-            if (samplesCallback_) samplesCallback_(std::move(samples));
+        } else if (waitResult == WAIT_OBJECT_0 + 1) {
+            break;
+        } else if (waitResult == WAIT_TIMEOUT) {
+            notifyError("E2010: data wait timeout");
+        } else {
+            notifyError("E2010: WaitForMultipleObjects failed");
+            break;
         }
-    } catch (const std::exception& error) {
-        notifyError(std::string("E2010: reader exception: ") + error.what());
-    } catch (...) {
-        notifyError("E2010: reader exception");
     }
 
-    stopAndDrainIo();
+    if (module_) module_->STOP_ADC();
     running_ = false;
 }
 
