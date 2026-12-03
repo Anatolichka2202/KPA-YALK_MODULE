@@ -14,6 +14,16 @@ std::mutex exchangeMutex;
 std::map<std::string, bool> needsClear;
 }
 
+void prepareV7Session(VisaInstrument& instrument)
+{
+    std::lock_guard<std::mutex> lock(exchangeMutex);
+    auto& dirty = needsClear[instrument.resourceName()];
+    if (dirty) {
+        instrument.clear();
+        dirty = false;
+    }
+}
+
 double readV7Voltage(VisaInstrument& instrument, const std::string& command)
 {
     std::lock_guard<std::mutex> lock(exchangeMutex);

@@ -11,6 +11,7 @@ struct V7Config {
 };
 
 // Reuse an already opened VISA session for a series of readings.
+void prepareV7Session(VisaInstrument& instrument);
 double readV7Voltage(VisaInstrument& instrument, const std::string& command);
 double readV7Voltage(const V7Config& config);
 

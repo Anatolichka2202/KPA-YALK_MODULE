@@ -267,7 +267,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                                    const std::function<CodeRange()>& capture,
                                    const std::function<void(const DrivenAnalogResult&, const QString&)>& publish,
                                    unsigned holdMilliseconds = 0, bool singleDiagnostic = false,
-                                   const std::string& v7Resource = {})
+                                   const std::string& v7Resource = {}, bool verifyV7BeforeRetry = false)
 {
     DrivenAnalogResult result;
     try {
@@ -304,6 +304,13 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
         try {
             meterSession = std::make_unique<tu::hardware::VisaInstrument>(meter.visa);
             result.v7Resource = meterSession->resourceName();
+            // При подтверждённом OFF очистить незавершённый обмен до любых
+            // воздействий; при повторе дополнительно получить новый ответ В7.
+            tu::hardware::prepareV7Session(*meterSession);
+            if (verifyV7BeforeRetry) {
+                publish(result, QStringLiteral("В7: проверка связи при выключенном воздействии."));
+                tu::hardware::readV7Voltage(*meterSession, meter.dcVoltageCommand);
+            }
         } catch (const std::exception& error) {
             result.v7Failed = true;
             throw std::runtime_error(std::string("В7: открытие VISA: ") + error.what());
@@ -2727,7 +2734,7 @@ struct BrpTuWindow::Impl {
                                                        : QFuture<PowerTelemetry>{};
         watcher->setFuture(QtConcurrent::run([this, profile = discoveredStand, host = scenarioIsdHost,
                                              rs485 = selectedPort(), previousPoll, target, id,
-                                             v7Resource = std::move(v7Resource), targetWindow = checks[check].targetWindowVolts,
+                                             v7Resource = std::move(v7Resource), v7Retry, targetWindow = checks[check].targetWindowVolts,
                                              route = checks[check].relayRoutes.at(channel)]() mutable {
             if (previousPoll.isValid()) previousPoll.waitForFinished();
             return driveAnalogPoint(root, profile, host, rs485, route, target, targetWindow, cancelAnalog, [this] {
@@ -2753,7 +2760,7 @@ struct BrpTuWindow::Impl {
                     showAutomaticMeasurement(sample);
                     if (!analogStop) setProgress(phase);
                 }, Qt::QueuedConnection);
-            }, 0, false, v7Resource);
+            }, 0, false, v7Resource, v7Retry);
         }));
     }
 
