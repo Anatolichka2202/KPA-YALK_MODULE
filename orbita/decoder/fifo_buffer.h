@@ -50,6 +50,8 @@ public:
 
     // Получить количество доступных битов
     size_t available() const;
+    uint64_t writtenBits() const noexcept { return written_bits_; }
+    uint64_t readBitPosition() const noexcept { return written_bits_ - count_; }
 
     // Проверить, пуст ли буфер
     bool empty() const;
@@ -65,6 +67,7 @@ private:
     size_t write_pos_;
     size_t read_pos_;
     size_t count_;
+    uint64_t written_bits_ = 0;
 
 };
 

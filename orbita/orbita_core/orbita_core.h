@@ -17,6 +17,7 @@
 #include "../decoder/bitstream_recover.h"
 #include "../decoder/fifo_buffer.h"
 #include "channel_registry.h"
+#include "group_sample_origin.h"
 
 namespace orbita {
 
@@ -62,6 +63,7 @@ public:
     bool isBoardTimeFresh(std::chrono::milliseconds maxAge) const;
     void setDataCallback(DataCallback cb);
     void setGroupCallback(GroupCallback cb);
+    void setGroupOriginCallback(GroupOriginCallback cb);
 
 private:
     std::unique_ptr<FrameDecoder> decoder_;
@@ -72,6 +74,8 @@ private:
     // Битовый конвейер
     FifoBuffer          bitFifo_;
     BitstreamRecoverer  recoverer_;
+    GroupSampleOrigin groupOrigin_;
+    uint64_t rawSampleOffset_ = 0;
 
     // Реестр каналов (RCU snapshot)
     ChannelRegistry     registry_;
@@ -117,6 +121,7 @@ private:
     // Push-колбэк
     DataCallback data_callback_;
     GroupCallback group_callback_;
+    GroupOriginCallback group_origin_callback_;
     std::mutex   callback_mutex_;
 
     // Приватные методы

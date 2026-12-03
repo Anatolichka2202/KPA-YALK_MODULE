@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,8 @@ public:
     // Проверяется владельцем после завершения stop(), отдельно от ошибки чтения.
     virtual const char* stopError() const noexcept { return nullptr; }
     virtual bool isRunning() const noexcept = 0;
+    // Консервативная граница отсчётов текущего сеанса; nullopt — неизвестна.
+    virtual std::optional<std::uint64_t> freshSampleFence() const noexcept { return std::nullopt; }
 
     virtual void setSamplesCallback(SamplesCallback callback) = 0;
     virtual void setErrorCallback(ErrorCallback callback) = 0;

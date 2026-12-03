@@ -2676,8 +2676,15 @@ struct BrpTuWindow::Impl {
                 if (result.stimulus) detail += stimulusDetail(*result.stimulus);
                 finishPoint(detail + receivedVoltages(result), RunVerdict::Error);
             } else if (!result.before || !result.after || !result.codes.count || result.codes.fillCount) {
+                QString freshness;
+                {
+                    std::lock_guard<std::mutex> lock(dataMutex);
+                    freshness = QStringLiteral(" Барьер M16: %1; отброшено групп %2.")
+                        .arg(captureFreshFence ? QString::number(static_cast<qulonglong>(*captureFreshFence)) : QStringLiteral("не установлен"))
+                        .arg(captureRejectedGroups);
+                }
                 finishPoint(pointName() + QStringLiteral(" Нет полного набора свежих отсчётов M16. Воздействие снято.")
-                    + receivedVoltages(result), RunVerdict::Error);
+                    + freshness + receivedVoltages(result), RunVerdict::Error);
             } else {
                 {
                     std::lock_guard<std::mutex> lock(dataMutex);
@@ -3589,16 +3596,16 @@ struct BrpTuWindow::Impl {
                 });
                 decoder->setInvertSignal(m8Invert->isChecked());
                 if (!m8Mode) {
-                    decoder->setGroupCallback([this](const auto& words, int group, int cycle) {
-                        consume(words, group, cycle);
+                    decoder->setGroupOriginCallback([this](const auto& words, int group, int cycle, std::optional<uint64_t> origin) {
+                        consume(words, group, cycle, origin);
                     });
                 }
             } else
 #endif
             {
                 decoder = std::make_unique<orbita::Orbita>(orbita::Informativity::M16, sampleRate);
-                decoder->setGroupCallback([this](const auto& words, int group, int cycle) {
-                    consume(words, group, cycle);
+                decoder->setGroupOriginCallback([this](const auto& words, int group, int cycle, std::optional<uint64_t> origin) {
+                    consume(words, group, cycle, origin);
                 });
             }
             bridge = std::make_unique<miltech::integration::OrbitaSampleBridge>(*source, *decoder);
@@ -3650,7 +3657,7 @@ struct BrpTuWindow::Impl {
         return !counterTxWorker || counterTxWorker->isFinished();
     }
 
-    void consume(const std::vector<uint16_t>& words, int group, int cycle)
+    void consume(const std::vector<uint16_t>& words, int group, int cycle, std::optional<uint64_t> origin)
     {
         std::lock_guard<std::mutex> lock(dataMutex);
         if (yasm) yasm->consume(words, group, cycle);
@@ -3747,6 +3754,13 @@ struct BrpTuWindow::Impl {
             }
         }
         if (!reading || groupCount == captureGroupTarget || groupGap) return;
+        // Время callback не является временем захвата. Не смешиваем старые группы.
+        if (!simulation && (!captureFreshFence || !origin || *origin < *captureFreshFence)) {
+            ++captureRejectedGroups;
+            if (groupCount) groupGap = true;
+            return;
+        }
+        if (!groupCount) captureFirstOrigin = origin;
         if (group < 1 || group > 32 || cycle < 1 || cycle > 4 || words.size() != groupWords) {
             groupGap = true;
             return;
@@ -4351,6 +4365,9 @@ struct BrpTuWindow::Impl {
             codes.raw.reserve(voltageCaptureSamples);
         }
         captureStartedUtc = QDateTime::currentDateTimeUtc();
+        captureFreshFence = !simulation && source ? source->freshSampleFence() : std::nullopt;
+        captureFirstOrigin.reset();
+        captureRejectedGroups = 0;
         minimumTrace.clear();
         maximumTrace.clear();
         groupCount = 0;
@@ -4438,6 +4455,9 @@ struct BrpTuWindow::Impl {
             out << "# mode=" << mode << "\n# source=" << (simulation ? "simulation" : "stand")
                 << "\n# address=" << QString::fromStdString(check.addresses.at(channel))
                 << "\n# capture_start_utc=" << captureStartedUtc.toString(Qt::ISODateWithMs)
+                << "\n# freshness_fence_sample=" << (captureFreshFence ? QString::number(static_cast<qulonglong>(*captureFreshFence)) : QString{})
+                << "\n# first_group_lower_sample=" << (captureFirstOrigin ? QString::number(static_cast<qulonglong>(*captureFirstOrigin)) : QString{})
+                << "\n# freshness_rejected_groups=" << captureRejectedGroups
                 << "\n# run=" << runId << "\n# point=" << step << "\n# point_id=" << pointId
                 << "\n# target_v=" << val(target) << "\n# v7_before_v=" << val(before)
                 << "\n# v7_after_v=" << val(after)
@@ -4677,7 +4697,11 @@ struct BrpTuWindow::Impl {
             else if (manualBoardTime) manualBoardTime->setText(stoppedTime);
             auto oldBridge = std::move(bridge);
             auto oldDecoder = std::move(decoder);
-            auto oldSource = std::move(source);
+            std::unique_ptr<ISampleSource> oldSource;
+            {
+                std::lock_guard<std::mutex> lock(dataMutex);
+                oldSource = std::move(source);
+            }
             auto device = std::exchange(poweredDevice, std::nullopt);
             const bool simulatedPower = std::exchange(simulatedPowerActive, false);
             const bool recordOff = device.has_value() || simulatedPower;
@@ -4950,6 +4974,8 @@ struct BrpTuWindow::Impl {
     QTimer refresh, powerMonitor;
     QElapsedTimer gateClock, captureClock;
     QDateTime captureStartedUtc;
+    std::optional<uint64_t> captureFreshFence, captureFirstOrigin;
+    unsigned captureRejectedGroups = 0;
     std::unique_ptr<ISampleSource> source;
     std::unique_ptr<orbita::Orbita> decoder;
     std::unique_ptr<miltech::integration::OrbitaSampleBridge> bridge;

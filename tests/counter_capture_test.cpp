@@ -1,5 +1,7 @@
 #include "orbita_stand/sample_source.h"
 #include "procedures/counter_capture_recovery.h"
+#include "hardware/capture_freshness.h"
+#include "orbita/orbita_core/group_sample_origin.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -49,6 +51,29 @@ void checkDeniedRetry()
     require(!retry.schedule(overrun, true, false, false), "failed stop left retry available");
 }
 
+void checkFreshness()
+{
+    using orbita::stand::continuousCaptureFence;
+    constexpr std::size_t batch = 1048576;
+    const auto fence = continuousCaptureFence(batch * 2, batch, 4, 0.2, 10000000);
+    require(fence && *fence == batch * 11, "fence does not include pending I/O and FIFO");
+    const auto backlog = continuousCaptureFence(0, batch, 4, 3.0, 10000000);
+    require(backlog && *backlog == 30000000 + batch, "clock bound did not cover acquisition backlog");
+    require(!continuousCaptureFence(0, batch, 4, 1, 0), "unknown source clock accepted");
+    orbita::GroupSampleOrigin origin;
+    origin.append(0, 100, 0);
+    require(origin.finishGroup(80) == 0, "first group origin wrong");
+    origin.append(100, 200, 1000);
+    require(origin.finishGroup(130) == 0, "straddling group marked fresh");
+    require(origin.finishGroup(190) == 1000, "complete new group rejected");
+    origin.append(200, 300, 1800);
+    require(origin.finishGroup(220) == 1000, "old tail marked fresh");
+    require(origin.finishGroup(280) == 1800, "fresh group origin lost");
+    require(!origin.finishGroup(310), "untracked flush accepted");
+    origin.reset();
+    require(!origin.finishGroup(10), "previous session origin retained");
+}
+
 void checkFifoConfig()
 {
     using orbita::stand::createE2010SampleSource;
@@ -90,6 +115,7 @@ void checkBufferConfig()
 int main()
 {
     try {
+        checkFreshness();
         checkSingleRetry();
         checkDeniedRetry();
         checkFifoConfig();

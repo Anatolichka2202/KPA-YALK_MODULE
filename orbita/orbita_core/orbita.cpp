@@ -82,5 +82,6 @@ bool Orbita::isBoardTimeFresh(std::chrono::milliseconds maxAge) const {
 }
 void Orbita::setDataCallback(DataCallback cb) { ctx_->setDataCallback(std::move(cb)); }
 void Orbita::setGroupCallback(GroupCallback cb) { ctx_->setGroupCallback(std::move(cb)); }
+void Orbita::setGroupOriginCallback(GroupOriginCallback cb) { ctx_->setGroupOriginCallback(std::move(cb)); }
 
 } // namespace orbita

@@ -136,7 +136,7 @@ void Context::start() {
         // Кадровой анализатор читает группы целиком и может работать без
         // подписки на последний отсчёт отдельных каналов.
         std::lock_guard<std::mutex> lock(callback_mutex_);
-        if (!group_callback_)
+        if (!group_callback_ && !group_origin_callback_)
             throw orbita_error("No channels or group callback configured.");
     }
 
@@ -151,6 +151,8 @@ void Context::start() {
     }
     bitFifo_.reset();
     recoverer_.reset();
+    groupOrigin_.reset();
+    rawSampleOffset_ = 0;
     {
         std::lock_guard<std::recursive_mutex> lock(decoder_mutex_);
         decoder_->reset();
@@ -290,6 +292,7 @@ void Context::decoderLoop() {
                 std::lock_guard<std::recursive_mutex> lock(decoder_mutex_);
                 bitFifo_.reset();
                 recoverer_.reset();
+                groupOrigin_.reset();
                 recoverer_.setPolarity(inverted ? BitstreamRecoverer::INVERTED : BitstreamRecoverer::NORMAL);
                 decoder_->reset();
             }
@@ -297,7 +300,13 @@ void Context::decoderLoop() {
             // АЦП. Ровный начальный блок не задаёт порог на весь сеанс.
             if (!recoverer_.isThresholdComputed() || samples.size() >= 100000)
                 recoverer_.computeThreshold(samples.data(), samples.size(), 100000);
+            const auto firstSample = rawSampleOffset_;
+            const auto carry = recoverer_.pendingSamples();
+            const auto firstBit = bitFifo_.writtenBits();
             recoverer_.processSamples(samples.data(), samples.size());
+            rawSampleOffset_ += samples.size();
+            groupOrigin_.append(firstBit, bitFifo_.writtenBits(),
+                firstSample >= carry ? firstSample - carry : 0);
             std::lock_guard<std::recursive_mutex> lock(decoder_mutex_);
             decoder_->process();
             publishDecoderStats();
@@ -327,6 +336,8 @@ void Context::decoderLoop() {
 void Context::onDecoderGroup(const std::vector<uint16_t>& group12,
                              int groupNum, int ciklNum)
 {
+    const auto origin = m8Decoder_ ? std::optional<uint64_t>{}
+        : groupOrigin_.finishGroup(bitFifo_.readBitPosition());
     if (paused_.load()) return;
 
     // 1) Бортовое время — независимо от наличия каналов
@@ -402,12 +413,15 @@ void Context::onDecoderGroup(const std::vector<uint16_t>& group12,
     // 4) Push-колбэк
     DataCallback cb;
     GroupCallback groupCb;
+    GroupOriginCallback originCb;
     {
         std::lock_guard<std::mutex> lk(callback_mutex_);
         cb = data_callback_;
         groupCb = group_callback_;
+        originCb = group_origin_callback_;
     }
     if (groupCb) groupCb(group12, groupNum, ciklNum);
+    if (originCb) originCb(group12, groupNum, ciklNum, origin);
     if (cb) {
         publishDecoderStats(); // Вызывается из process() под блокировкой декодера.
         if (!haveValues) { /* МТВ-only снапшот */ }
@@ -515,6 +529,11 @@ void Context::setDataCallback(DataCallback cb) {
 void Context::setGroupCallback(GroupCallback cb) {
     std::lock_guard<std::mutex> lock(callback_mutex_);
     group_callback_ = std::move(cb);
+}
+
+void Context::setGroupOriginCallback(GroupOriginCallback cb) {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    group_origin_callback_ = std::move(cb);
 }
 
 } // namespace orbita

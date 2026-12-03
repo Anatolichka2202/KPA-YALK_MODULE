@@ -81,6 +81,9 @@ using DataCallback = std::function<void(const Snapshot&)>;
 /// В M8 номер цикла отсчитывается от первого захваченного маркера цикла.
 using GroupCallback = std::function<void(const std::vector<uint16_t>& words,
                                          int group, int cycle)>;
+// Нижняя граница позиции исходного отсчёта всей группы M16.
+using GroupOriginCallback = std::function<void(const std::vector<uint16_t>& words,
+    int group, int cycle, std::optional<uint64_t> firstSample)>;
 
 struct GroupChannelLayout {
     std::size_t firstWord; ///< Индекс от нуля в каждой группе.
@@ -170,6 +173,7 @@ public:
     /// Push-уведомление о новых данных (для серверного режима / RuleEngine).
     void setDataCallback(DataCallback cb);
     void setGroupCallback(GroupCallback cb);
+    void setGroupOriginCallback(GroupOriginCallback cb);
 
 private:
     std::unique_ptr<Context> ctx_;

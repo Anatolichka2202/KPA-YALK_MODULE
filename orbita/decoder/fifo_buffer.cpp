@@ -13,6 +13,7 @@ FifoBuffer::FifoBuffer()
 
 void FifoBuffer::push(uint8_t bit) {
     data_[write_pos_] = bit ? 1 : 0;
+    ++written_bits_;
     write_pos_ = (write_pos_ + 1) % FIFO_SIZE;
     if (count_ < FIFO_SIZE) {
         ++count_;
@@ -79,6 +80,7 @@ bool FifoBuffer::full() const {
 void FifoBuffer::reset() {
     read_pos_ = write_pos_;
     count_ = 0;
+    written_bits_ = 0;
     // Очистка данных не требуется – при записи старые значения перезапишутся
 }
 

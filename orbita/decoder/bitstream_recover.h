@@ -31,6 +31,7 @@ public:
     // Для отладки
     int getThreshold() const { return threshold_; }
     bool isThresholdComputed() const { return threshold_computed_; }
+    size_t pendingSamples() const noexcept { return static_cast<size_t>(numUp_) + static_cast<size_t>(numDown_); }
 
         static int calcOutStep(int count);
 private:
