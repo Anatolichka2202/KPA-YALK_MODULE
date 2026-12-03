@@ -10,6 +10,8 @@ struct V7Config {
     std::string dcVoltageCommand;
 };
 
+// Reuse an already opened VISA session for a series of readings.
+double readV7Voltage(VisaInstrument& instrument, const std::string& command);
 double readV7Voltage(const V7Config& config);
 
 } // namespace tu::hardware

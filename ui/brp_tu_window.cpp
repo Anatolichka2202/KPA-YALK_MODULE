@@ -112,7 +112,10 @@ tu::hardware::V7Config loadV7(const QDir& root)
 MeterReading readMeter(const QDir& root)
 {
     try {
-        return {tu::hardware::readV7Voltage(loadV7(root)), {}};
+        auto config = loadV7(root);
+        // Такой же предел ожидания I/O, как при автоматической точке.
+        config.visa.timeoutMilliseconds = std::min(config.visa.timeoutMilliseconds, 3000u);
+        return {tu::hardware::readV7Voltage(config), {}};
     } catch (const std::exception& error) {
         return {0, QString::fromUtf8(error.what())};
     }
@@ -282,6 +285,18 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
         auto meter = loadV7(root);
         // Ограничиваем ожидание ответа В7 при включённом воздействии.
         meter.visa.timeoutMilliseconds = std::min(meter.visa.timeoutMilliseconds, 3000u);
+        if (cancelled.load()) return result;
+        // Поиск ресурса и открытие VISA выполняем при подтверждённом OFF,
+        // а не между включением воздействия и снятием результата.
+        publish(result, QStringLiteral("Подключение В7 (VISA) до включения воздействия."));
+        tu::hardware::VisaInstrument meterSession(meter.visa);
+        const auto measureV7 = [&](const char* phase) {
+            try {
+                return tu::hardware::readV7Voltage(meterSession, meter.dcVoltageCommand);
+            } catch (const std::exception& error) {
+                throw std::runtime_error(std::string("В7: ") + phase + ": " + error.what());
+            }
+        };
         const AnalogPointIo io{
             [&] {
                 rememberPendingPowerOff(config, PendingIsdRoute{host, route.signalRelay, route.returnRelay,
@@ -325,7 +340,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                 publish(result, QStringLiteral("Считывается В7 до захвата M16."));
                 QString meterError;
                 try {
-                    result.before = tu::hardware::readV7Voltage(meter);
+                    result.before = measureV7("до захвата M16");
                 } catch (const std::exception& error) {
                     if (!holdMilliseconds) throw;
                     meterError = QString::fromUtf8(error.what());
@@ -346,7 +361,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                         : QStringLiteral("В7 вне окна уставки. Записывается одна выборка M16, затем OFF."));
                     result.codes = capture();
                     if (cancelled.load()) return;
-                    if (result.before) result.after = tu::hardware::readV7Voltage(meter);
+                    if (result.before) result.after = measureV7("после диагностического захвата M16");
                     if (!result.codes.count || result.codes.fillCount)
                         throw std::runtime_error("Нет целостной выборки M16 при удержании.");
                     if (!meterError.isEmpty())
@@ -361,7 +376,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                     while (!cancelled.load() && hold.elapsed() < holdMilliseconds) {
                         if (!checkOutput())
                             throw std::runtime_error("АКИП вышел из окна удержания.");
-                        const auto liveVoltage = tu::hardware::readV7Voltage(meter);
+                        const auto liveVoltage = measureV7("во время удержания");
                         if (!std::isfinite(liveVoltage) || std::abs(liveVoltage - target) > targetWindow)
                             throw std::runtime_error("В7 вышел из окна удержания.");
                         publish(result, QStringLiteral("Удержание: АКИП %1 В · %2 А; В7 %3 В · %4 с.")
@@ -377,7 +392,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                 result.codes = capture();
                 if (!cancelled.load() && result.codes.count) {
                     publish(result, QStringLiteral("Считывается В7 после захвата M16."));
-                    result.after = tu::hardware::readV7Voltage(meter);
+                    result.after = measureV7("после захвата M16");
                     if (cancelled.load()) return;
                     if (!checkOutput())
                         throw std::runtime_error("АКИП вышел из окна уставки после захвата M16.");
@@ -701,7 +716,8 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         result.errors[0] = QString::fromUtf8(exception.what());
     }
     try {
-        tu::hardware::readV7Voltage(loadV7(root));
+        const auto reading = readMeter(root);
+        if (!reading.error.isEmpty()) result.errors[1] = reading.error;
     } catch (const std::exception& exception) {
         result.errors[1] = QString::fromUtf8(exception.what());
     }
