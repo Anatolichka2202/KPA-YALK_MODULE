@@ -2694,8 +2694,7 @@ struct BrpTuWindow::Impl {
         if (sample.after && sample.codes.count && !sample.codes.fillCount) {
             const auto compared = compareVoltage(*checks.at(activeCheck).scale, sample.codes,
                 *sample.before, *sample.after);
-            difference = voltageText(page->flow()->voltageAverageEnabled()
-                ? compared.maximumAveragedErrorVolts : std::optional(compared.maximumErrorVolts));
+            difference = voltageText(compared.maximumAveragedErrorVolts);
         }
         page->setVoltage(voltageText(sample.before), voltageText(sample.after), difference);
     }
@@ -3002,6 +3001,9 @@ struct BrpTuWindow::Impl {
                     throw std::runtime_error("Стенд занят или требуется восстановление OFF");
                 verifyStimulusSupplyOff(discoverPowerPorts(loadStand(root), rs485), rs485);
                 tu::hardware::IsdRouter router({host.toStdString()});
+                // На стенде при 150 мс в окно попадали оба состояния Uск1 и Uск4.
+                // При паузе 1 с оба канала дали устойчивые окна во всех повторных замерах.
+                constexpr auto settle = std::chrono::seconds(1);
                 const auto sample = [this] {
                     beginFrameCapture();
                     for (;;) {
@@ -3016,6 +3018,7 @@ struct BrpTuWindow::Impl {
                     }
                 };
                 router.setSwitch(2, route.relay, false);
+                std::this_thread::sleep_for(settle);
                 const auto openBefore = sample();
                 if (!openBefore.count || openBefore.fillCount)
                     return ManualIsdResult{true, QStringLiteral("До замыкания нет целого окна M16 · OFF подтверждён")};
@@ -3023,12 +3026,12 @@ struct BrpTuWindow::Impl {
                 std::exception_ptr failure;
                 try {
                     router.setSwitch(2, route.relay, true);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                    std::this_thread::sleep_for(settle);
                     closed = sample();
                 } catch (...) { failure = std::current_exception(); }
                 router.setSwitch(2, route.relay, false);
                 if (failure) std::rethrow_exception(failure);
-                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                std::this_thread::sleep_for(settle);
                 const auto openAfter = sample();
                 const auto describe = [](const CodeRange& window) {
                     if (!window.count || window.fillCount) return QStringLiteral("нет целого M16");
@@ -4201,7 +4204,7 @@ struct BrpTuWindow::Impl {
                 << "\n# target_v=" << val(target) << "\n# v7_before_v=" << val(before)
                 << "\n# v7_after_v=" << val(after)
                 << "\n# sample_count=" << sample.count << "\n# fill_count=" << sample.fillCount
-                << "\n# evaluation_method=" << (page->flow()->voltageAverageEnabled() ? "average16" : "instantaneous")
+                << "\n# evaluation_method=" << (useAveragedVoltage() ? "average16" : "instantaneous")
                 << "\n# average_window_samples=" << static_cast<qulonglong>(voltageAverageSamples)
                 << "\n# average_window_count=" << static_cast<qulonglong>(averages.size())
                 << "\n# max_error_raw_v=" << val(compared ? std::optional(compared->maximumErrorVolts) : std::nullopt)
@@ -4281,6 +4284,12 @@ struct BrpTuWindow::Impl {
 #endif
     }
 
+    bool useAveragedVoltage() const
+    {
+        // Вердикт ТУ всегда определяется усреднением. Переключатель относится к ручным замерам.
+        return currentStage >= 0 || page->flow()->voltageAverageEnabled();
+    }
+
     void meterResult(const MeterReading& result, bool after,
                      const std::optional<tu::hardware::PowerState>& stimulus = std::nullopt)
     {
@@ -4303,7 +4312,7 @@ struct BrpTuWindow::Impl {
         }
         const auto compared = compareVoltage(scale, codes, referenceBefore, result.volts);
         const auto format = [](double volts) { return QString::number(volts, 'f', 3); };
-        const bool average = page->flow()->voltageAverageEnabled();
+        const bool average = useAveragedVoltage();
         const auto selectedError = average ? compared.maximumAveragedErrorVolts : std::optional(compared.maximumErrorVolts);
         const auto averagedText = compared.maximumAveragedErrorVolts
             ? format(*compared.maximumAveragedErrorVolts) + QStringLiteral(" В") : QStringLiteral("нет оценки");

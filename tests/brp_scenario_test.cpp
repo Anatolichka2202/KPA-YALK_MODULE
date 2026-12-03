@@ -653,8 +653,10 @@ void testScenarioAndReport()
     auto* revealSkip = window.findChild<QPushButton*>("tuSkipRevealHotspot");
     auto* rows = window.findChild<QTableWidget*>("tuReportTable");
     auto* graph = window.findChild<QWidget*>("tuStageHistory");
+    auto* engineeringMethod = window.findChild<QComboBox*>("brpVoltageMethod");
     require(mode && serial && name && yasmCodes && manual && back && readiness
-        && skip && revealSkip && rows && graph, "TU screens are incomplete");
+        && skip && revealSkip && rows && graph && engineeringMethod, "TU screens are incomplete");
+    engineeringMethod->setCurrentIndex(1);
 
     const auto selectInterface = [&](int index) {
         require(manual->isVisible(), "manual controls are missing on the selection screen");
