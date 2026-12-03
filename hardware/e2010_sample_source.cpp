@@ -216,27 +216,67 @@ bool E2010SampleSource::open()
     return true;
 }
 
+bool E2010SampleSource::submitRead(std::size_t index)
+{
+    if (pending_[index]) return false;
+    auto& overlap = overlap_[index];
+    const HANDLE event = overlap.hEvent;
+    ZeroMemory(&overlap, sizeof(overlap));
+    overlap.hEvent = event;
+    if (!ResetEvent(event)) return false;
+    requests_[index].NumberOfWordsToPass = static_cast<DWORD>(bufferWords_);
+    requests_[index].NumberOfWordsPassed = 0;
+    if (!module_->ReadData(&requests_[index])) return false;
+    pending_[index] = true;
+    return true;
+}
+
+void E2010SampleSource::stopAndDrainIo() noexcept
+{
+    if (!module_) return;
+    // CancelIoEx лишь запрашивает отмену. Буфер и OVERLAPPED должны
+    // оставаться живыми до завершения каждого принятого драйвером запроса.
+    for (std::size_t i = 0; i < requestCount_; ++i) {
+        if (pending_[i]) CancelIoEx(moduleHandle_, &overlap_[i]);
+    }
+    if (!module_->STOP_ADC()) notifyError("E2010: STOP_ADC failed");
+    for (std::size_t i = 0; i < requestCount_; ++i) {
+        if (!pending_[i]) continue;
+        DWORD bytesTransferred = 0;
+        if (!GetOverlappedResult(moduleHandle_, &overlap_[i], &bytesTransferred, TRUE)
+            && GetLastError() != ERROR_OPERATION_ABORTED) {
+            notifyError("E2010: I/O completion during stop failed");
+        }
+        pending_[i] = false;
+    }
+}
+
 bool E2010SampleSource::start()
 {
     if (running_.load()) return true;
     if (!open() || !module_) return false;
 
+    if (readerThread_.joinable()) readerThread_.join();
     closeIoEvents();
+    // Lusbapi 3.3, §§4.5.2–4.5.3: STOP_ADC перед новым сбором.
+    if (!module_->STOP_ADC()) {
+        notifyError("E2010: STOP_ADC before start failed");
+        return false;
+    }
     stopEvent_ = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     if (!stopEvent_) {
         notifyError("E2010: cannot create stop event");
         return false;
     }
 
-    for (int index = 0; index < 2; ++index) {
+    for (std::size_t index = 0; index < requestCount_; ++index) {
         ZeroMemory(&overlap_[index], sizeof(OVERLAPPED));
-        overlap_[index].hEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+        overlap_[index].hEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
         if (!overlap_[index].hEvent) {
             notifyError("E2010: cannot create I/O event");
             closeIoEvents();
             return false;
         }
-
         requests_[index].Buffer = buffers_[index].data();
         requests_[index].NumberOfWordsToPass = static_cast<DWORD>(bufferWords_);
         requests_[index].NumberOfWordsPassed = 0;
@@ -245,25 +285,33 @@ bool E2010SampleSource::start()
             static_cast<DWORD>(static_cast<double>(bufferWords_) / adcParams_.AdcRate) + 1000u;
     }
 
-    requestNumber_ = 0;
-    // Восстановлена схема захвата, на которой работала аппаратная проверка:
-    // один первый запрос, второй выдаётся до ожидания предыдущего.
-    if (!module_->ReadData(&requests_[requestNumber_])) {
-        notifyError("E2010: initial ReadData failed");
-        closeIoEvents();
-        return false;
+    // Lusbapi 3.3, §4.5.6: очередь независимых запросов до START_ADC.
+    for (std::size_t index = 0; index < requestCount_; ++index) {
+        if (!submitRead(index)) {
+            notifyError("E2010: initial ReadData failed");
+            stopAndDrainIo();
+            closeIoEvents();
+            return false;
+        }
     }
-
     if (!module_->START_ADC()) {
-        module_->STOP_ADC();
         notifyError("E2010: START_ADC failed");
+        stopAndDrainIo();
         closeIoEvents();
         return false;
     }
 
     stopRequested_ = false;
     running_ = true;
-    readerThread_ = std::thread(&E2010SampleSource::readerLoop, this);
+    try {
+        readerThread_ = std::thread(&E2010SampleSource::readerLoop, this);
+    } catch (...) {
+        running_ = false;
+        stopAndDrainIo();
+        closeIoEvents();
+        notifyError("E2010: cannot start reader thread");
+        return false;
+    }
     return true;
 }
 
@@ -276,7 +324,7 @@ void E2010SampleSource::stop() noexcept
     stopRequested_ = true;
     if (stopEvent_) SetEvent(stopEvent_);
     if (readerThread_.joinable()) readerThread_.join();
-    if (module_) module_->STOP_ADC();
+    // readerLoop завершает все I/O перед выходом.
     closeIoEvents();
 }
 
@@ -289,48 +337,61 @@ void E2010SampleSource::close() noexcept
 
 void E2010SampleSource::readerLoop()
 {
-    DWORD bytesTransferred = 0;
+    std::size_t index = 0;
 
-    while (!stopRequested_.load()) {
-        requestNumber_ ^= 1;
+    try {
+        while (!stopRequested_.load()) {
+            HANDLE waitObjects[2] = {stopEvent_, overlap_[index].hEvent};
+            const DWORD waitResult = WaitForMultipleObjects(
+                2, waitObjects, FALSE, requests_[index].TimeOut);
+            if (waitResult == WAIT_OBJECT_0) break;
+            if (waitResult == WAIT_TIMEOUT) {
+                // Таймаут ожидания не означает завершения overlapped I/O.
+                notifyError("E2010: data wait timeout");
+                break;
+            }
+            if (waitResult != WAIT_OBJECT_0 + 1) {
+                notifyError("E2010: WaitForMultipleObjects failed");
+                break;
+            }
 
-        if (!module_->ReadData(&requests_[requestNumber_])) {
-            notifyError("E2010: ReadData failed");
-            break;
-        }
-
-        HANDLE waitObjects[2] = {
-            requests_[requestNumber_ ^ 1].Overlapped->hEvent,
-            stopEvent_
-        };
-        const DWORD waitResult = WaitForMultipleObjects(
-            2, waitObjects, FALSE, requests_[requestNumber_ ^ 1].TimeOut);
-
-        if (waitResult == WAIT_OBJECT_0) {
-            if (!GetOverlappedResult(
-                    moduleHandle_, requests_[requestNumber_ ^ 1].Overlapped,
-                    &bytesTransferred, FALSE)) {
+            DWORD bytesTransferred = 0;
+            if (!GetOverlappedResult(moduleHandle_, &overlap_[index], &bytesTransferred, FALSE)) {
                 notifyError("E2010: GetOverlappedResult failed, code="
                             + std::to_string(GetLastError()));
                 break;
             }
+            pending_[index] = false;
 
             const auto words = static_cast<std::size_t>(bytesTransferred / sizeof(int16_t));
-            if (words > 0 && samplesCallback_) {
-                const auto* begin = buffers_[requestNumber_ ^ 1].data();
-                samplesCallback_(std::vector<int16_t>(begin, begin + words));
+            // Неполный/повреждённый батч нельзя выдавать за непрерывный поток.
+            if (bytesTransferred % sizeof(int16_t) != 0 || words == 0
+                || words != requests_[index].NumberOfWordsToPass
+                || words > buffers_[index].size()) {
+                notifyError("E2010: incomplete or invalid ADC read");
+                break;
             }
-        } else if (waitResult == WAIT_OBJECT_0 + 1) {
-            break;
-        } else if (waitResult == WAIT_TIMEOUT) {
-            notifyError("E2010: data wait timeout");
-        } else {
-            notifyError("E2010: WaitForMultipleObjects failed");
-            break;
+
+            // Существующий контракт: один ReadData -> один vector<int16_t>.
+            // Копируем завершённый батч, прежде чем драйвер снова получит буфер.
+            const auto* begin = buffers_[index].data();
+            std::vector<int16_t> samples(begin, begin + words);
+            if (stopRequested_.load()) break;
+            if (!submitRead(index)) {
+                notifyError("E2010: ReadData failed");
+                break;
+            }
+            // Порядок доставки совпадает с порядком постановки запросов.
+            index = (index + 1) % requestCount_;
+            if (samplesCallback_) samplesCallback_(std::move(samples));
         }
+    } catch (const std::exception& error) {
+        notifyError(std::string("E2010: reader exception: ") + error.what());
+    } catch (...) {
+        notifyError("E2010: reader exception");
     }
 
-    if (module_) module_->STOP_ADC();
+    stopAndDrainIo();
     running_ = false;
 }
 

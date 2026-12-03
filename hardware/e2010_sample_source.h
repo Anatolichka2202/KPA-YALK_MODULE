@@ -47,6 +47,8 @@ private:
     bool configureHardware();
     void releaseHardware() noexcept;
     void closeIoEvents() noexcept;
+    bool submitRead(std::size_t index);
+    void stopAndDrainIo() noexcept;
 
     HMODULE lusbapiDll_ = nullptr;
     GetDllVersionFn getDllVersion_ = nullptr;
@@ -55,10 +57,12 @@ private:
     HANDLE moduleHandle_ = nullptr;
     HANDLE stopEvent_ = nullptr;
 
-    std::vector<int16_t> buffers_[2];
-    OVERLAPPED overlap_[2]{};
-    IO_REQUEST_LUSBAPI requests_[2]{};
-    WORD requestNumber_ = 0;
+    // Глубина очереди I/O, не размер батча декодера.
+    static constexpr std::size_t requestCount_ = 4;
+    std::vector<int16_t> buffers_[requestCount_];
+    OVERLAPPED overlap_[requestCount_]{};
+    IO_REQUEST_LUSBAPI requests_[requestCount_]{};
+    bool pending_[requestCount_]{};
     ADC_PARS_E2010 adcParams_{};
     MODULE_DESCRIPTION_E2010 moduleDescription_{};
 #endif
