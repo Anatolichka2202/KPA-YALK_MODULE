@@ -911,9 +911,11 @@ void testPosVoltageSweep()
     qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
 
     bool failCentre = true;
+    bool firstUpperPoint = true;
     BrpTuWindow::SimulatedVoltageSource sweep = [&](const std::string&, double target) -> std::optional<Point> {
         // Проверяем оба конца шкалы 0–3,3 В с независимыми показаниями В7.
-        if (target == 3.3) return Point{1023, 3.3, 3.299};
+        // 13 младших разрядов — примерно 42 мВ, между 33 и 49,5 мВ.
+        if (target == 3.3) return Point{std::exchange(firstUpperPoint, false) ? 1010u : 1023u, 3.3, 3.299};
         if (std::exchange(failCentre, false)) return Point{40, 0.0, 0.001};
         return Point{0, 0.0, 0.001};
     };
@@ -967,8 +969,9 @@ void testPosVoltageSweep()
         const auto measurement = measurements.first().toObject();
         require(measurement.value("key").toString() == addresses[i / 2], "POS result used the wrong channel address");
         const auto attributes = measurement.value("attributes").toObject();
-        require(attributes.value("code_min").toString() == codes[i % 2]
-            && attributes.value("code_max").toString() == codes[i % 2]
+        const auto expectedCode = i == 1 ? QStringLiteral("1010") : codes[i % 2];
+        require(attributes.value("code_min").toString() == expectedCode
+            && attributes.value("code_max").toString() == expectedCode
             && attributes.value("samples").toString() == QStringLiteral("512")
             && attributes.value("average_window_count").toString() == QStringLiteral("32")
             && attributes.value("evaluation_method").toString() == QStringLiteral("average16")
@@ -976,6 +979,13 @@ void testPosVoltageSweep()
             && !attributes.value("max_error_avg16_v").toString().isEmpty()
             && attributes.value("v7_before_v").toString() != attributes.value("v7_after_v").toString(),
             "POS result lost its sample size, error metrics or V7 readings");
+        if (i == 1) {
+            require(attributes.value("tolerance_band").toString() == "working_only"
+                && attributes.value("working_limit_v").toString().toDouble() == 0.0495
+                && attributes.value("tu_limit_v").toString().toDouble() == 0.033
+                && step.value("message").toString().contains(QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ")),
+                "POS result between the TU and working limits lost its qualification");
+        }
     }
     const auto attempts = steps.at(3).toObject().value("attempts").toArray();
     require(attempts.size() == 2 && attempts.first().toObject().value("verdict").toString() == "FAIL"
