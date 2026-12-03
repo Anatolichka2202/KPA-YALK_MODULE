@@ -24,6 +24,8 @@ public:
     void write(const std::string& command);
     std::string query(const std::string& command, unsigned delayMilliseconds = 45);
     void reconnect();
+    // USBTMC device clear: подтверждённая очистка входа/выхода прибора.
+    void clear();
     const std::string& resourceName() const;
 
 private:

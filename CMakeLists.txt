@@ -143,6 +143,11 @@ if(BUILD_TESTING)
     add_test(NAME brp.counter_capture COMMAND brp_counter_capture_test)
     set_tests_properties(brp.counter_capture PROPERTIES TIMEOUT 15)
 
+    qt_add_executable(brp_v7_exchange_test tests/v7_exchange_test.cpp)
+    target_link_libraries(brp_v7_exchange_test PRIVATE tu_hardware)
+    add_test(NAME brp.v7_exchange COMMAND brp_v7_exchange_test)
+    set_tests_properties(brp.v7_exchange PROPERTIES TIMEOUT 15)
+
     qt_add_executable(brp_scenario_test tests/brp_scenario_test.cpp)
     target_link_libraries(brp_scenario_test PRIVATE
         brp_ui tu_hardware Qt6::Network Qt6::Concurrent)
@@ -150,7 +155,7 @@ if(BUILD_TESTING)
     add_test(NAME brp.scenario COMMAND brp_scenario_test -platform offscreen)
     set_tests_properties(brp.scenario PROPERTIES TIMEOUT 120)
     if(WIN32)
-        set_tests_properties(brp.frame_checks brp.scenario orbita.m8 brp.serial_tx_worker brp.counter_capture
+        set_tests_properties(brp.frame_checks brp.scenario orbita.m8 brp.serial_tx_worker brp.counter_capture brp.v7_exchange
             PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     endif()

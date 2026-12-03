@@ -45,6 +45,7 @@ struct VisaInstrument::Impl
     using FindRsrcFn = ViStatus(WINAPI*)(ViSession, const char*, ViFindList*, ViUInt32*, char*);
     using OpenFn = ViStatus(WINAPI*)(ViSession, const char*, ViUInt32, ViUInt32, ViSession*);
     using CloseFn = ViStatus(WINAPI*)(ViSession);
+    using ClearFn = ViStatus(WINAPI*)(ViSession);
     using SetAttributeFn = ViStatus(WINAPI*)(ViSession, ViAttr, ViAttrState);
     using WriteFn = ViStatus(WINAPI*)(ViSession, const unsigned char*, ViUInt32, ViUInt32*);
     using ReadFn = ViStatus(WINAPI*)(ViSession, unsigned char*, ViUInt32, ViUInt32*);
@@ -146,6 +147,7 @@ struct VisaInstrument::Impl
         ViUInt32 received = 0;
         ok(viRead(instrument, buffer.data(), static_cast<ViUInt32>(buffer.size()), &received), "viRead");
         if (!received) throw std::runtime_error("VISA прибор вернул пустой ответ");
+        if (received >= buffer.size()) throw std::runtime_error("VISA ответ переполнил буфер");
         return {reinterpret_cast<const char*>(buffer.data()), received};
     }
 #endif
@@ -171,6 +173,16 @@ std::string VisaInstrument::query(const std::string& command, unsigned delayMill
     return impl_->query(command, delayMilliseconds);
 #else
     (void)command; (void)delayMilliseconds;
+    throw std::runtime_error("VISA доступен только на Windows");
+#endif
+}
+
+void VisaInstrument::clear()
+{
+#ifdef _WIN32
+    // Не требуем viClear на обычном пути, только при восстановлении.
+    Impl::ok(impl_->load<Impl::ClearFn>("viClear")(impl_->instrument), "viClear");
+#else
     throw std::runtime_error("VISA доступен только на Windows");
 #endif
 }

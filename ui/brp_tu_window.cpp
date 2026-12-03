@@ -11,6 +11,7 @@
 #include "hardware/akip1160.h"
 #include "hardware/isd_router.h"
 #include "hardware/v7_meter.h"
+#include "hardware/v7_exchange.h"
 #include "hardware/serial_tx_worker.h"
 #if BRP_ENABLE_MANUAL_TESTS
 #include "metadata_service.h"
@@ -139,6 +140,8 @@ struct DrivenAnalogResult {
     QString error;
     bool cleanupPending = false;
     bool cleanupConfirmed = false;
+    bool v7Failed = false;
+    std::string v7Resource;
     std::optional<qint64> settleMilliseconds;
     std::optional<tu::hardware::PowerState> stimulus;
 };
@@ -263,7 +266,8 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                                    const std::atomic_bool& cancelled,
                                    const std::function<CodeRange()>& capture,
                                    const std::function<void(const DrivenAnalogResult&, const QString&)>& publish,
-                                   unsigned holdMilliseconds = 0, bool singleDiagnostic = false)
+                                   unsigned holdMilliseconds = 0, bool singleDiagnostic = false,
+                                   const std::string& v7Resource = {})
 {
     DrivenAnalogResult result;
     try {
@@ -289,17 +293,26 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
         tu::hardware::Akip1160 supply(config);
         tu::hardware::IsdRouter isd({host.toStdString()});
         auto meter = loadV7(root);
+        if (!v7Resource.empty()) meter.visa.resources = {v7Resource};
         // Ограничиваем ожидание ответа В7 при включённом воздействии.
         meter.visa.timeoutMilliseconds = std::min(meter.visa.timeoutMilliseconds, 3000u);
         if (cancelled.load()) return result;
         // Поиск ресурса и открытие VISA выполняем при подтверждённом OFF,
         // а не между включением воздействия и снятием результата.
         publish(result, QStringLiteral("Подключение В7 (VISA) до включения воздействия."));
-        tu::hardware::VisaInstrument meterSession(meter.visa);
+        std::unique_ptr<tu::hardware::VisaInstrument> meterSession;
+        try {
+            meterSession = std::make_unique<tu::hardware::VisaInstrument>(meter.visa);
+            result.v7Resource = meterSession->resourceName();
+        } catch (const std::exception& error) {
+            result.v7Failed = true;
+            throw std::runtime_error(std::string("В7: открытие VISA: ") + error.what());
+        }
         const auto measureV7 = [&](const char* phase) {
             try {
-                return tu::hardware::readV7Voltage(meterSession, meter.dcVoltageCommand);
+                return tu::hardware::readV7Voltage(*meterSession, meter.dcVoltageCommand);
             } catch (const std::exception& error) {
+                result.v7Failed = true;
                 throw std::runtime_error(std::string("В7: ") + phase + ": " + error.what());
             }
         };
@@ -2627,7 +2640,8 @@ struct BrpTuWindow::Impl {
         beginPoint(check, channel, expectedBit < 0 ? 0u : static_cast<unsigned>(expectedBit));
     }
 
-    void startAutomaticVoltagePoint(std::size_t check, std::size_t channel, double target)
+    void startAutomaticVoltagePoint(std::size_t check, std::size_t channel, double target,
+                                    bool v7Retry = false, std::string v7Resource = {})
     {
         {
             std::lock_guard<std::mutex> lock(dataMutex);
@@ -2648,11 +2662,26 @@ struct BrpTuWindow::Impl {
             .arg(target, 0, 'f', 2));
         auto* watcher = new QFutureWatcher<DrivenAnalogResult>(&window);
         analogWatcher = watcher;
-        QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher] {
+        QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
+                         [this, watcher, check, channel, target, v7Retry] {
             const auto result = watcher->result();
             analogWatcher = nullptr;
             watcher->deleteLater();
             const auto stopRequest = std::exchange(analogStop, std::nullopt);
+            const bool captureHealthy = bridge && bridge->isRunning() && bridge->lastError().empty();
+            if (tu::hardware::canRetryV7Point(result.v7Failed, result.cleanupPending,
+                    v7Retry, stopRequest.has_value() || cancelAnalog.load(), captureHealthy)
+                && currentStage >= 3) {
+                const auto failure = pointName() + QStringLiteral(" Ошибка В7, первая попытка: %1.")
+                    .arg(result.error) + receivedVoltages(result);
+                appendLog(failure);
+                recordStage(RunVerdict::Error, failure);
+                const auto message = QStringLiteral("В7: одна повторная попытка текущей точки после OFF и восстановления обмена.");
+                if (!recordStageEvent("V7_RECOVERY_RETRY", message)) return;
+                appendLog(message);
+                startAutomaticVoltagePoint(check, channel, target, true, result.v7Resource);
+                return;
+            }
             QVector<double> minimum, maximum;
             {
                 std::lock_guard<std::mutex> lock(dataMutex);
@@ -2698,7 +2727,7 @@ struct BrpTuWindow::Impl {
                                                        : QFuture<PowerTelemetry>{};
         watcher->setFuture(QtConcurrent::run([this, profile = discoveredStand, host = scenarioIsdHost,
                                              rs485 = selectedPort(), previousPoll, target, id,
-                                             targetWindow = checks[check].targetWindowVolts,
+                                             v7Resource = std::move(v7Resource), targetWindow = checks[check].targetWindowVolts,
                                              route = checks[check].relayRoutes.at(channel)]() mutable {
             if (previousPoll.isValid()) previousPoll.waitForFinished();
             return driveAnalogPoint(root, profile, host, rs485, route, target, targetWindow, cancelAnalog, [this] {
@@ -2724,7 +2753,7 @@ struct BrpTuWindow::Impl {
                     showAutomaticMeasurement(sample);
                     if (!analogStop) setProgress(phase);
                 }, Qt::QueuedConnection);
-            });
+            }, 0, false, v7Resource);
         }));
     }
 
