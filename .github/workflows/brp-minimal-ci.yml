@@ -62,3 +62,31 @@ jobs:
           name: brp-ctest-manual-${{ matrix.manual }}
           path: build/Testing/Temporary/
           if-no-files-found: ignore
+
+  windows-build:
+    if: github.ref == 'refs/heads/tu_brp_minimal' || (github.event_name == 'pull_request' && github.base_ref == 'tu_brp_minimal')
+    runs-on: windows-2022
+    steps:
+      - name: Checkout BRP branch
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Qt 6.8 for MSVC
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: 'qtserialport'
+          cache: true
+
+      - name: Configure Windows build
+        run: cmake -S . -B build-windows -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON -DBRP_ENABLE_MANUAL_TESTS=ON
+
+      - name: Compile Windows hardware path
+        run: cmake --build build-windows --config Release --parallel 2
+
+      - name: Test serial worker lifecycle without equipment
+        run: ctest --test-dir build-windows -C Release -R "^brp[.]serial_tx_worker$" --output-on-failure
