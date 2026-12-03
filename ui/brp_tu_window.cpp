@@ -2487,12 +2487,8 @@ struct BrpTuWindow::Impl {
     {
         ++currentStage;
         if (currentStage == 3) {
-            // Пила нужна на всех общих этапах, но не при воздействии на входы ЯГР.
-            send.stop();
-            if (serial.isOpen()) serial.close();
             std::lock_guard<std::mutex> lock(dataMutex);
             commonOverviewActive = false;
-            observeCounter = false;
         }
         forcedOkActive = false;
         pendingDecision = false;
@@ -3614,9 +3610,28 @@ struct BrpTuWindow::Impl {
         }
     }
 
+    void stopCounterTransmission()
+    {
+        send.stop();
+        if (serial.isOpen()) {
+            serial.clear(QSerialPort::Output);
+            serial.close();
+        }
+    }
+
     void writeCounter()
     {
+        if (!send.isActive()) return;
+        // Поток декодера подтверждает критерий раньше, чем обновляется экран.
+        // Сразу после подтверждения следующая порция уже не ставится в очередь.
+        std::unique_lock<std::mutex> lock(dataMutex);
+        if (counter.passed()) {
+            lock.unlock();
+            stopCounterTransmission();
+            return;
+        }
         if (serial.error() != QSerialPort::NoError) {
+            lock.unlock();
             endSession(QStringLiteral("Ошибка COM-порта: %1").arg(serial.errorString()));
             return;
         }
@@ -3626,11 +3641,10 @@ struct BrpTuWindow::Impl {
         const auto bytes = counterBytes(nextCounter, 128);
         const auto n = static_cast<qint64>(bytes.size());
         if (serial.write(reinterpret_cast<const char*>(bytes.data()), n) != n) {
+            lock.unlock();
             endSession(QStringLiteral("Не удалось записать всю порцию в COM-порт: %1").arg(serial.errorString()));
             return;
         }
-        std::lock_guard<std::mutex> lock(dataMutex);
-        observeCounter = true;
     }
 
     void consume(const std::vector<uint16_t>& words, int group, int cycle)
@@ -3649,6 +3663,7 @@ struct BrpTuWindow::Impl {
                     while (commonCounterTrace.size() > 2049) commonCounterTrace.pop_front();
                 }
             }
+            if (counter.passed()) observeCounter = false;
         }
         if (commonOverviewActive && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4
             && words.size() == groupWords) {
@@ -3787,14 +3802,15 @@ struct BrpTuWindow::Impl {
             if (streamMode == 1 && yasm) {
                 const auto trace = yasm->trace();
                 if (fresh) saw = QVector<double>(trace.begin(), trace.end());
-            } else if (counterFresh) saw = QVector<double>(commonCounterTrace.begin(), commonCounterTrace.end());
+            } else if (gatePassed || counterFresh) {
+                saw = QVector<double>(commonCounterTrace.begin(), commonCounterTrace.end());
+            }
             summary = QStringLiteral("<b>M16: %1</b> · цикл %2/4 · группа %3/32 · принято %4 · разрывов %5 · интерфейс: %6")
                 .arg(fresh ? QStringLiteral("свежие группы") : QStringLiteral("нет свежих данных"))
                 .arg(commonCycle).arg(commonGroup).arg(commonGroups).arg(commonGaps)
                 .arg(streamMode == 1
                     ? (gatePassed ? QStringLiteral("ЯСМ: последовательность подтверждена") : QStringLiteral("ЯСМ: ожидание"))
-                    : gatePassed ? (counterFresh ? QStringLiteral("RS-485: два периода подтверждены, поток активен")
-                        : QStringLiteral("RS-485: два периода подтверждены; новых кодов нет"))
+                    : gatePassed ? QStringLiteral("RS-485: два периода подтверждены, передача завершена")
                         : QStringLiteral("RS-485: ожидание двух периодов"));
             if (currentStage == 2) {
                 const auto present = std::count_if(coverage.begin(), coverage.end(), [](const auto& point) {
@@ -3945,9 +3961,11 @@ struct BrpTuWindow::Impl {
                 }
             }
             QString counterStatus;
+            bool counterConfirmed = false;
             if (monitorCounterActive) {
                 std::lock_guard<std::mutex> lock(dataMutex);
                 const auto latest = counter.latestValue();
+                counterConfirmed = counter.passed();
                 if (plotEnabled->isChecked())
                     bars.append({QStringLiteral("Счётчик RS-485"), double(latest.value_or(0)), latest.has_value(),
                         !latest || now - monitorCounterUpdatedAt >= std::chrono::seconds(2), {}, {}});
@@ -3955,9 +3973,10 @@ struct BrpTuWindow::Impl {
                     " слов с меткой %4 · непрерывно %5/2049 · %6")
                     .arg(rs485Address, latest ? QString::number(*latest) : QStringLiteral("—"))
                     .arg(counter.decodedValues()).arg(counter.markedWords()).arg(counter.contiguous())
-                    .arg(counter.passed() ? QStringLiteral("два периода 0–1023 ПОДТВЕРЖДЕНЫ")
+                    .arg(counterConfirmed ? QStringLiteral("два периода 0–1023 ПОДТВЕРЖДЕНЫ · передача завершена")
                                           : QStringLiteral("пока не подтверждено"));
             }
+            if (counterConfirmed) stopCounterTransmission();
             if (plotEnabled->isChecked()) {
                 monitorPlot->setBars(std::move(bars));
                 if (plotView->currentIndex() == 1) {
@@ -4033,8 +4052,9 @@ struct BrpTuWindow::Impl {
                 .arg(passed ? QStringLiteral("ДВА ПЕРИОДА ПОДТВЕРЖДЕНЫ")
                             : QStringLiteral("проверка продолжается")));
             if (passed && !counterResultLogged) {
+                stopCounterTransmission();
                 counterResultLogged = true;
-                appendLog(QStringLiteral("RS-485: два периода 0–1023 подтверждены; мониторинг продолжается."));
+                appendLog(QStringLiteral("RS-485: два периода 0–1023 подтверждены. Передача счётчика прекращена, приём M16 продолжается."));
             } else if (!passed && !counterTimeoutLogged && gateClock.elapsed() >= counterTimeoutMs) {
                 counterTimeoutLogged = true;
                 appendLog(QStringLiteral("RS-485: за первые 5 с критерий двух периодов не выполнен. "
@@ -4116,14 +4136,10 @@ struct BrpTuWindow::Impl {
             if (currentStage == 0) page->setSeries(series);
             if (!yasmMode && graph) graph->setSeries(series);
             if (gatePassed) {
-                // В формальном прогоне сохраняем передачу пилы до конца общих проверок.
-                if (!interfaceForScenario || yasmMode) {
-                    send.stop();
-                    if (serial.isOpen()) serial.close();
-                }
+                if (!yasmMode) stopCounterTransmission();
                 const auto result = yasmMode
                     ? QStringLiteral("ЯСМ: ожидаемая последовательность получена в кадре.")
-                    : QStringLiteral("RS-485: получены два непрерывных периода счётчика.");
+                    : QStringLiteral("RS-485: получены два непрерывных периода счётчика. Передача счётчика прекращена, приём M16 продолжается.");
                 const auto message = simulation ? QStringLiteral("Имитатор. ") + result : result;
                 if (status) status->setText(message);
                 appendLog(message);
@@ -4583,12 +4599,8 @@ struct BrpTuWindow::Impl {
     void shutdown()
     {
         refresh.stop();
-        send.stop();
+        stopCounterTransmission();
         powerMonitor.stop();
-        if (serial.isOpen()) {
-            serial.clear(QSerialPort::Output);
-            serial.close();
-        }
         // Ожидание завершения тракта 10 Мвыб/с идёт в рабочем потоке.
         // Источник, декодер и адаптер остаются живы до конца остановки.
         // Адаптер сначала останавливает источник, затем декодер.

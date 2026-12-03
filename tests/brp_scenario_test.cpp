@@ -412,8 +412,10 @@ void testWindow()
     require(waitUntil([&] {
         return status->text().contains(QStringLiteral("ДВА ПЕРИОДА ПОДТВЕРЖДЕНЫ"));
     }, 12000), "live counter did not show two received cycles");
+    require(log->toPlainText().contains(QStringLiteral("Передача счётчика прекращена, приём M16 продолжается")),
+            "manual counter did not report transmission stop");
     require(stop->isEnabled() && !start->isEnabled(),
-            "live counter incorrectly stopped as soon as two cycles passed");
+            "M16 reception stopped when the counter transmission ended");
     stop->click();
     require(waitUntil([&] { return start->isEnabled(); }, 20000),
             "live RS485 counter did not release stream on operator stop");
@@ -483,7 +485,7 @@ void testWindow()
     require(frameCapture && frameCapture->isVisible() && frameCapture->isEnabled(),
             "manual M16 monitor requires the interface test before capturing a parameter");
     require(waitUntil([&] {
-        return status->text().contains(QStringLiteral("два периода 0–1023 ПОДТВЕРЖДЕНЫ"));
+        return status->text().contains(QStringLiteral("два периода 0–1023 ПОДТВЕРЖДЕНЫ · передача завершена"));
     }, 12000), "M16 monitor did not validate returned RS485 counter");
     require(status->text().contains(QStringLiteral("Счётчик RS-485 · M16P2:"))
         && status->text().contains(QStringLiteral("Ептм ·")),
@@ -883,6 +885,7 @@ void testOperatorBuild()
     const QDir output(reports.path());
     const auto protocols = output.entryInfoList({QStringLiteral("TU_*.txt")}, QDir::Files);
     require(protocols.size() == 1 && readText(protocols.front().absoluteFilePath()).contains(QStringLiteral("Ептм"))
+        && readText(protocols.front().absoluteFilePath()).contains(QStringLiteral("Передача счётчика прекращена, приём M16 продолжается"))
         && !output.exists(QStringLiteral("runs")) && !output.exists(QStringLiteral("diagnostics")),
         "operator build did not save its TXT or wrote engineering history");
     if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
