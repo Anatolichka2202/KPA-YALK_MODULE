@@ -785,6 +785,8 @@ void testScenarioAndReport()
     const auto runId = QFileInfo(completeTxt).completeBaseName().mid(3);
     const auto checkpoint = readText(reports.path() + QStringLiteral("/runs/") + runId + QStringLiteral(".json"));
     require(checkpoint.contains(QStringLiteral("\"forcedOk\": true"))
+        && checkpoint.contains(QStringLiteral("\"first_cycle_samples\""))
+        && checkpoint.contains(QStringLiteral("\"second_cycle_fill\""))
         && checkpoint.contains(QStringLiteral("\"attempt_1\"")) == false
         && checkpoint.contains(QStringLiteral(".attempt_1"))
         && checkpoint.contains(QStringLiteral(".attempt_2"))

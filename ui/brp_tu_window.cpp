@@ -418,8 +418,10 @@ struct BbPrCommandResult {
     QString message;
 };
 
-BbPrCommandResult issueBbPrPulse(const QDir& root, const QString& host, const std::atomic_bool& cancelled)
+BbPrCommandResult issueBbPrPulse(const QDir& root, const QString& host, const QString& rs485,
+                                 bool scenarioOwnsStand, const std::atomic_bool& cancelled)
 {
+    std::unique_ptr<QLockFile> localLock;
     std::unique_ptr<tu::hardware::IsdRouter> router;
     try {
         const auto profile = loadStand(root);
@@ -433,6 +435,14 @@ BbPrCommandResult issueBbPrPulse(const QDir& root, const QString& host, const st
             || channel > (type == 2 ? 64u : 96u)
             || milliseconds < 20 || milliseconds > 5000)
             throw std::invalid_argument("Неверные параметры выхода ББ ПР в профиле стенда");
+        if (!scenarioOwnsStand) {
+            localLock = std::make_unique<QLockFile>(brpPowerLockPath());
+            localLock->setStaleLockTime(0);
+            if (!localLock->tryLock() || readPendingPowerOff())
+                throw std::runtime_error("Стенд занят или требуется восстановление OFF");
+        }
+        // Реле импульса можно переключать только с подтверждённым OFF активного АКИП.
+        verifyStimulusSupplyOff(discoverPowerPorts(profile, rs485), rs485);
         router = std::make_unique<tu::hardware::IsdRouter>(tu::hardware::IsdConfig{host.toStdString()});
         if (!router->pulseSwitch(type, channel, milliseconds, cancelled))
             return {true, QStringLiteral("ББ ПР: импульс отменён до включения.")};
@@ -1959,8 +1969,13 @@ struct BrpTuWindow::Impl {
             updateScenario();
         });
         const auto host = currentStage >= 0 || !isdHost ? scenarioIsdHost : isdHost->text().trimmed();
-        watcher->setFuture(QtConcurrent::run([root = root, host, cancel = &cancelBbPr] {
-            return issueBbPrPulse(root, host, *cancel);
+        auto previousPoll = powerTelemetryWatcher ? powerTelemetryWatcher->future()
+                                                  : QFuture<PowerTelemetry>{};
+        watcher->setFuture(QtConcurrent::run([root = root, host, rs485 = selectedPort(),
+                                             scenarioOwnsStand = currentStage >= 0,
+                                             previousPoll, cancel = &cancelBbPr]() mutable {
+            if (previousPoll.isValid()) previousPoll.waitForFinished();
+            return issueBbPrPulse(root, host, rs485, scenarioOwnsStand, *cancel);
         }));
     }
 
@@ -2281,7 +2296,7 @@ struct BrpTuWindow::Impl {
 
     void samplePower()
     {
-        if (currentStage < 0 || stoppingStream || checkingRecovery || powerTelemetryWatcher || analogWatcher) return;
+        if (currentStage < 0 || stoppingStream || checkingRecovery || powerTelemetryWatcher || analogWatcher || bbPrBusy) return;
         if (simulation) {
             if (!simulatedPowerActive) return;
             tu::hardware::PowerState main;
@@ -4053,6 +4068,7 @@ struct BrpTuWindow::Impl {
             if (finished) {
                 std::vector<tu::MeasurementResult> measurements;
                 bool allPresent = sufficient && !captured.empty();
+                const auto boardSeconds = decoder->getBoardTimeSeconds();
                 for (const auto& item : captured) {
                     const auto& check = checks[item.check];
                     tu::MeasurementResult m;
@@ -4060,6 +4076,12 @@ struct BrpTuWindow::Impl {
                     m.title = check.channelNames.empty() ? check.title : check.channelNames[item.channel];
                     m.measured = item.samples[0].count + item.samples[1].count;
                     m.unit = "отсч.";
+                    m.attributes = {
+                        {"first_cycle_samples", std::to_string(item.samples[0].count)},
+                        {"first_cycle_fill", std::to_string(item.samples[0].fillCount)},
+                        {"second_cycle_samples", std::to_string(item.samples[1].count)},
+                        {"second_cycle_fill", std::to_string(item.samples[1].fillCount)}
+                    };
                     m.verdict = sufficient && presentInBothWindows(item.samples)
                         ? RunVerdict::Ok : RunVerdict::Fail;
                     m.message = !sufficient ? "Не подтверждена свежесть потока M16"
@@ -4068,10 +4090,12 @@ struct BrpTuWindow::Impl {
                     allPresent = allPresent && m.verdict == RunVerdict::Ok;
                     measurements.push_back(std::move(m));
                 }
-                const auto detail = QStringLiteral("M16: адресов %1, групп %2, пропусков %3, разрывов %4. %5.")
+                auto detail = QStringLiteral("M16: адресов %1, групп %2, пропусков %3, разрывов %4. %5.")
                     .arg(measurements.size()).arg(received).arg(missing).arg(interruptions)
                     .arg(allPresent ? QStringLiteral("Все адреса присутствуют")
                                     : QStringLiteral("Недостаточно свежих кадров"));
+                if (boardSeconds && decoder->isBoardTimeFresh(std::chrono::seconds(2)))
+                    detail += QStringLiteral(" Бортовое время %1 с.").arg(*boardSeconds);
                 completeStage(allPresent ? RunVerdict::Ok : RunVerdict::Fail, detail, std::move(measurements));
             } else {
                 setProgress(QStringLiteral("Наблюдение M16: %1 из %2 групп")
