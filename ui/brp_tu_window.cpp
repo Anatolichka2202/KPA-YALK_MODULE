@@ -2120,7 +2120,8 @@ struct BrpTuWindow::Impl {
             return check.cell;
         };
         const auto inScope = [&](const FrameCheck& check) {
-            return scope == 0 || equipmentGroup(check) == "ЯГР-" + std::to_string(scope);
+            return scope == 0 || (scope == 3 && check.cell == "ЯГР1")
+                || (scope == 4 && check.cell == "ЯГР2");
         };
         std::vector<std::size_t> voltageOrder;
         for (std::size_t index = 0; index < checks.size(); ++index) {
@@ -2134,7 +2135,7 @@ struct BrpTuWindow::Impl {
             });
         // Сначала полностью ЯГР-3, затем ЯГР-4. Внутри ячейки сохраняем порядок выше.
         std::stable_partition(voltageOrder.begin(), voltageOrder.end(), [&](std::size_t index) {
-            return equipmentGroup(checks[index]) == "ЯГР-3";
+            return checks[index].cell == "ЯГР1";
         });
         for (const auto index : voltageOrder) {
             const auto& check = checks[index];
@@ -4500,7 +4501,7 @@ struct BrpTuWindow::Impl {
                 workingOnly = passed && *selectedError > limit;
                 verdict = passed ? RunVerdict::Ok : RunVerdict::Fail;
                 detail += QStringLiteral(" Предел ТУ ±%1 В. Рабочий предел 1,5 % — ±%2 В. %3.")
-                    .arg(format(limit), format(workingLimit), workingOnly ? QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ")
+                    .arg(format(limit), QString::number(workingLimit, 'f', 4), workingOnly ? QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ")
                         : passed ? QStringLiteral("Точка в допуске ТУ") : QStringLiteral("Точка вне рабочего допуска"));
             }
         } else {
@@ -4521,7 +4522,7 @@ struct BrpTuWindow::Impl {
             value.verdict = verdict;
             value.attributes = {
                 {"tu_limit_v", compared.toleranceVolts ? format(*compared.toleranceVolts).toStdString() : ""},
-                {"working_limit_v", compared.toleranceVolts ? format(workingLimit).toStdString() : ""},
+                {"working_limit_v", compared.toleranceVolts ? QString::number(workingLimit, 'f', 4).toStdString() : ""},
                 {"tolerance_band", workingOnly ? "working_only" : ""},
                 {"v7_before_v", format(referenceBefore).toStdString()},
                 {"v7_after_v", format(result.volts).toStdString()},

@@ -686,7 +686,8 @@ void TuFlowWidget::showNotReady(const QString& detail)
 void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
 {
     result_ = result;
-    finalVerdict_ = verdictText(result.verdict);
+    finalVerdict_ = result.verdict == tu::RunVerdict::Ok && tu::usedWorkingTolerance(result)
+        ? QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ") : verdictText(result.verdict);
     QString cause;
     const auto appendCause = [&cause](const std::string& message) {
         const auto detail = QString::fromStdString(message);
@@ -788,7 +789,11 @@ void TuFlowWidget::setRs485Selection(bool visible, const QString& defaultPort)
 
 bool TuFlowWidget::voltageAverageEnabled() const
 {
+#if BRP_ENABLE_MANUAL_TESTS
     return !voltageMethod_ || voltageMethod_->currentData().toBool();
+#else
+    return true;
+#endif
 }
 
 int TuFlowWidget::testScope() const

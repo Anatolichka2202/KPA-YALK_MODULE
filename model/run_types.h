@@ -79,6 +79,13 @@ inline bool usedWorkingTolerance(const StepRunResult& step)
     return false;
 }
 
+inline bool usedWorkingTolerance(const ScenarioRunResult& run)
+{
+    for (const auto& step : run.steps)
+        if (usedWorkingTolerance(step)) return true;
+    return false;
+}
+
 const char* toString(RunVerdict verdict) noexcept;
 RunVerdict combineVerdicts(RunVerdict current, RunVerdict next) noexcept;
 

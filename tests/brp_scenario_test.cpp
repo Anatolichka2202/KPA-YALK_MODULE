@@ -930,7 +930,11 @@ void testPosVoltageSweep()
         return run.value("steps").toArray();
     };
     const auto waitForPoint = [&] {
-        require(waitUntil([&] { return measure->isVisible(); }, 20000), "POS point did not become available");
+        if (!waitUntil([&] { return measure->isVisible(); }, 12000)) {
+            const auto* cause = window.findChild<QLabel*>("brpCompletionCause");
+            throw std::runtime_error(QStringLiteral("POS point did not become available: %1")
+                .arg(cause ? cause->text() : QString{}).toStdString());
+        }
     };
     waitForPoint();
     measure->click(); // ПОС1, нулевая точка с заведомо неверным кодом.

@@ -104,6 +104,8 @@ void sectionResult(QString& output, const QString& title, tu::RunVerdict verdict
 QString stepVerdict(const tu::StepRunResult& step)
 {
     if (step.forcedOk) return QStringLiteral("НОРМА · ПРИНУДИТЕЛЬНЫЙ ОК");
+    if (step.verdict == tu::RunVerdict::Ok && tu::usedWorkingTolerance(step))
+        return QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ");
     return step.operatorSkipped ? QStringLiteral("ПРОПУЩЕНО") : protocolVerdict(step.verdict);
 }
 
@@ -150,7 +152,10 @@ QString makeProtocolText(const tu::ScenarioRunResult& result, const QString& ope
         }
     }
     divider(output);
-    sectionResult(output, QStringLiteral("РЕЗУЛЬТАТЫ ВЫПОЛНЕННЫХ КАДРОВЫХ ПРОВЕРОК БРП"), result.verdict);
+    if (result.verdict == tu::RunVerdict::Ok && tu::usedWorkingTolerance(result))
+        output += QStringLiteral("\nИТОГ    В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ\n");
+    else
+        sectionResult(output, QStringLiteral("РЕЗУЛЬТАТЫ ВЫПОЛНЕННЫХ КАДРОВЫХ ПРОВЕРОК БРП"), result.verdict);
     return output;
 }
 
@@ -397,7 +402,9 @@ QString writeTuReport(const tu::ScenarioRunResult& result, const QString& operat
     out << QStringLiteral("<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><title>")
         << QStringLiteral("Результаты кадровых проверок БРП").toHtmlEscaped()
         << QStringLiteral("</title><style>@page{size:A4;margin:16mm}body{margin:0;color:#111;font-family:'Courier New',monospace;font-size:10pt;line-height:1.35}pre{margin:0;white-space:pre-wrap;word-break:normal}@media print{body{font-size:9pt}}</style></head><body><pre>")
-        << protocol.toHtmlEscaped() << QStringLiteral("</pre></body></html>");
+        << QString(protocol.toHtmlEscaped()).replace(QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ"),
+            QStringLiteral("<strong style='color:#a84d00'>В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ</strong>"))
+        << QStringLiteral("</pre></body></html>");
     out.flush();
     if (out.status() != QTextStream::Ok || !htmlFile.commit())
         throw std::runtime_error(QStringLiteral("Не удалось сохранить отчёт: %1").arg(htmlPath).toUtf8().toStdString());
@@ -410,7 +417,8 @@ QString writeTuReport(const tu::ScenarioRunResult& result, const QString& operat
     csv << QStringLiteral("Этап;Параметр;Наименование;Измерено;Единица;Нижняя граница;Верхняя граница;Результат;Атрибуты\n");
     writeCsvSteps(csv, result.steps);
     csv << csvCell(text(result.runId)) << QStringLiteral(";;") << csvCell(QStringLiteral("Итог прогона"))
-        << QStringLiteral(";;;;;") << csvCell(protocolVerdict(result.verdict)) << QStringLiteral(";\n");
+        << QStringLiteral(";;;;;") << csvCell(result.verdict == tu::RunVerdict::Ok && tu::usedWorkingTolerance(result)
+            ? QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ") : protocolVerdict(result.verdict)) << QStringLiteral(";\n");
     csv.flush();
     if (csv.status() != QTextStream::Ok || !csvFile.commit())
         throw std::runtime_error(QStringLiteral("Не удалось сохранить CSV: %1").arg(csvPath).toUtf8().toStdString());

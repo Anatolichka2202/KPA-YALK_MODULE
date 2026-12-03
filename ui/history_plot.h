@@ -508,8 +508,8 @@ private:
             painter.drawLine(QPointF(area.left(), y(value)), QPointF(area.right(), y(value)));
         };
         if (series.tolerance) {
-            horizontal(lower, palette::muted, Qt::DashLine);
-            horizontal(upper, palette::muted, Qt::DashLine);
+            horizontal(lower, QColor(QStringLiteral("#ff9d42")), Qt::DashLine);
+            horizontal(upper, QColor(QStringLiteral("#ff9d42")), Qt::DashLine);
         }
         horizontal(series.before, palette::amber, Qt::DashLine);
         horizontal(series.after, palette::amber, Qt::DotLine);
