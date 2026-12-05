@@ -134,9 +134,9 @@ int main(int argc, char** argv)
             require(found != checks.end(), "required row is missing");
             return *found;
         };
-        require(byNumber(1).unverifiedConversion && byNumber(1).automaticVoltage
+        require(!byNumber(1).unverifiedConversion && byNumber(1).automaticVoltage
             && byNumber(3).automaticVoltage && byNumber(4).automaticVoltage && byNumber(5).automaticVoltage,
-            "automatic stimulus must include diagnostic POS points");
+            "automatic stimulus must include the configured POS acceptance points");
         require(!byNumber(10).stateInstructions[0].empty() && !byNumber(10).stateInstructions[1].empty(),
             "dry contact method has no instructions for both states");
 

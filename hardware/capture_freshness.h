@@ -1,30 +1,22 @@
 #pragma once
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
 
 namespace orbita::stand {
-// Lusbapi 3.3 §4.5.6: внутренний FIFO 8 Мбайт. Верхняя оценка
-// старых отсчётов учитывает завершённые чтения, FIFO, pending I/O и запас
-// в один батч. Дополнительная оценка по времени START_ADC учитывает backlog.
-// Не аппаратный timestamp; предполагает непрерывный поток и корректную частоту.
+// Lusbapi 3.3 §4.5.6: внутренний FIFO 8 Мбайт. Отсчёты, полученные
+// до начала точки, уже в завершённых чтениях либо в FIFO и очереди ReadData.
+// Учитываем их максимальную ёмкость и резервируем ещё один батч.
+// Переданные в очередь декодера батчи уже входят в завершённые чтения.
 inline std::optional<std::uint64_t> continuousCaptureFence(
-    std::uint64_t completed, std::size_t batchWords, std::size_t requestCount,
-    double elapsedSeconds, double actualRateHz) noexcept
+    std::uint64_t completed, std::size_t batchWords, std::size_t requestCount) noexcept
 {
-    if (!batchWords || !requestCount || !std::isfinite(elapsedSeconds)
-        || elapsedSeconds < 0 || !std::isfinite(actualRateHz) || actualRateHz <= 0)
-        return std::nullopt;
-    constexpr long double fifoWords = 8.0L * 1024 * 1024 / sizeof(std::int16_t);
-    const long double byBuffers = static_cast<long double>(completed) + fifoWords
-        + (static_cast<long double>(requestCount) + 1) * batchWords;
-    const long double byClock = std::ceil(static_cast<long double>(elapsedSeconds) * actualRateHz)
-        + batchWords;
-    const long double fence = byBuffers > byClock ? byBuffers : byClock;
-    if (fence >= static_cast<long double>((std::numeric_limits<std::uint64_t>::max)()))
-        return std::nullopt;
-    return static_cast<std::uint64_t>(fence);
+    constexpr std::uint64_t fifoWords = 8u * 1024 * 1024 / sizeof(std::int16_t);
+    constexpr auto max = (std::numeric_limits<std::uint64_t>::max)();
+    if (!batchWords || !requestCount || completed > max - fifoWords) return std::nullopt;
+    const auto available = max - completed - fifoWords;
+    if (requestCount >= available / batchWords) return std::nullopt;
+    return completed + fifoWords + (static_cast<std::uint64_t>(requestCount) + 1) * batchWords;
 }
 } // namespace orbita::stand

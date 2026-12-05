@@ -93,13 +93,8 @@ void E2010SampleSource::notifyError(const std::string& message) noexcept
 std::optional<std::uint64_t> E2010SampleSource::freshSampleFence() const noexcept
 {
 #ifdef _WIN32
-    using Clock = std::chrono::steady_clock;
-    const auto ticks = captureStartTicks_.load();
-    if (!running_.load() || ticks == 0) return std::nullopt;
-    const auto elapsed = std::chrono::duration<double>(
-        Clock::now() - Clock::time_point{Clock::duration{ticks}}).count();
-    return continuousCaptureFence(completedWords_.load(), bufferWords_,
-                                  requestCount_, elapsed, captureRateHz_.load());
+    if (!running_.load()) return std::nullopt;
+    return continuousCaptureFence(completedWords_.load(), bufferWords_, requestCount_);
 #else
     return std::nullopt;
 #endif
@@ -343,8 +338,6 @@ bool E2010SampleSource::start()
         }
     }
     completedWords_ = 0;
-    captureRateHz_ = adcParams_.AdcRate * 1000.0;
-    captureStartTicks_ = std::chrono::steady_clock::now().time_since_epoch().count();
     if (!module_->START_ADC()) {
         notifyError("E2010: START_ADC failed");
         stopAndDrainIo();

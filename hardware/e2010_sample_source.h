@@ -3,7 +3,6 @@
 #include "orbita_stand/sample_source.h"
 
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -85,8 +84,6 @@ private:
     std::atomic_bool stopRequested_{false};
     std::thread readerThread_;
     std::atomic<std::uint64_t> completedWords_{0};
-    std::atomic<std::chrono::steady_clock::duration::rep> captureStartTicks_{0};
-    std::atomic<double> captureRateHz_{0.0};
 
     SamplesCallback samplesCallback_;
     ErrorCallback errorCallback_;

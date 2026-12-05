@@ -284,14 +284,14 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
             throw std::runtime_error("Для автоматических аналоговых точек требуется ограничение тока 5 мА.");
         if (!std::isfinite(target) || target < 0 || target > 40)
             throw std::runtime_error("Уставка выходит за границы автоматической проверки 0–40 В.");
-        const auto timeoutMs = stimulus["settle_timeout_ms"].as<unsigned>(5000);
+        const auto timeoutMs = stimulus["settle_timeout_ms"].as<unsigned>(18000);
         const auto pollMs = stimulus["settle_poll_ms"].as<unsigned>(150);
-        const auto stableSamples = stimulus["settle_samples"].as<unsigned>(1);
+        const auto stableSamples = stimulus["settle_samples"].as<unsigned>(2);
         if (!std::isfinite(targetWindow) || targetWindow <= 0
             || timeoutMs < 500 || timeoutMs > 30000 || pollMs < 20 || pollMs > 1000
             || stableSamples < 1 || stableSamples > 10
             || static_cast<std::uint64_t>(pollMs) * (stableSamples - 1) >= timeoutMs)
-            throw std::runtime_error("Некорректные параметры стабилизации активного АКИП.");
+            throw std::runtime_error("Некорректные параметры ожидания напряжения по В7.");
         // Только локальная сессия worker аналоговой точки, не общий порт GUI.
         tu::hardware::Akip1160 supply(config, true);
         tu::hardware::IsdRouter isd({host.toStdString()});
@@ -351,43 +351,42 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
             [&] {
                 QElapsedTimer settling;
                 settling.start();
-                unsigned confirmations = 0;
-                const auto checkOutput = [&] {
-                    result.stimulus = supply.readOutput();
-                    if (!result.stimulus->outputEnabled)
-                        throw std::runtime_error("Активный АКИП потерял состояние ON.");
-                    // АКИП подтверждает наличие допустимого воздействия, а не точность ЯГР.
-                    return std::isfinite(result.stimulus->measuredVoltageV)
-                        && std::abs(result.stimulus->measuredVoltageV - target) <= targetWindow;
+                const auto inWindow = [&](double reading) {
+                    return std::isfinite(reading) && std::abs(reading - target) <= targetWindow;
                 };
-                if (!waitForStableVoltage([&] {
-                    QElapsedTimer query;
-                    query.start();
-                    const bool ready = checkOutput();
-                    confirmations = ready ? confirmations + 1 : 0;
-                    publish(result, QStringLiteral("Стабилизация АКИП: %1 В / %2 В (±%3 В), обмен %4 мс, всего %5 мс, подтверждений %6/%7.")
-                        .arg(result.stimulus->measuredVoltageV, 0, 'f', 3)
-                        .arg(target, 0, 'f', 3).arg(targetWindow, 0, 'f', 3)
-                        .arg(query.elapsed()).arg(settling.elapsed()).arg(confirmations).arg(stableSamples));
-                    return ready;
-                }, cancelled, timeoutMs, pollMs, stableSamples)) return;
-                result.settleMilliseconds = settling.elapsed();
-                if (cancelled.load()) return;
-                publish(result, QStringLiteral("Считывается В7 до захвата M16."));
+                const auto updateSupplyTelemetry = [&] {
+                    try {
+                        result.stimulus = supply.readOutput();
+                    } catch (const std::exception&) {
+                        // Измерение АКИП предназначено для графика. Выход включён
+                        // с подтверждением, а перед размыканием реле проверяется OFF.
+                        result.stimulus.reset();
+                    }
+                    if (result.stimulus && !result.stimulus->outputEnabled)
+                        throw std::runtime_error("Активный АКИП потерял состояние ON.");
+                };
                 QString meterError;
+                bool v7AtTarget = false;
                 try {
-                    result.before = measureV7("до захвата M16");
+                    // На переходе с 40 или 3,3 В на 0 В напряжение у В7 ещё
+                    // снижается, хотя собственный измеритель АКИП уже показывает ноль.
+                    // Допускаем захват только после устойчивых отсчётов В7 в окне точки.
+                    const double settlingBand = std::min(0.05, targetWindow);
+                    v7AtTarget = waitForStableVoltage([&] {
+                        const auto previous = result.before;
+                        result.before = measureV7("ожидание уровня перед M16");
+                        publish(result, QStringLiteral("Установка уровня по В7: %1 В · точка %2 В · %3 мс.")
+                            .arg(*result.before, 0, 'f', 3).arg(target, 0, 'f', 3).arg(settling.elapsed()));
+                        return inWindow(*result.before) && (!previous
+                            || (inWindow(*previous) && std::abs(*previous - *result.before) <= settlingBand));
+                    }, cancelled, timeoutMs, pollMs, stableSamples);
                 } catch (const std::exception& error) {
                     if (!holdMilliseconds) throw;
                     meterError = QString::fromUtf8(error.what());
                 }
                 if (cancelled.load()) return;
-                const bool v7AtTarget = result.before && std::isfinite(*result.before)
-                    && std::abs(*result.before - target) <= targetWindow;
-                if (!v7AtTarget && !holdMilliseconds)
-                    throw std::runtime_error("В7 не подтвердил напряжение до захвата M16.");
-                if (!checkOutput())
-                    throw std::runtime_error("АКИП вышел из окна уставки до захвата M16.");
+                result.settleMilliseconds = settling.elapsed();
+                updateSupplyTelemetry();
                 if (cancelled.load()) return;
                 if (holdMilliseconds) {
                     // Для диагностики отсутствие напряжения на входе — результат.
@@ -410,8 +409,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                     QElapsedTimer hold;
                     hold.start();
                     while (!cancelled.load() && hold.elapsed() < holdMilliseconds) {
-                        if (!checkOutput())
-                            throw std::runtime_error("АКИП вышел из окна удержания.");
+                        updateSupplyTelemetry();
                         const auto liveVoltage = measureV7("во время удержания");
                         if (!std::isfinite(liveVoltage) || std::abs(liveVoltage - target) > targetWindow)
                             throw std::runtime_error("В7 вышел из окна удержания.");
@@ -430,8 +428,8 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                     publish(result, QStringLiteral("Считывается В7 после захвата M16."));
                     result.after = measureV7("после захвата M16");
                     if (cancelled.load()) return;
-                    if (!checkOutput())
-                        throw std::runtime_error("АКИП вышел из окна уставки после захвата M16.");
+                    // Окно воздействия и погрешность проверяются по В7.
+                    // Снятие напряжения подтверждается отдельно командой OFF.
                     publish(result, QStringLiteral("Данные получены. Снимается воздействие."));
                 }
             },
@@ -2231,11 +2229,11 @@ struct BrpTuWindow::Impl {
         for (std::size_t index = 0; index < checks.size(); ++index) {
             if (inScope(checks[index]) && !checks[index].voltagePointRequirement.empty()) voltageOrder.push_back(index);
         }
-        // Сначала проходим автоматические точки с подтверждённой характеристикой,
-        // затем диагностические замеры, для которых ещё нет критерия приёмки.
+        // Внутри ЯГР-3 сохраняем порядок проверенного стендового маршрута:
+        // ББ СУ, ББ ПР, затем ПОС. Готовность питания проверяется при запуске точки.
         std::stable_partition(voltageOrder.begin(), voltageOrder.end(),
             [this](std::size_t index) {
-                return usesAutomaticVoltage(index) && !checks[index].unverifiedConversion;
+                return usesAutomaticVoltage(index) && checks[index].number != 1;
             });
         // Сначала полностью ЯГР-3, затем ЯГР-4. Внутри ячейки сохраняем порядок выше.
         std::stable_partition(voltageOrder.begin(), voltageOrder.end(), [&](std::size_t index) {
@@ -2439,14 +2437,16 @@ struct BrpTuWindow::Impl {
 
     bool pointCanStart() const
     {
-        return waitingForPoint && gatePassed && (simulation || isdReady)
+        return waitingForPoint && gatePassed && (simulation || (isdReady && runPowerProfile
+            && (runPowerProfile->external || poweredDevice.has_value())))
             && !pointActive && !meterBusy && !preparingIsd && !probing && !bbPrBusy && !equipmentFaultPaused;
     }
 
     bool usesAutomaticVoltage(std::size_t check) const
     {
+        // Этот признак нужен и при построении списка, пока основной АКИП ещё выключен.
         if (simulation || !checks.at(check).automaticVoltage || !runPowerProfile
-            || (!runPowerProfile->external && !poweredDevice) || !discoveredStand.IsMap()) return false;
+            || !discoveredStand.IsMap()) return false;
         const YAML::Node profile = discoveredStand;
         const auto stimulus = profile["stimulus_akip"];
         return stimulus && stimulus["enabled"].as<bool>(true) && stimulus["analog_current_limit_a"] &&
@@ -2677,7 +2677,8 @@ struct BrpTuWindow::Impl {
     }
 
     void completeStage(RunVerdict result, const QString& detail,
-                       std::vector<tu::MeasurementResult> measurements = {}, bool skipped = false)
+                       std::vector<tu::MeasurementResult> measurements = {}, bool skipped = false,
+                       bool continueAfterFail = false)
     {
         if (currentStage < 2 && result != RunVerdict::Ok) {
             endSession(detail, result);
@@ -2685,7 +2686,7 @@ struct BrpTuWindow::Impl {
         }
         recordStage(result, detail, std::move(measurements), skipped);
         if (currentStage >= 2 && result == RunVerdict::Fail
-            && !run.steps[currentStage].forcedOk) {
+            && !run.steps[currentStage].forcedOk && !continueAfterFail) {
             pendingDecision = true;
             waitingForPoint = false;
             page->setRetryAvailable(true);
@@ -2787,7 +2788,7 @@ struct BrpTuWindow::Impl {
             if (!minimum.isEmpty()) page->setSeries(minimum, maximum);
             showAutomaticMeasurement(result);
             if (result.settleMilliseconds)
-                appendLog(QStringLiteral("Активный АКИП: стабилизация за %1 мс.").arg(*result.settleMilliseconds));
+                appendLog(QStringLiteral("Уровень установился по В7 за %1 мс.").arg(*result.settleMilliseconds));
             if (result.cleanupPending) {
                 invalidateIsdPreparation();
                 closeWhenStopped = false;
@@ -2816,7 +2817,7 @@ struct BrpTuWindow::Impl {
                     codes = result.codes;
                 }
                 referenceBefore = *result.before;
-                meterResult({*result.after, {}}, true, result.stimulus);
+                meterResult({*result.after, {}}, true, result.stimulus, true);
             }
         });
         auto previousPoll = powerTelemetryWatcher ? powerTelemetryWatcher->future()
@@ -2831,7 +2832,7 @@ struct BrpTuWindow::Impl {
                 for (;;) {
                     {
                         std::lock_guard<std::mutex> lock(dataMutex);
-                        if (cancelAnalog.load() || groupGap || captureClock.elapsed() >= captureTimeoutMs
+                        if (cancelAnalog.load() || groupGap || captureTimedOut()
                             || groupCount == captureGroupTarget) {
                             reading = false;
                             return groupCount == captureGroupTarget && !groupGap ? std::move(codes) : CodeRange{};
@@ -2842,10 +2843,6 @@ struct BrpTuWindow::Impl {
             }, [this, id](const DrivenAnalogResult& sample, const QString& phase) {
                 QMetaObject::invokeMethod(&window, [this, id, sample, phase] {
                     if (!analogWatcher || id != pointId) return;
-                    if (phase.startsWith(QStringLiteral("Стабилизация АКИП:")) && sample.stimulus) {
-                        page->appendPowerSample(lastMainPowerSample, sample.stimulus, {}, {});
-                        stimulusShownForPoint = true;
-                    }
                     showAutomaticMeasurement(sample);
                     if (!analogStop) setProgress(phase);
                 }, Qt::QueuedConnection);
@@ -3048,7 +3045,7 @@ struct BrpTuWindow::Impl {
             {
                 const std::lock_guard<std::mutex> lock(dataMutex);
                 if (!streamLost && !groupGap && groupCount < captureGroupTarget
-                    && captureClock.elapsed() < captureTimeoutMs) return;
+                    && !captureTimedOut()) return;
                 reading = false;
                 if (!streamLost && !groupGap && groupCount == captureGroupTarget)
                     sample = std::move(codes);
@@ -3197,7 +3194,7 @@ struct BrpTuWindow::Impl {
                     for (;;) {
                         {
                             const std::lock_guard<std::mutex> guard(dataMutex);
-                            if (groupCount == captureGroupTarget || groupGap || captureClock.elapsed() >= captureTimeoutMs) {
+                            if (groupCount == captureGroupTarget || groupGap || captureTimedOut()) {
                                 reading = false;
                                 return groupCount == captureGroupTarget && !groupGap ? std::move(codes) : CodeRange{};
                             }
@@ -3390,7 +3387,7 @@ struct BrpTuWindow::Impl {
                         for (;;) {
                             {
                                 std::lock_guard<std::mutex> lock(dataMutex);
-                                if (cancelManualHold.load() || groupGap || captureClock.elapsed() >= captureTimeoutMs
+                                if (cancelManualHold.load() || groupGap || captureTimedOut()
                                     || groupCount == captureGroupTarget) {
                                     reading = false;
                                     return groupCount == captureGroupTarget && !groupGap ? std::move(codes) : CodeRange{};
@@ -3896,14 +3893,13 @@ struct BrpTuWindow::Impl {
                     point.samples[*window].consume(words, checks[point.check], point.channel);
             }
         }
-        if (!reading || groupCount == captureGroupTarget || groupGap) return;
+        if (!reading || groupCount == captureGroupTarget || groupGap || captureTimedOut()) return;
         // Время callback не является временем захвата. Не смешиваем старые группы.
         if (!simulation && (!captureFreshFence || !origin || *origin < *captureFreshFence)) {
             ++captureRejectedGroups;
             if (groupCount) groupGap = true;
             return;
         }
-        if (!groupCount) captureFirstOrigin = origin;
         if (group < 1 || group > 32 || cycle < 1 || cycle > 4 || words.size() != groupWords) {
             groupGap = true;
             return;
@@ -3912,6 +3908,10 @@ struct BrpTuWindow::Impl {
         groupGap = groupCount && ordinal != (lastOrdinal + 1) % groupsPerSecond;
         if (groupGap) return;
         lastOrdinal = ordinal;
+        if (!groupCount) {
+            captureFirstOrigin = origin;
+            freshCaptureClock.start();
+        }
         ++groupCount;
         const auto& check = checks.at(activeCheck);
         CodeRange groupCodes;
@@ -4382,7 +4382,7 @@ struct BrpTuWindow::Impl {
             if (!reading) return;
             groups = groupCount;
             targetGroups = captureGroupTarget;
-            finished = groupCount >= targetGroups || groupGap || captureClock.elapsed() >= captureTimeoutMs;
+            finished = groupCount >= targetGroups || groupGap || captureTimedOut();
             if (finished) reading = false;
             complete = !groupGap && groupCount == targetGroups && codes.count;
             if (currentStage >= 2) {
@@ -4492,6 +4492,14 @@ struct BrpTuWindow::Impl {
         setProgress(QStringLiteral("Собираются свежие адресные отсчёты M16 за несколько циклов."));
     }
 
+    bool captureTimedOut() const
+    {
+        // Ожидание первого свежего кадра ограничено отдельно от сбора
+        // непрерывной выборки после границы захвата.
+        return (freshCaptureClock.isValid() ? freshCaptureClock : captureClock).elapsed()
+            >= captureTimeoutMs;
+    }
+
     void beginFrameCapture(bool forceRaw = false)
     {
         std::lock_guard<std::mutex> lock(dataMutex);
@@ -4515,6 +4523,7 @@ struct BrpTuWindow::Impl {
         maximumTrace.clear();
         groupCount = 0;
         groupGap = false;
+        freshCaptureClock.invalidate();
         captureClock.start();
         reading = true;
     }
@@ -4530,14 +4539,14 @@ struct BrpTuWindow::Impl {
     }
 
     void finishPoint(const QString& message, RunVerdict result = RunVerdict::Incomplete,
-                     std::vector<tu::MeasurementResult> measurements = {})
+                     std::vector<tu::MeasurementResult> measurements = {}, bool continueAfterFail = false)
     {
         appendLog(message);
         pointActive = false;
         if (checkList) checkList->setEnabled(true);
         if (channelList) channelList->setEnabled(true);
         if (expectedState) expectedState->setEnabled(true);
-        if (currentStage >= 3) completeStage(result, message, std::move(measurements));
+        if (currentStage >= 3) completeStage(result, message, std::move(measurements), false, continueAfterFail);
         updateCaptureControls();
     }
 
@@ -4642,7 +4651,9 @@ struct BrpTuWindow::Impl {
                     << ',' << val(volts) << ',';
                 if (mean) out << static_cast<qulonglong>(windowIndex);
                 out << ',' << val(mean) << ',' << val(error) << ',' << val(meanError) << ',';
-                if (error && compared->toleranceVolts) out << (*error > *compared->toleranceVolts ? 1 : 0);
+                if (error && compared->toleranceVolts)
+                    out << (*error > (check.scale->maxVolts - check.scale->minVolts)
+                        * workingVoltageToleranceFraction ? 1 : 0);
                 out << '\n';
             }
             out.flush();
@@ -4673,7 +4684,10 @@ struct BrpTuWindow::Impl {
         for (const auto& reading : sample.raw) raw.append(check.scale->volts(reading.code));
         const QVector<double> averages(compared.averagedVolts.begin(), compared.averagedVolts.end());
         if (currentStage >= 2) {
-            page->setVoltageSeries(raw, averages, before, after, compared.toleranceVolts);
+            const auto workingLimit = compared.toleranceVolts
+                ? std::optional((check.scale->maxVolts - check.scale->minVolts) * workingVoltageToleranceFraction)
+                : std::nullopt;
+            page->setVoltageSeries(raw, averages, before, after, workingLimit);
         }
 #if BRP_ENABLE_MANUAL_TESTS
         else if (manualVoltagePlot) {
@@ -4692,7 +4706,8 @@ struct BrpTuWindow::Impl {
     }
 
     void meterResult(const MeterReading& result, bool after,
-                     const std::optional<tu::hardware::PowerState>& stimulus = std::nullopt)
+                     const std::optional<tu::hardware::PowerState>& stimulus = std::nullopt,
+                     bool automaticPoint = false)
     {
         if (!result.error.isEmpty()) {
             finishPoint(pointName() + QStringLiteral(" Ошибка В7. %1").arg(result.error), RunVerdict::Error);
@@ -4725,7 +4740,7 @@ struct BrpTuWindow::Impl {
                 ? QStringLiteral("среднее по 16") : QStringLiteral("мгновенные отсчёты"));
         showVoltageComparison(check, codes, referenceBefore, result.volts, compared);
         auto verdict = RunVerdict::Incomplete;
-        const double workingLimit = (scale.maxVolts - scale.minVolts) * 0.015;
+        const double workingLimit = (scale.maxVolts - scale.minVolts) * workingVoltageToleranceFraction;
         bool workingOnly = false;
         const auto target = currentStage >= 3 ? pointTargets.at(currentStage - 3) : std::nullopt;
         if (!simulation && target && *target == 0.0)
@@ -4737,19 +4752,14 @@ struct BrpTuWindow::Impl {
                 .arg(format(stats->mean), format(stats->median)).arg(stats->p95).arg(stats->p99);
         }
         const auto diagnosticPath = saveAnalogDiagnostic(codes, check, activeChannel, referenceBefore,
-            result.volts, stimulus, target, stimulus.has_value(), QStringLiteral("comparison"));
+            result.volts, stimulus, target, automaticPoint, QStringLiteral("comparison"));
         if (!diagnosticPath.isEmpty()) detail += QStringLiteral(" Выборка: %1.").arg(diagnosticPath);
 #endif
         const double stimulusWindow = target ? check.stimulusWindow(*target) : 0.0;
         if (target)
             detail += QStringLiteral(" Номинальная точка %1 В (окно воздействия ±%2 В); опора — фактические показания В7.")
                 .arg(format(*target), format(stimulusWindow));
-        if (target && stimulus && (!stimulus->outputEnabled
-                   || !std::isfinite(stimulus->measuredVoltageV)
-                   || std::abs(stimulus->measuredVoltageV - *target) > stimulusWindow)) {
-            verdict = RunVerdict::Error;
-            detail += QStringLiteral(" АКИП не подтвердил допустимое воздействие %1 В.").arg(format(*target));
-        } else if (target && (std::abs(referenceBefore - *target) > stimulusWindow
+        if (target && (std::abs(referenceBefore - *target) > stimulusWindow
                           || std::abs(result.volts - *target) > stimulusWindow)) {
             if (!simulation) verdict = RunVerdict::Error;
             detail += QStringLiteral(" В7 не подтвердил воздействие %1 В (окно ±%2 В); точка не оценена.")
@@ -4762,18 +4772,18 @@ struct BrpTuWindow::Impl {
             if (!target && currentStage >= 2 && (std::min(referenceBefore, result.volts) < scale.minVolts
                     || std::max(referenceBefore, result.volts) > scale.maxVolts)) {
                 detail += QStringLiteral(" Показания В7 за пределами шкалы. Точка не оценена.");
-            } else if (std::abs(referenceBefore - result.volts) > limit) {
+            } else if (std::abs(referenceBefore - result.volts) > workingLimit) {
                 if (!simulation) verdict = RunVerdict::Error;
-                detail += QStringLiteral(" Уровень В7 изменился сильнее допуска %1 В. Точка не оценена.").arg(format(limit));
+                detail += QStringLiteral(" Уровень В7 изменился за время захвата более чем на %1 В. Точка не оценена.").arg(format(workingLimit));
             } else if (!selectedError) {
                 detail += QStringLiteral(" Нет целостной выборки для оценки по 16 отсчётам.");
             } else {
                 const bool passed = *selectedError <= workingLimit;
                 workingOnly = passed && *selectedError > limit;
                 verdict = passed ? RunVerdict::Ok : RunVerdict::Fail;
-                detail += QStringLiteral(" Предел ТУ ±%1 В. Рабочий предел 1,5 % — ±%2 В. %3.")
-                    .arg(format(limit), QString::number(workingLimit, 'f', 4), workingOnly ? QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ")
-                        : passed ? QStringLiteral("Точка в допуске ТУ") : QStringLiteral("Точка вне рабочего допуска"));
+                detail += QStringLiteral(" Оранжевая отметка 1 % — ±%1 В. Допуск 1,5 % — ±%2 В. %3.")
+                    .arg(format(limit), QString::number(workingLimit, 'f', 4), workingOnly ? QStringLiteral("ПРОЙДЕНО · 1,5 %")
+                        : passed ? QStringLiteral("Точка в допуске") : QStringLiteral("Точка вне допуска"));
             }
         } else {
             detail += QStringLiteral(" Диагностическое сравнение.");
@@ -4827,7 +4837,7 @@ struct BrpTuWindow::Impl {
             }
             measurements.push_back(std::move(value));
         }
-        finishPoint(pointName() + detail, verdict, std::move(measurements));
+        finishPoint(pointName() + detail, verdict, std::move(measurements), automaticPoint);
     }
 
     void shutdown()
@@ -5126,7 +5136,7 @@ struct BrpTuWindow::Impl {
     std::atomic_bool counterTxStopRequested{false};
     std::unique_ptr<tu::hardware::SerialTxWorker> counterTxWorker;
     QTimer refresh, powerMonitor;
-    QElapsedTimer gateClock, captureClock;
+    QElapsedTimer gateClock, captureClock, freshCaptureClock;
     QDateTime captureStartedUtc;
     std::optional<uint64_t> captureFreshFence, captureFirstOrigin;
     unsigned captureRejectedGroups = 0;

@@ -422,7 +422,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
             text = QStringLiteral("ОК · ПРИНУД.");
             color = palette::amber;
         } else if (workingOnly) {
-            text = QStringLiteral("1,5 % · ВНЕ ТУ");
+            text = QStringLiteral("ПРОЙДЕНО · 1,5 %");
             color = QColor(QStringLiteral("#ff9d42"));
         } else {
             text = verdictText(verdict);

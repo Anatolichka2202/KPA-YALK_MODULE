@@ -9,6 +9,7 @@
 class QLabel;
 class QComboBox;
 class QLineEdit;
+class QPlainTextEdit;
 class QPushButton;
 class QStackedWidget;
 class QTableWidget;
@@ -70,7 +71,10 @@ private:
     QPushButton* completionBack_ = nullptr;
     QPushButton* buildReport_ = nullptr;
     QLabel* reportError_ = nullptr;
+    QLabel* completionVerdict_ = nullptr;
     QLabel* completionCause_ = nullptr;
+    QPushButton* completionDetailsButton_ = nullptr;
+    QPlainTextEdit* completionDetails_ = nullptr;
     QLabel* reportSerial_ = nullptr;
     QLabel* reportOperator_ = nullptr;
     QLabel* reportDate_ = nullptr;

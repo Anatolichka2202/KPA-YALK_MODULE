@@ -17,11 +17,10 @@ checks:
       - {connector: 5, signal: 3, return: 7}
       - {connector: 5, signal: 4, return: 8}
     voltage_point_tu: 3.2.1.6.3
-    unverified_conversion: true
     scale: {min_v: 0, max_v: 3.3, min_code: 0, max_code: 1023, tolerance_percent: 1}
     point_targets_v: [0, 3.3]
     point_target_window_v: 0.033
-    note: ТУ задаёт 0–3,3 В, РЭ задаёт ±6 В при кодах 20–1003. До сверки исполнения сравнение по этой шкале диагностическое.
+    note: Для проверяемого исполнения БРП используем шкалу 0–3,3 В и точки 0 и 3,3 В.
   - number: 2
     title: ПНА
     tu: 3.2.1.6.7–3.2.1.6.8

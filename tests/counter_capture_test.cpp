@@ -4,6 +4,7 @@
 #include "orbita/orbita_core/group_sample_origin.h"
 
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -55,11 +56,15 @@ void checkFreshness()
 {
     using orbita::stand::continuousCaptureFence;
     constexpr std::size_t batch = 1048576;
-    const auto fence = continuousCaptureFence(batch * 2, batch, 4, 0.2, 10000000);
+    const auto fence = continuousCaptureFence(batch * 2, batch, 4);
     require(fence && *fence == batch * 11, "fence does not include pending I/O and FIFO");
-    const auto backlog = continuousCaptureFence(0, batch, 4, 3.0, 10000000);
-    require(backlog && *backlog == 30000000 + batch, "clock bound did not cover acquisition backlog");
-    require(!continuousCaptureFence(0, batch, 4, 1, 0), "unknown source clock accepted");
+    constexpr std::uint64_t longRun = 4'668'260'352;
+    require(continuousCaptureFence(longRun, batch, 4) == longRun + batch * 9,
+            "the barrier distance grew with acquisition duration");
+    require(!continuousCaptureFence(0, 0, 4), "invalid batch capacity accepted");
+    require(!continuousCaptureFence(0, batch, 0), "invalid read depth accepted");
+    require(!continuousCaptureFence((std::numeric_limits<std::uint64_t>::max)(), batch, 4),
+            "overflow of the sample position accepted");
     orbita::GroupSampleOrigin origin;
     origin.append(0, 100, 0);
     require(origin.finishGroup(80) == 0, "first group origin wrong");

@@ -372,10 +372,25 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     operatorLayout->setContentsMargins(30, 28, 30, 28);
     operatorLayout->setSpacing(14);
     operatorLayout->addWidget(title(QStringLiteral("Проверка завершена"), 24, operatorCard));
+    completionVerdict_ = title({}, 18, operatorCard);
+    completionVerdict_->setObjectName(QStringLiteral("brpCompletionVerdict"));
+    operatorLayout->addWidget(completionVerdict_);
     completionCause_ = muted({}, operatorCard);
     completionCause_->setObjectName(QStringLiteral("brpCompletionCause"));
     completionCause_->setTextFormat(Qt::PlainText);
     operatorLayout->addWidget(completionCause_);
+    completionDetailsButton_ = new QPushButton(QStringLiteral("Подробности"), operatorCard);
+    completionDetailsButton_->setCheckable(true);
+    operatorLayout->addWidget(completionDetailsButton_, 0, Qt::AlignLeft);
+    completionDetails_ = new QPlainTextEdit(operatorCard);
+    completionDetails_->setReadOnly(true);
+    completionDetails_->setAccessibleName(QStringLiteral("Подробности завершения проверки"));
+    completionDetails_->setFixedHeight(160);
+    completionDetails_->setStyleSheet(QStringLiteral(
+        "QPlainTextEdit{background:#0e1e2c;color:#eaf4fb;border:1px solid #264257;border-radius:6px;}"));
+    completionDetails_->hide();
+    operatorLayout->addWidget(completionDetails_);
+    connect(completionDetailsButton_, &QPushButton::toggled, completionDetails_, &QWidget::setVisible);
     operatorControls_ = new QWidget(operatorCard);
     auto* controls = new QVBoxLayout(operatorControls_);
     controls->setContentsMargins(0, 0, 0, 0);
@@ -686,25 +701,56 @@ void TuFlowWidget::showNotReady(const QString& detail)
 void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
 {
     result_ = result;
-    finalVerdict_ = result.verdict == tu::RunVerdict::Ok && tu::usedWorkingTolerance(result)
-        ? QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ") : verdictText(result.verdict);
-    QString cause;
-    const auto appendCause = [&cause](const std::string& message) {
-        const auto detail = QString::fromStdString(message);
-        if (detail.isEmpty() || cause.split(QLatin1Char('\n')).contains(detail)) return;
-        if (!cause.isEmpty()) cause += QLatin1Char('\n');
-        cause += detail;
+    using tu::RunVerdict;
+    const bool successful = result.verdict == RunVerdict::Ok;
+    const bool workingOnly = successful && tu::usedWorkingTolerance(result);
+    finalVerdict_ = workingOnly ? QStringLiteral("ПРОЙДЕНО · 1,5 %") : verdictText(result.verdict);
+    completionVerdict_->setText(finalVerdict_);
+    const auto color = workingOnly ? QStringLiteral("#ff9d42") : successful ? QStringLiteral("#65cf8b")
+        : result.verdict == RunVerdict::Fail || result.verdict == RunVerdict::Error ? QStringLiteral("#ef7d7d")
+        : QStringLiteral("#e4bc83");
+    completionVerdict_->setStyleSheet(QStringLiteral("color:%1;").arg(color));
+
+    QStringList details;
+    QString lastEquipmentError;
+    qsizetype passed = 0;
+    qsizetype warnings = 0;
+    const auto appendCause = [&details](const QString& detail) {
+        if (!detail.isEmpty() && !details.contains(detail)) details.append(detail);
     };
-    for (const auto& step : result.steps)
-        if (step.verdict != tu::RunVerdict::Ok && step.verdict != tu::RunVerdict::NotRun) appendCause(step.message);
-    for (const auto& event : result.events)
-        if (event.nodeId == "akip" && event.verdict == tu::RunVerdict::Error) appendCause(event.message);
-    auto completion = cause.isEmpty() ? finalVerdict_ : finalVerdict_ + QLatin1Char('\n') + cause;
-    if (result.scenarioId.find(".yagr") != std::string::npos)
-        completion.prepend(QString::fromStdString(result.scenarioTitle) + QLatin1Char('\n'));
-    completionCause_->setText(completion);
+    for (const auto& step : result.steps) {
+        if (step.verdict == RunVerdict::Ok) {
+            ++passed;
+            if (tu::usedWorkingTolerance(step)) ++warnings;
+        } else if (step.verdict != RunVerdict::NotRun) {
+            const auto detail = QString::fromStdString(step.message.empty() ? step.title : step.message);
+            appendCause(detail);
+            if (step.verdict == RunVerdict::Error) lastEquipmentError = detail;
+        }
+    }
+    for (const auto& event : result.events) {
+        if (event.nodeId != "akip" || event.verdict != RunVerdict::Error) continue;
+        lastEquipmentError = QString::fromStdString(event.message);
+        appendCause(lastEquipmentError);
+    }
+
+    QStringList summary;
+    const auto scenario = QString::fromStdString(result.scenarioId);
+    if (scenario.endsWith(QStringLiteral(".yagr3"))) summary.append(QStringLiteral("Объём проверки — ЯГР-3"));
+    if (scenario.endsWith(QStringLiteral(".yagr4"))) summary.append(QStringLiteral("Объём проверки — ЯГР-4"));
+    summary.append(QStringLiteral("Пройдено этапов %1 из %2.").arg(passed).arg(result.steps.size()));
+    if (warnings) summary.append(QStringLiteral("Выше ориентира 1 %, в допуске 1,5 % — %1.").arg(warnings));
+    // На итоговом экране достаточно одной причины. Полный текст доступен по кнопке.
+    const auto important = lastEquipmentError.isEmpty() ? details.value(0) : lastEquipmentError;
+    if (!important.isEmpty()) {
+        const auto singleLine = important.simplified();
+        summary.append(singleLine.size() > 200 ? singleLine.left(199) + QChar(0x2026) : singleLine);
+    }
+    completionCause_->setText(summary.join(QLatin1Char('\n')));
+    completionDetailsButton_->setChecked(false);
+    completionDetailsButton_->setVisible(!details.isEmpty());
+    completionDetails_->setPlainText(details.join(QStringLiteral("\n\n")));
     populateReportRows(result);
-    const bool successful = result.verdict == tu::RunVerdict::Ok;
     operatorControls_->setVisible(successful);
     completionBack_->setVisible(!successful);
     if (successful) showOperatorEntry();
@@ -734,10 +780,11 @@ void TuFlowWidget::showReport()
     reportOperator_->setText(QStringLiteral("Оператор: %1").arg(activeOperator_));
     reportVerdict_->setText(finalVerdict_);
     auto* verdictCard = reportVerdict_->parentWidget();
-    if (finalVerdict_ == QStringLiteral("НОРМА")) {
+    const bool workingOnly = tu::usedWorkingTolerance(result_);
+    if (result_.verdict == tu::RunVerdict::Ok && !workingOnly) {
         reportVerdict_->setStyleSheet(QStringLiteral("color:#158a48;font-weight:800;"));
         verdictCard->setStyleSheet(QStringLiteral("background:#f2fff6;border:1px solid #96d9ad;border-radius:8px;"));
-    } else if (finalVerdict_ == QStringLiteral("НЕ НОРМА")) {
+    } else if (result_.verdict == tu::RunVerdict::Fail) {
         reportVerdict_->setStyleSheet(QStringLiteral("color:#c53939;font-weight:800;"));
         verdictCard->setStyleSheet(QStringLiteral("background:#fff4f2;border:1px solid #e0a49b;border-radius:8px;"));
     } else {
@@ -763,10 +810,10 @@ void TuFlowWidget::populateReportRows(const tu::ScenarioRunResult& result)
         const bool workingOnly = verdict == tu::RunVerdict::Ok && tu::usedWorkingTolerance(step);
         auto* status = new QTableWidgetItem(step.forcedOk ? QStringLiteral("НОРМА · ПРИНУД.")
             : step.operatorSkipped ? QStringLiteral("ПРОПУЩЕНО") : workingOnly
-                ? QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ") : verdictText(verdict));
+                ? QStringLiteral("ПРОЙДЕНО · 1,5 %") : verdictText(verdict));
         requirement->setToolTip(QString::fromStdString(step.message).toHtmlEscaped());
         status->setTextAlignment(Qt::AlignCenter);
-        status->setForeground(workingOnly ? QColor(QStringLiteral("#ff9d42")) : verdictColor(verdict));
+        status->setForeground(workingOnly ? QColor(QStringLiteral("#a84d00")) : verdictColor(verdict));
         QFont statusFont = status->font();
         statusFont.setBold(true);
         status->setFont(statusFont);

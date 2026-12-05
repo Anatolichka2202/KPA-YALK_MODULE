@@ -206,6 +206,7 @@ struct VoltageComparison {
 
 inline constexpr std::size_t voltageAverageSamples = 16;
 inline constexpr std::size_t voltageCaptureSamples = 512;
+inline constexpr double workingVoltageToleranceFraction = 0.015;
 std::vector<double> averageVoltageWindows(const VoltageScale& scale, const CodeRange& codes);
 double voltageError(double voltage, double before, double after);
 VoltageComparison compareVoltage(const VoltageScale& scale, const CodeRange& codes,

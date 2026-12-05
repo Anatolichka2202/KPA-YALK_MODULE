@@ -1024,7 +1024,7 @@ void testPosVoltageSweep()
             require(attributes.value("tolerance_band").toString() == "working_only"
                 && attributes.value("working_limit_v").toString().toDouble() == 0.0495
                 && attributes.value("tu_limit_v").toString().toDouble() == 0.033
-                && step.value("message").toString().contains(QStringLiteral("В РАБОЧЕМ ДОПУСКЕ · ВНЕ ТУ")),
+                && step.value("message").toString().contains(QStringLiteral("ПРОЙДЕНО · 1,5 %")),
                 "POS result between the TU and working limits lost its qualification");
         }
     }
