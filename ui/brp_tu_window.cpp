@@ -2617,19 +2617,24 @@ struct BrpTuWindow::Impl {
             retryCurrentStage();
             return;
         }
+        const bool dryRetry = currentStage >= 3 && static_cast<std::size_t>(currentStage - 3) < voltagePoints.size()
+            && !checks.at(voltagePoints.at(currentStage - 3).first).automaticDryRelays.empty();
         checkingRecovery = true;
         page->setRetryAvailable(false);
-        setProgress(QStringLiteral("Проверяются OFF активного АКИП и ответ В7. Подключение кабеля проверьте отдельно."));
+        setProgress(dryRetry ? QStringLiteral("Проверяется связь с ИСД и отсутствие неподтверждённого OFF реле.")
+            : QStringLiteral("Проверяются OFF активного АКИП и ответ В7. Подключение кабеля проверьте отдельно."));
         auto* watcher = new QFutureWatcher<MeterReading>(&window);
         const auto session = interfaceSessionId;
-        QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, session] {
+        QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, session, dryRetry] {
             const auto meter = watcher->result();
             watcher->deleteLater();
             checkingRecovery = false;
             if (session != interfaceSessionId || !equipmentFaultPaused) return;
             if (meter.error.isEmpty()) {
-                const auto message = QStringLiteral("Повтор: активный АКИП OFF, В7 ответил %1 В. Подключение кабеля не проверялось.")
-                    .arg(meter.volts, 0, 'f', 3);
+                const auto message = dryRetry
+                    ? QStringLiteral("Повтор сухого контакта: ИСД отвечает, неподтверждённых OFF нет.")
+                    : QStringLiteral("Повтор: активный АКИП OFF, В7 ответил %1 В. Подключение кабеля не проверялось.")
+                        .arg(meter.volts, 0, 'f', 3);
                 if (recordStageEvent("INSTRUMENTS_RECHECKED", message)) retryCurrentStage();
             } else {
                 appendLog(meter.error);
@@ -2640,9 +2645,21 @@ struct BrpTuWindow::Impl {
         auto lastPowerRead = powerTelemetryWatcher ? powerTelemetryWatcher->future()
                                                    : QFuture<PowerTelemetry>{};
         watcher->setFuture(QtConcurrent::run([root = root, profile = discoveredStand,
-                                             rs485 = selectedPort(), lastPowerRead]() mutable {
-            if (lastPowerRead.isValid()) lastPowerRead.waitForFinished();
+                                             rs485 = selectedPort(), host = scenarioIsdHost,
+                                             lastPowerRead, dryRetry]() mutable {
+            if (!dryRetry && lastPowerRead.isValid()) lastPowerRead.waitForFinished();
             try {
+                if (dryRetry) {
+                    if (QFile::exists(pendingDryOffPath()))
+                        throw std::runtime_error("Не подтверждено OFF сухого контакта ИСД.");
+                    const auto obligations = readPendingPowerOffs();
+                    if (std::any_of(obligations.begin(), obligations.end(),
+                        [](const PendingPowerOff& item) { return item.route.has_value(); }))
+                        throw std::runtime_error("Не подтверждено OFF предыдущего активного воздействия.");
+                    tu::hardware::IsdRouter isd({host.toStdString()});
+                    isd.probe();
+                    return MeterReading{};
+                }
                 verifyStimulusSupplyOff(profile, rs485);
                 const auto power = loadPowerProfile(profile, rs485);
                 tu::hardware::Akip1160 mainSupply(power.device, true);
