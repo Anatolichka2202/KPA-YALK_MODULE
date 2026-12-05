@@ -159,9 +159,12 @@ struct DrivenAnalogResult {
 // or meter is involved in the ISD exchange.
 QString pendingDryOffPath() { return brpPowerLockPath() + QStringLiteral(".isd-dry-off"); }
 
+// These are the confirmed dry-contact routes on X6, not the full type-2 range.
+bool supportedDryRelay(unsigned relay) { return relay >= 25 && relay <= 30; }
+
 void rememberDryOff(const QString& host, unsigned relay)
 {
-    if (host.isEmpty() || relay < 25 || relay > 28 || host.contains('\n') || host.contains('\r'))
+    if (host.isEmpty() || !supportedDryRelay(relay) || host.contains('\n') || host.contains('\r'))
         throw std::runtime_error("Некорректный маршрут сухого контакта.");
     QSaveFile file(pendingDryOffPath());
     const auto bytes = (host + QStringLiteral("\n") + QString::number(relay)).toUtf8();
@@ -186,7 +189,7 @@ void recoverDryOff(const QString& configuredHost)
     file.close();
     bool valid = false;
     const auto relay = fields.size() == 2 ? fields[1].toUInt(&valid) : 0u;
-    if (!valid || relay < 25 || relay > 28 || fields[0] != configuredHost)
+    if (!valid || !supportedDryRelay(relay) || fields[0] != configuredHost)
         throw std::runtime_error("Неизвестный маршрут сохранённого OFF ИСД.");
     tu::hardware::IsdRouter router({configuredHost.toStdString()});
     router.setSwitch(2, relay, false);
@@ -2683,7 +2686,7 @@ struct BrpTuWindow::Impl {
         }
     }
 
-    void recordStage(RunVerdict result, const QString& detail,
+    bool recordStage(RunVerdict result, const QString& detail,
                      std::vector<tu::MeasurementResult> measurements = {}, bool skipped = false)
     {
         auto& step = run.steps[currentStage];
@@ -2707,7 +2710,7 @@ struct BrpTuWindow::Impl {
         run.events.push_back(event);
         page->setStageResult(currentStage, step);
         page->appendRunEvent(event);
-        persistRun();
+        return persistRun();
     }
 
     void advanceStage()
@@ -2832,7 +2835,10 @@ struct BrpTuWindow::Impl {
             endSession(detail, result);
             return;
         }
-        recordStage(result, detail, std::move(measurements), skipped);
+        if (!recordStage(result, detail, std::move(measurements), skipped)) {
+            endSession(QStringLiteral("Не удалось сохранить результат этапа."), RunVerdict::Error, true);
+            return;
+        }
         if (currentStage >= 2 && result == RunVerdict::Fail
             && !run.steps[currentStage].forcedOk && !continueAfterFail) {
             pendingDecision = true;
@@ -3040,12 +3046,15 @@ struct BrpTuWindow::Impl {
                 .arg(result.codes.count).arg(result.codes.minimum).arg(result.codes.maximum).arg(expected),
                 verdict, {std::move(value)});
         });
-        watcher->setFuture(QtConcurrent::run([this, host = scenarioIsdHost, profile = discoveredStand, rs485 = selectedPort(), relay, expected] {
+        watcher->setFuture(QtConcurrent::run([this, host = scenarioIsdHost, relay, expected] {
             DrivenAnalogResult result;
             try {
-                // The dry route is independent; confirm the active source is not
-                // applying any previous analog stimulus before switching contacts.
-                verifyStimulusSupplyOff(profile, rs485);
+                // A dry-contact point must not configure or query an unrelated supply.
+                // An unresolved active-stimulus OFF obligation still blocks switching.
+                const auto obligations = readPendingPowerOffs();
+                if (std::any_of(obligations.begin(), obligations.end(),
+                    [](const PendingPowerOff& item) { return item.route.has_value(); }))
+                    throw std::runtime_error("Не подтверждено OFF предыдущего активного воздействия.");
                 tu::hardware::IsdRouter router({host.toStdString()});
                 const DryPointIo io{
                     [&] { rememberDryOff(host, relay); result.cleanupPending = true; },
@@ -3111,7 +3120,11 @@ struct BrpTuWindow::Impl {
                 const auto failure = pointName() + QStringLiteral(" Ошибка В7, первая попытка: %1.")
                     .arg(result.error) + receivedVoltages(result);
                 appendLog(failure);
-                recordStage(RunVerdict::Error, failure);
+                if (!recordStage(RunVerdict::Error, failure)) {
+                    endSession(QStringLiteral("Не удалось сохранить результат перед повтором В7."),
+                        RunVerdict::Error, true);
+                    return;
+                }
                 const auto message = QStringLiteral("В7: одна повторная попытка текущей точки после OFF и восстановления обмена.");
                 if (!recordStageEvent("V7_RECOVERY_RETRY", message)) return;
                 appendLog(message);
@@ -3856,7 +3869,10 @@ struct BrpTuWindow::Impl {
             appendLog(message);
             if (currentStage == 1) {
                 if (!confirmed && result.progress.retryable) {
-                    recordStage(RunVerdict::Error, message);
+                    if (!recordStage(RunVerdict::Error, message)) {
+                        endSession(QStringLiteral("Не удалось сохранить ошибку ИСД."), RunVerdict::Error, true);
+                        return;
+                    }
                     pendingDecision = equipmentFaultPaused = true;
                     waitingForPoint = forcedOkActive = false;
                     page->setRetryAvailable(true, false);
@@ -5386,7 +5402,8 @@ struct BrpTuWindow::Impl {
         const auto selectedIsd = isdHost ? isdHost->text().trimmed() : scenarioIsdHost;
         isdReady = preparedIsdState.matchesHost(selectedIsd.toStdString());
         if (currentStage >= 0) {
-            if (!stageAlreadyRecorded) recordStage(result, message);
+            if (!stageAlreadyRecorded && !recordStage(result, message))
+                appendLog(QStringLiteral("Результат завершения не сохранён: проверьте журнал."));
             finishScenario();
         }
         updateCaptureControls();

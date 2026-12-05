@@ -185,10 +185,10 @@ int main(int argc, char** argv)
         require(pnaSpec.currentMatches(1, 0.007) && pnaSpec.currentMatches(1, 0.015)
             && !pnaSpec.currentMatches(1, 0.006) && !pnaSpec.currentMatches(1, 0.016),
             "PNA current criteria");
-        const auto& command = byNumber(6);
-        require(command.commandStimulus && command.bits == 1 && !command.scale,
+        const auto& commandCheck = byNumber(6);
+        require(commandCheck.commandStimulus && commandCheck.bits == 1 && !commandCheck.scale,
                 "Command 1 must use a discrete voltage method");
-        const auto cmd = *command.commandStimulus;
+        const auto cmd = *commandCheck.commandStimulus;
         require(cmd.target(0) == 0 && cmd.target(1) == 27 && cmd.currentLimitA == 0.005
             && !cmd.requireLoadCurrent && cmd.voltageMatches(1, 7.0)
             && !cmd.voltageMatches(1, 6.99) && cmd.voltageMatches(1, 35.0)
