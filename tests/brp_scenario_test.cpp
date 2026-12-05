@@ -126,6 +126,18 @@ bool waitUntil(Predicate condition, int timeout = 8000)
 
 void testIsdPreparation()
 {
+    using tu::hardware::IsdPreparedState;
+    IsdPreparedState cached;
+    const IsdPreparedState::Baseline baseline{48, 96, 96, 30};
+    require(!cached.matches("192.168.0.101", baseline), "unprepared ISD was reused");
+    cached.confirm("192.168.0.101", baseline);
+    require(cached.matches("192.168.0.101", baseline)
+        && cached.matches("192.168.0.101", baseline), "new scenario lost the prepared ISD baseline");
+    require(!cached.matches("192.168.0.102", baseline)
+        && !cached.matches("192.168.0.101", {64, 96, 96, 30}), "ISD cache ignored a host or baseline change");
+    cached.invalidate();
+    require(!cached.matches("192.168.0.101", baseline), "invalidated ISD baseline was reused");
+
     tu::hardware::AkipConfig supply;
     supply.expectedSerial = "10001";
     require(tu::hardware::matchesAkipIdentity("Vendor,AKIP-1160/6,10001,FV:V5.1", supply)

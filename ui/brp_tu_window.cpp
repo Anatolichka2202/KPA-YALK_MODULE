@@ -131,7 +131,15 @@ MeterReading readMeter(const QDir& root)
 struct IsdPreparation {
     tu::hardware::IsdPreparationProgress progress;
     QString error;
+    std::optional<tu::hardware::IsdPreparedState::Baseline> baseline;
 };
+
+tu::hardware::IsdPreparedState::Baseline isdBaseline(const YAML::Node& profile)
+{
+    const auto node = profile["isd_baseline"];
+    return {node["type2_last"].as<unsigned>(), node["type3_last"].as<unsigned>(),
+            node["dac_last"].as<unsigned>(), node["command_gap_ms"].as<unsigned>()};
+}
 
 struct DrivenAnalogResult {
     CodeRange codes;
@@ -450,12 +458,10 @@ IsdPreparation prepareIsd(const QDir& root, const QString& host, const QString& 
         // Initial stand interlock only. Retrying an ISD OFF is not an
         // instrument readiness check and does not change any other device.
         if (!resume) verifyStimulusSupplyOff(profile, rs485);
-        const auto baseline = profile["isd_baseline"];
+        const auto baseline = isdBaseline(profile);
         tu::hardware::IsdRouter isd({host.toStdString()});
-        isd.prepareYagr(baseline["type2_last"].as<unsigned>(),
-                    baseline["type3_last"].as<unsigned>(), baseline["dac_last"].as<unsigned>(),
-                    baseline["command_gap_ms"].as<unsigned>(), &progress);
-        return {progress, {}};
+        isd.prepareYagr(baseline[0], baseline[1], baseline[2], baseline[3], &progress);
+        return {progress, {}, baseline};
     } catch (const std::exception& error) {
         return {progress, QString::fromUtf8(error.what())};
     }
@@ -2598,6 +2604,25 @@ struct BrpTuWindow::Impl {
             page->setStage(currentStage, QStringLiteral("Подготовка стенда · ИСД OFF"),
                 QStringLiteral("Общий план · телеметрия во время сброса ИСД"), QStringLiteral("код"),
                 streamMode == 0 ? QStringLiteral("RS-485 / ЯФК") : QStringLiteral("ЯСМ"));
+            // A new test run is not a new ISD session. Reuse the confirmed
+            // baseline only for the same controller and configuration.
+            bool reuse = false;
+            if (!simulation) {
+                try {
+                    reuse = preparedIsdState.matches(scenarioIsdHost.toStdString(), isdBaseline(discoveredStand));
+                } catch (...) {
+                    // Invalid/missing baseline is handled by the preparation worker.
+                    reuse = false;
+                }
+            }
+            if (reuse) {
+                isdReady = true;
+                const auto detail = QStringLiteral("ИСД: повторно используется подтверждённое состояние OFF реле и ЦАП. Сброс не требуется.");
+                if (!recordStageEvent("ISD_PREPARE_REUSED", detail)) return;
+                appendLog(detail);
+                completeStage(RunVerdict::Ok, detail);
+                return;
+            }
             const auto detail = QStringLiteral("Сброс ИСД. Ожидание подтверждений OFF реле и ЦАП.");
             if (!recordStageEvent("ISD_PREPARE", detail)) return;
             setProgress(detail);
@@ -3459,7 +3484,7 @@ struct BrpTuWindow::Impl {
     void invalidateIsdPreparation()
     {
         isdReady = false;
-        preparedIsdHost.clear();
+        preparedIsdState.invalidate();
     }
 
     void startIsdPreparation(bool resume = false)
@@ -3482,10 +3507,10 @@ struct BrpTuWindow::Impl {
                 return;
             }
             isdPreparationProgress = result.progress;
-            const bool confirmed = result.error.isEmpty() && result.progress.total > 0
-                && result.progress.acknowledged == result.progress.total;
+            const bool confirmed = result.error.isEmpty() && result.baseline.has_value()
+                && result.progress.total > 0 && result.progress.acknowledged == result.progress.total;
             isdReady = confirmed;
-            if (isdReady) preparedIsdHost = host;
+            if (isdReady) preparedIsdState.confirm(host.toStdString(), *result.baseline);
             const auto message = confirmed
                 ? QStringLiteral("ИСД: подтверждены %1 адресных OFF, включая ЦАП.").arg(result.progress.acknowledged)
                 : QStringLiteral("ИСД: OFF %1/%2. %3")
@@ -4978,8 +5003,10 @@ struct BrpTuWindow::Impl {
         if (expectedState) expectedState->setEnabled(true);
         // Подтверждённое состояние принадлежит контроллеру и переживает остановку
         // приёма Орбиты. Ошибки коммутации сбрасывают его в обработчиках ИСД.
-        isdReady = !preparedIsdHost.isEmpty() && isdHost
-            && preparedIsdHost == isdHost->text().trimmed();
+        // This flag is the view for the selected host, not the cached
+        // controller state. The operator build has no manual host widget.
+        const auto selectedIsd = isdHost ? isdHost->text().trimmed() : scenarioIsdHost;
+        isdReady = preparedIsdState.matchesHost(selectedIsd.toStdString());
         if (currentStage >= 0) {
             if (!stageAlreadyRecorded) recordStage(result, message);
             finishScenario();
@@ -5151,7 +5178,7 @@ struct BrpTuWindow::Impl {
     unsigned pointId = 0;
     unsigned interfaceSessionId = 0;
     bool isdReady = false, preparingIsd = false;
-    QString preparedIsdHost;
+    tu::hardware::IsdPreparedState preparedIsdState;
     bool probing = false;
     bool pointActive = false, meterBusy = false;
     double referenceBefore = 0;

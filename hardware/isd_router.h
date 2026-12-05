@@ -2,7 +2,9 @@
 
 #include "hardware/stand_config.h"
 
+#include <array>
 #include <atomic>
+#include <optional>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -28,6 +30,26 @@ struct IsdPreparationProgress {
     unsigned acknowledged = 0;
     unsigned total = 0;
     bool retryable = false;
+};
+
+// In-process knowledge of a fully acknowledged OFF baseline. Independent
+// of the acquisition session and of the scenario's final verdict.
+struct IsdPreparedState {
+    using Baseline = std::array<unsigned, 4>; // type2, type3, DAC, gap
+    std::string host;
+    std::optional<Baseline> baseline;
+
+    void invalidate() { host.clear(); baseline.reset(); }
+    void confirm(const std::string& address, Baseline value) {
+        host = address;
+        baseline = value;
+    }
+    bool matchesHost(const std::string& address) const {
+        return baseline.has_value() && !address.empty() && host == address;
+    }
+    bool matches(const std::string& address, const Baseline& value) const {
+        return matchesHost(address) && *baseline == value;
+    }
 };
 
 class IsdRouter final
