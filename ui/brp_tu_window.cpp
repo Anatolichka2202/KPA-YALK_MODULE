@@ -221,18 +221,12 @@ void verifyStimulusSupplyOff(const YAML::Node& profile, const QString& rs485)
         || port.compare(canonicalComPort(rs485), Qt::CaseInsensitive) == 0)
         throw std::runtime_error("Для активного АКИП требуется отдельный COM-порт и модель прибора.");
 
-    tu::hardware::Akip1160 supply(akipDevice(stimulus));
-    supply.probe();
-    const auto state = supply.readState();
-    if (state.outputEnabled)
-        throw std::runtime_error("Перед коммутацией выключите выход активного АКИП.");
     const auto ovp = stimulus["ovp_v"].as<double>();
     const auto ocp = stimulus["ocp_a"].as<double>();
-    const auto actualOcp = supply.overcurrentProtection();
-    if (!(ovp > 0 && ocp > 0
-          && std::abs(state.overvoltageLimitV - ovp) <= supply.config().voltageSetpointToleranceV
-          && std::abs(actualOcp - ocp) <= supply.config().currentSetpointToleranceA))
-        throw std::runtime_error("Активный АКИП: прочитанные OVP/OCP расходятся с профилем стенда.");
+    tu::hardware::Akip1160 supply(akipDevice(stimulus), true);
+    // При выключенном выходе автоматически применяем уже утверждённые
+    // значения защиты. Отказ записи/чтения блокирует готовность.
+    supply.configureProtectionOff(ovp, ocp);
 }
 
 void switchYagrSignal(tu::hardware::IsdRouter& isd, unsigned signal, unsigned sourceBus,

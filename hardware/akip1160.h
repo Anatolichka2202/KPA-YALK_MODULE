@@ -30,6 +30,8 @@ public:
     PowerState readState() const;
     PowerState readOutput() const;
     double overcurrentProtection() const;
+    // Только при подтверждённом OFF; уставки из утверждённого профиля.
+    void configureProtectionOff(double ovpVolts, double ocpAmperes);
 
     void setVoltage(double volts);
     void setCurrentLimit(double amperes);

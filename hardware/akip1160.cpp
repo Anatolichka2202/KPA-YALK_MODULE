@@ -155,6 +155,7 @@ public:
 
     void setVoltage(double volts) const { exchange("VOLT " + fixed(volts), false); }
     void setOvervoltageLimit(double volts) const { exchange("VOLT:LIM " + fixed(volts), false); }
+    void setOvercurrentProtection(double amperes) const { exchange("CURR:LIM " + fixed(amperes), false); }
     void setCurrentLimit(double amperes) const { exchange("CURR " + fixed(amperes), false); }
     void setOutput(bool enabled) const { exchange(std::string("OUTP ") + (enabled ? "ON" : "OFF"), false); }
 
@@ -216,6 +217,36 @@ PowerState Akip1160::readOutput() const
 double Akip1160::overcurrentProtection() const
 {
     return serial_->overcurrentProtection();
+}
+
+void Akip1160::configureProtectionOff(double ovpVolts, double ocpAmperes)
+{
+    if (!std::isfinite(ovpVolts) || ovpVolts <= 0 || ovpVolts > config_.maximumVoltageV
+        || !std::isfinite(ocpAmperes) || ocpAmperes < 0.005 || ocpAmperes > config_.maximumCurrentA)
+        throw std::invalid_argument("АКИП: неверные уставки OVP/OCP в профиле");
+    // Проверка идентичности и OFF перед записью. Не снимаем защиту и не
+    // включаем выход из процедуры готовности.
+    probe();
+    if (serial_->outputEnabled())
+        throw std::runtime_error("АКИП: изменение OVP/OCP запрещено при ON");
+    voltageArmed_ = false;
+    currentArmed_ = false;
+    const double oldOvp = serial_->overvoltageLimit();
+    const double oldOcp = serial_->overcurrentProtection();
+    const auto near = [](double actual, double expected, double tolerance) {
+        return std::isfinite(actual) && std::abs(actual - expected) <= tolerance;
+    };
+    if (!near(oldOvp, ovpVolts, config_.voltageSetpointToleranceV)) {
+        if (serial_->outputEnabled()) throw std::runtime_error("АКИП: выход включился перед настройкой OVP");
+        serial_->setOvervoltageLimit(ovpVolts);
+    }
+    if (!near(oldOcp, ocpAmperes, config_.currentSetpointToleranceA)) {
+        if (serial_->outputEnabled()) throw std::runtime_error("АКИП: выход включился перед настройкой OCP");
+        serial_->setOvercurrentProtection(ocpAmperes);
+    }
+    verifyNear(serial_->overvoltageLimit(), ovpVolts, config_.voltageSetpointToleranceV, "OVP");
+    verifyNear(serial_->overcurrentProtection(), ocpAmperes, config_.currentSetpointToleranceA, "OCP");
+    if (serial_->outputEnabled()) throw std::runtime_error("АКИП: после настройки защиты не подтверждён OFF");
 }
 
 void Akip1160::verifyNear(double actual, double expected, double tolerance,
