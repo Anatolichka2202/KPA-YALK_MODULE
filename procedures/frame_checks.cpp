@@ -363,7 +363,8 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
             }
         }
         if (const auto pna = node["pna_stimulus"]) {
-            const PnaStimulus spec{pna["high_voltage_v"].as<double>(), pna["current_limit_a"].as<double>()};
+            const PnaStimulus spec{pna["high_voltage_v"].as<double>(),
+                pna["current_limit_a"].as<double>(), 3.7, false};
             if (check.number != 2 || check.bits != 1 || check.automaticVoltage || check.scale
                 || check.addresses != std::vector<std::string>{"M16P1A30B31T05P08"}
                 || check.relayRoutes.size() != 1

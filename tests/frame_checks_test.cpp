@@ -182,9 +182,8 @@ int main(int argc, char** argv)
             && pnaSpec.voltageMatches(1, 3.7) && pnaSpec.voltageMatches(1, 35.0)
             && !pnaSpec.voltageMatches(1, 3.69) && !pnaSpec.voltageMatches(1, 35.01),
             "PNA voltage criteria");
-        require(pnaSpec.currentMatches(1, 0.007) && pnaSpec.currentMatches(1, 0.015)
-            && !pnaSpec.currentMatches(1, 0.006) && !pnaSpec.currentMatches(1, 0.016),
-            "PNA current criteria");
+        require(!pnaSpec.requireLoadCurrent && pnaSpec.currentMatches(1, 0.0),
+            "PNA input current must not be inferred from AKIP output current");
         const auto& commandCheck = byNumber(6);
         require(commandCheck.commandStimulus && commandCheck.bits == 1 && !commandCheck.scale,
                 "Command 1 must use a discrete voltage method");

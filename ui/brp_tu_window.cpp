@@ -2953,8 +2953,6 @@ struct BrpTuWindow::Impl {
                 }
                 const bool voltageOk = spec.voltageMatches(expected, *result.before)
                     && spec.voltageMatches(expected, *result.after);
-                const bool currentOk = spec.currentMatches(expected, result.stimulus->measuredCurrentA)
-                    && spec.currentMatches(expected, result.stimulusAfter->measuredCurrentA);
                 const bool bitOk = result.codes.matches(expected, expected);
                 tu::MeasurementResult value;
                 value.parameterKey = checks.at(activeCheck).addresses.at(activeChannel);
@@ -2962,28 +2960,21 @@ struct BrpTuWindow::Impl {
                 value.reference = value.lowerLimit = value.upperLimit = expected;
                 value.measured = result.codes.minimum;
                 value.unit = "бит";
-                value.verdict = voltageOk ? (bitOk ? (currentOk ? RunVerdict::Ok : RunVerdict::Incomplete) : RunVerdict::Fail) : RunVerdict::Incomplete;
+                value.verdict = voltageOk ? (bitOk ? RunVerdict::Ok : RunVerdict::Fail) : RunVerdict::Incomplete;
                 value.attributes = {{"min", std::to_string(result.codes.minimum)}, {"max", std::to_string(result.codes.maximum)},
                     {"samples", std::to_string(result.codes.count)}, {"target_v", std::to_string(spec.target(expected))},
                     {"v7_before_v", std::to_string(*result.before)}, {"v7_after_v", std::to_string(*result.after)},
-                    {"akip_current_before_a", std::to_string(result.stimulus->measuredCurrentA)},
-                    {"akip_current_after_a", std::to_string(result.stimulusAfter->measuredCurrentA)},
                     {"current_limit_a", std::to_string(spec.currentLimitA)},
-                    {"current_range_confirmed", !spec.requireLoadCurrent ? "not_required" : currentOk ? "yes" : "no"}, {"route_off_confirmed", "yes"}};
+                    {"input_current_verified", "no"}, {"route_off_confirmed", "yes"}};
                 const auto verdict = !voltageOk ? RunVerdict::Error
-                    : !bitOk ? RunVerdict::Fail
-                    : !currentOk ? RunVerdict::Incomplete : RunVerdict::Ok;
+                    : !bitOk ? RunVerdict::Fail : RunVerdict::Ok;
                 const auto detail = pointName()
                     + QStringLiteral(" %1 отсч., состояния %2–%3, ожидалось %4. В7 до/после %5 / %6 В. "
-                                     "Ток АКИП до/после %7 / %8 мА. %9. %10. OFF подтверждён.")
+                                     "%7. Ток входа отдельно не измерялся. OFF подтверждён.")
                         .arg(result.codes.count).arg(result.codes.minimum).arg(result.codes.maximum).arg(expected)
                         .arg(*result.before, 0, 'f', 3).arg(*result.after, 0, 'f', 3)
-                        .arg(1000 * result.stimulus->measuredCurrentA, 0, 'f', 1)
-                        .arg(1000 * result.stimulusAfter->measuredCurrentA, 0, 'f', 1)
                         .arg(voltageOk ? (bitOk ? QStringLiteral("Бит совпал") : QStringLiteral("Бит не совпал"))
-                            : QStringLiteral("Напряжение вне диапазона"))
-                        .arg(!spec.requireLoadCurrent ? QStringLiteral("Ток записан; критерий тока не задан") : currentOk ? QStringLiteral("Ток в допустимом диапазоне")
-                            : QStringLiteral("Ток по АКИП вне допустимого диапазона; электрическое условие не подтверждено"));
+                            : QStringLiteral("Напряжение вне диапазона"));
                 finishPoint(detail, verdict, {std::move(value)});
             });
         auto previousPoll = powerTelemetryWatcher ? powerTelemetryWatcher->future() : QFuture<PowerTelemetry>{};
