@@ -1,6 +1,8 @@
 #include "brp_tu_window.h"
 #include "ui/test_page.h"
 #include "hardware/isd_router.h"
+#include "procedures/frame_checks.h"
+#include <atomic>
 #include "hardware/akip1160.h"
 
 #include <QApplication>
