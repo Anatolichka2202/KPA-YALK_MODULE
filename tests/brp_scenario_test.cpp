@@ -137,6 +137,7 @@ void testIsdPreparation()
     QStringList paths;
     bool reject = false;
     bool timeoutFirst = false;
+    bool rejectRecoverable = false;
     QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
         auto* socket = server.nextPendingConnection();
         QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
@@ -147,7 +148,9 @@ void testIsdPreparation()
             if (fields.size() < 2) return;
             paths.append(QString::fromLatin1(fields[1]));
             if (std::exchange(timeoutFirst, false)) return;
-            const QByteArray body = reject && paths.size() == 2 ? "FAIL" : "OK";
+            const QByteArray body = rejectRecoverable && paths.back() == "/type=3num=2val=0"
+                ? "Komanda ne vypolnena! Modul ne otvechaet 5!"
+                : reject && paths.size() == 2 ? "FAIL" : "OK";
             socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
                           + QByteArray::number(body.size()) + "\r\n\r\n" + body);
             socket->disconnectFromHost();
@@ -242,6 +245,32 @@ void testIsdPreparation()
     auto failure = QtConcurrent::run(run);
     require(waitUntil([&] { return failure.isFinished(); }), "rejected preparation timed out");
     require(failure.result() == 0 && paths.size() == 2, "ISD continued after a rejected OFF");
+
+    // A recoverable firmware NACK retries only the current address. Preserve
+    // the acknowledged prefix even when the worker/router instance is replaced.
+    paths.clear();
+    reject = false;
+    rejectRecoverable = true;
+    const auto prepareWithProgress = [port = server.serverPort()](tu::hardware::IsdPreparationProgress progress) {
+        tu::hardware::IsdRouter isd({"127.0.0.1", port, 500});
+        try {
+            isd.prepareYagr(1, 2, 2, 30, &progress);
+        } catch (const std::exception&) {}
+        return progress;
+    };
+    auto interrupted = QtConcurrent::run(prepareWithProgress, tu::hardware::IsdPreparationProgress{});
+    require(waitUntil([&] { return interrupted.isFinished(); }), "recoverable ISD failure timed out");
+    const auto saved = interrupted.result();
+    require(saved.retryable && saved.acknowledged == 1 && saved.total == 5
+        && paths == QStringList{expected[0], expected[1], expected[1], expected[1]},
+        "recoverable NACK replayed acknowledged OFFs or lost the cursor");
+    rejectRecoverable = false;
+    paths.clear();
+    auto resumed = QtConcurrent::run(prepareWithProgress, saved);
+    require(waitUntil([&] { return resumed.isFinished(); }), "ISD resume timed out");
+    const auto done = resumed.result();
+    require(!done.retryable && done.acknowledged == 5 && done.total == 5
+        && paths == expected.sliced(1), "ISD resume did not continue from the failed OFF");
 }
 
 template <typename Action>

@@ -129,9 +129,8 @@ MeterReading readMeter(const QDir& root)
 }
 
 struct IsdPreparation {
-    unsigned acknowledged = 0;
+    tu::hardware::IsdPreparationProgress progress;
     QString error;
-    bool stimulusOffConfirmed = false;
 };
 
 struct DrivenAnalogResult {
@@ -442,20 +441,23 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
 }
 
 IsdPreparation prepareIsd(const QDir& root, const QString& host, const QString& rs485,
-                          const YAML::Node& discovered)
+                          const YAML::Node& discovered,
+                          tu::hardware::IsdPreparationProgress progress, bool resume)
 {
-    bool stimulusOffConfirmed = false;
+    progress.retryable = false;
     try {
         const auto profile = discovered.IsMap() ? discovered : discoverPowerPorts(loadStand(root), rs485);
-        verifyStimulusSupplyOff(profile, rs485);
-        stimulusOffConfirmed = true;
+        // Initial stand interlock only. Retrying an ISD OFF is not an
+        // instrument readiness check and does not change any other device.
+        if (!resume) verifyStimulusSupplyOff(profile, rs485);
         const auto baseline = profile["isd_baseline"];
         tu::hardware::IsdRouter isd({host.toStdString()});
-        return {isd.prepareYagr(baseline["type2_last"].as<unsigned>(),
+        isd.prepareYagr(baseline["type2_last"].as<unsigned>(),
                     baseline["type3_last"].as<unsigned>(), baseline["dac_last"].as<unsigned>(),
-                    baseline["command_gap_ms"].as<unsigned>()), {}, true};
+                    baseline["command_gap_ms"].as<unsigned>(), &progress);
+        return {progress, {}};
     } catch (const std::exception& error) {
-        return {0, QString::fromUtf8(error.what()), stimulusOffConfirmed};
+        return {progress, QString::fromUtf8(error.what())};
     }
 }
 
@@ -875,7 +877,8 @@ struct BrpTuWindow::Impl {
         });
         QObject::connect(page, &TestPage::retryStageRequested, &window, [this] {
             if (!pendingDecision || currentStage < 1 || checkingRecovery || preparingIsd) return;
-            if (equipmentFaultPaused) verifyStandAndRetryPoint();
+            if (currentStage == 1) retryCurrentStage();
+            else if (equipmentFaultPaused) verifyStandAndRetryPoint();
             else retryCurrentStage();
         });
         QObject::connect(page, &TestPage::continueStageRequested, &window, [this] {
@@ -2458,10 +2461,11 @@ struct BrpTuWindow::Impl {
         equipmentFaultPaused = pendingDecision = forcedOkActive = false;
         page->setRetryAvailable(false);
         if (currentStage == 1) {
-            const auto detail = QStringLiteral("Повтор полной адресной подготовки ИСД: реле и ЦАП OFF.");
+            const auto detail = QStringLiteral("ИСД: продолжение адресных OFF с позиции %1/%2.")
+                .arg(isdPreparationProgress.acknowledged + 1).arg(isdPreparationProgress.total);
             if (!recordStageEvent("ISD_PREPARE_RETRY", detail)) return;
             setProgress(detail);
-            startIsdPreparation();
+            startIsdPreparation(true);
             return;
         }
         if (currentStage == 2) {
@@ -3458,11 +3462,12 @@ struct BrpTuWindow::Impl {
         preparedIsdHost.clear();
     }
 
-    void startIsdPreparation()
+    void startIsdPreparation(bool resume = false)
     {
         const auto host = currentStage >= 0 ? scenarioIsdHost : isdHost->text().trimmed();
         if (preparingIsd || manualIsdBusy || pointActive || probing || host.isEmpty()) return;
         invalidateIsdPreparation();
+        if (!resume) isdPreparationProgress = {};
         preparingIsd = true;
         updateCaptureControls();
         appendLog(QStringLiteral("ИСД: выполняются адресные OFF для реле и ЦАП."));
@@ -3472,32 +3477,27 @@ struct BrpTuWindow::Impl {
             const auto result = watcher->result();
             watcher->deleteLater();
             preparingIsd = false;
-            const bool confirmed = result.error.isEmpty() && result.acknowledged > 0;
-            isdReady = session == interfaceSessionId && confirmed;
+            if (session != interfaceSessionId) {
+                updateCaptureControls();
+                return;
+            }
+            isdPreparationProgress = result.progress;
+            const bool confirmed = result.error.isEmpty() && result.progress.total > 0
+                && result.progress.acknowledged == result.progress.total;
+            isdReady = confirmed;
             if (isdReady) preparedIsdHost = host;
             const auto message = confirmed
-                ? QStringLiteral("ИСД: подтверждены %1 адресных OFF, включая ЦАП.").arg(result.acknowledged)
-                : QStringLiteral("ИСД не подготовлен. %1").arg(result.error);
+                ? QStringLiteral("ИСД: подтверждены %1 адресных OFF, включая ЦАП.").arg(result.progress.acknowledged)
+                : QStringLiteral("ИСД: OFF %1/%2. %3")
+                    .arg(result.progress.acknowledged).arg(result.progress.total).arg(result.error);
             appendLog(message);
-            if (session == interfaceSessionId && currentStage == 1) {
-                // Не завершаем прогон при отказе ИСД, если активное воздействие
-                // гарантированно снято и нет незакрытого обязательства OFF маршрута.
-                bool safeToPause = false;
-                if (!confirmed && result.stimulusOffConfirmed && runPowerProfile
-                    && (runPowerProfile->external || poweredDevice.has_value())) {
-                    try {
-                        const auto pending = readPendingPowerOffs();
-                        safeToPause = std::none_of(pending.begin(), pending.end(), [](const auto& p) {
-                            return p.route.has_value();
-                        });
-                    } catch (...) { safeToPause = false; }
-                }
-                if (safeToPause) {
+            if (currentStage == 1) {
+                if (!confirmed && result.progress.retryable) {
                     recordStage(RunVerdict::Error, message);
                     pendingDecision = equipmentFaultPaused = true;
                     waitingForPoint = forcedOkActive = false;
                     page->setRetryAvailable(true, false);
-                    setProgress(QStringLiteral("Пауза: %1 Восстановите связь с ИСД, затем повторите подготовку стенда.")
+                    setProgress(QStringLiteral("%1 Повторите неподтверждённую команду ИСД.")
                         .arg(message));
                 } else {
                     completeStage(confirmed ? RunVerdict::Ok : RunVerdict::Error, message);
@@ -3506,7 +3506,7 @@ struct BrpTuWindow::Impl {
             updateCaptureControls();
         });
         watcher->setFuture(QtConcurrent::run(prepareIsd, root, host, selectedPort(),
-            currentStage >= 0 ? discoveredStand : YAML::Node{}));
+            currentStage >= 0 ? discoveredStand : YAML::Node{}, isdPreparationProgress, resume));
     }
 
 #if BRP_ENABLE_MANUAL_TESTS
@@ -5022,6 +5022,7 @@ struct BrpTuWindow::Impl {
     bool forcedOkActive = false;
     QString stageProgress;
     QString scenarioIsdHost;
+    tu::hardware::IsdPreparationProgress isdPreparationProgress;
     YAML::Node discoveredStand;
 #if BRP_ENABLE_MANUAL_TESTS
     MetadataService metadata;

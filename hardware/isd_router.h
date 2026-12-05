@@ -22,6 +22,14 @@ struct IsdRequestTrace {
     std::string response;
 };
 
+// Position in the addressed OFF sequence; advance only after positive ACK.
+// A fresh preparation starts with a default-constructed progress object.
+struct IsdPreparationProgress {
+    unsigned acknowledged = 0;
+    unsigned total = 0;
+    bool retryable = false;
+};
+
 class IsdRouter final
 {
 public:
@@ -37,7 +45,7 @@ public:
 
     std::string probe();
     unsigned prepareYagr(unsigned type2Last, unsigned type3Last, unsigned dacLast,
-                         unsigned commandGapMs);
+                         unsigned commandGapMs, IsdPreparationProgress* progress = nullptr);
     void setSwitch(unsigned type, unsigned channel, bool enabled);
     bool pulseSwitch(unsigned type, unsigned channel, unsigned milliseconds,
                      const std::atomic_bool& cancelled);

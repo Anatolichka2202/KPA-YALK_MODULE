@@ -402,42 +402,39 @@ std::string IsdRouter::probe()
 }
 
 unsigned IsdRouter::prepareYagr(unsigned type2Last, unsigned type3Last, unsigned dacLast,
-                               unsigned commandGapMs)
+                               unsigned commandGapMs, IsdPreparationProgress* progress)
 {
     if (!type2Last || type2Last > 64 || !type3Last || type3Last > 96
         || !dacLast || dacLast > 96 || commandGapMs < 20 || commandGapMs > 50)
         throw std::invalid_argument("Некорректный диапазон адресной подготовки ИСД");
     const std::lock_guard<std::recursive_mutex> lock(impl_->requestMutex);
+    IsdPreparationProgress local;
+    auto& state = progress ? *progress : local;
     const auto total = type2Last + type3Last + dacLast;
-    // Только адресные OFF: после исчерпания транспортных повторов
-    // допускаем один полный повтор подготовки. Не предполагаем перезапуск
-    // оператором и не восстанавливаем никакие активные воздействия.
-    for (unsigned attempt = 0;; ++attempt) {
-        unsigned acknowledged = 0;
-        const auto gap = [&] {
-            if (++acknowledged < total) std::this_thread::sleep_for(std::chrono::milliseconds(commandGapMs));
-        };
+    state.retryable = false;
+    if (state.acknowledged > total || (state.total != 0 && state.total != total))
+        throw std::invalid_argument("Некорректная позиция адресной подготовки ИСД");
+    state.total = total;
+    // A negative ACK must not replay the acknowledged prefix. Transport
+    // retries the current OFF; a later resume starts at the same index.
+    while (state.acknowledged < total) {
+        const auto index = state.acknowledged;
         try {
-            // ЦАП сбрасываем командой work=0 без включения измерительной шины.
-            for (unsigned channel = 1; channel <= type3Last; ++channel) {
-                setSwitch(3, channel, false);
-                gap();
-            }
-            for (unsigned channel = 1; channel <= type2Last; ++channel) {
-                setSwitch(2, channel, false);
-                gap();
-            }
-            for (unsigned channel = 1; channel <= dacLast; ++channel) {
-                setAnalog(channel, 0, false);
-                gap();
-            }
-            return acknowledged;
+            if (index < type3Last)
+                setSwitch(3, index + 1, false);
+            else if (index < type3Last + type2Last)
+                setSwitch(2, index - type3Last + 1, false);
+            else
+                setAnalog(index - type3Last - type2Last + 1, 0, false);
         } catch (const IsdNoResponse&) {
-            if (attempt >= 1) throw;
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(impl_->config.retryDelayMilliseconds));
+            state.retryable = true;
+            throw;
         }
+        ++state.acknowledged;
+        if (state.acknowledged < total)
+            std::this_thread::sleep_for(std::chrono::milliseconds(commandGapMs));
     }
+    return state.acknowledged;
 }
 
 void IsdRouter::setSwitch(unsigned type, unsigned channel, bool enabled)

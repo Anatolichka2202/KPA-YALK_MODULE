@@ -620,7 +620,8 @@ void TestPage::setPointActionText(const QString& text)
 void TestPage::setRetryAvailable(bool available, bool allowContinue)
 {
     impl_->retry->setText(allowContinue ? QStringLiteral("Повторить пункт")
-                                      : QStringLiteral("Проверить приборы и повторить"));
+        : impl_->activeStage == 1 ? QStringLiteral("Продолжить подготовку ИСД")
+                                 : QStringLiteral("Проверить приборы и повторить"));
     impl_->retry->setVisible(available);
     impl_->proceed->setVisible(available && allowContinue);
 }
