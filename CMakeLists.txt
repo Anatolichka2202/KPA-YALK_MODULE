@@ -54,6 +54,18 @@ target_include_directories(brp_frames
 )
 target_link_libraries(brp_frames PUBLIC orbita PRIVATE yaml-cpp)
 
+find_package(Git QUIET)
+set(brp_build_revision_header "${CMAKE_CURRENT_BINARY_DIR}/brp_build_revision.h")
+add_custom_target(brp_build_revision
+    COMMAND "${CMAKE_COMMAND}"
+        "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DOUTPUT_FILE=${brp_build_revision_header}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/app/write_build_revision.cmake"
+    BYPRODUCTS "${brp_build_revision_header}"
+    VERBATIM
+)
+
 qt_add_library(brp_ui STATIC
     app/tu_report_writer.cpp
     model/run_types.cpp
@@ -64,8 +76,12 @@ qt_add_library(brp_ui STATIC
     ui/run_journal_overlay.cpp
     ui/encoding_utils.cpp
 )
+add_dependencies(brp_ui brp_build_revision)
 target_compile_definitions(brp_ui PUBLIC BRP_ENABLE_MANUAL_TESTS=$<BOOL:${BRP_ENABLE_MANUAL_TESTS}>)
-target_include_directories(brp_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ui")
+target_include_directories(brp_ui
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ui"
+    PRIVATE "${CMAKE_CURRENT_BINARY_DIR}"
+)
 target_link_libraries(brp_ui
     PUBLIC Qt6::Widgets
     PRIVATE brp_frames tu_hardware yaml-cpp Qt6::SerialPort Qt6::Concurrent

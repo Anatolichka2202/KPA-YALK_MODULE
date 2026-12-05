@@ -1,8 +1,11 @@
 #include "tu_report_writer.h"
+#include "brp_build_revision.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -23,6 +26,22 @@ namespace {
 QString text(const std::string& value)
 {
     return QString::fromUtf8(value.c_str());
+}
+
+std::map<std::string, std::string> provenance(const tu::ScenarioRunResult& result)
+{
+    // Хешируется файл запущенного приложения один раз за процесс, вне захвата отсчётов.
+    static const auto executableDigest = []() -> std::string {
+        QFile executable(QCoreApplication::applicationFilePath());
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        if (!executable.open(QIODevice::ReadOnly) || !hash.addData(&executable)) return "unknown";
+        return hash.result().toHex().toStdString();
+    }();
+    auto fields = result.configuration;
+    fields.emplace("build_revision", BRP_BUILD_REVISION);
+    fields.emplace("build_worktree", BRP_BUILD_WORKTREE);
+    fields.emplace("executable_sha256", executableDigest);
+    return fields;
 }
 
 QString protocolVerdict(tu::RunVerdict value)
@@ -140,6 +159,10 @@ QString makeProtocolText(const tu::ScenarioRunResult& result, const QString& ope
         .arg(QDateTime::fromMSecsSinceEpoch(dateMs).toString(QStringLiteral("dd.MM.yyyy")),
             operatorName.trimmed().isEmpty() ? QStringLiteral("не указан") : operatorName.trimmed(),
             text(result.scenarioTitle));
+
+    output += QStringLiteral("\nСБОРКА И КОНФИГУРАЦИЯ\n");
+    for (const auto& [key, value] : provenance(result))
+        output += QStringLiteral("%1 = %2\n").arg(text(key), text(value));
 
     writeProtocolSteps(output, result.steps);
     if (!result.events.empty()) {
@@ -276,6 +299,8 @@ void writeTuProgress(const tu::ScenarioRunResult& result)
                                   {QStringLiteral("verdict"), QString::fromLatin1(tu::toString(e.verdict))},
                                   {QStringLiteral("data"), data}});
     }
+    QJsonObject buildAndConfiguration;
+    for (const auto& [key, value] : provenance(result)) buildAndConfiguration.insert(text(key), text(value));
     const QJsonObject value{{QStringLiteral("schema"), 1},
                             {QStringLiteral("run_id"), text(result.runId)},
                             {QStringLiteral("scenario"), text(result.scenarioId)},
@@ -286,6 +311,7 @@ void writeTuProgress(const tu::ScenarioRunResult& result)
                             {QStringLiteral("finished_ms"), result.finishedAt == std::chrono::system_clock::time_point{}
                                 ? QJsonValue(QJsonValue::Null) : QJsonValue(timeMs(result.finishedAt))},
                             {QStringLiteral("verdict"), QString::fromLatin1(tu::toString(result.verdict))},
+                            {QStringLiteral("provenance"), buildAndConfiguration},
                             {QStringLiteral("steps"), steps},
                             {QStringLiteral("events"), events}};
     const QByteArray bytes = QJsonDocument(value).toJson(QJsonDocument::Indented);

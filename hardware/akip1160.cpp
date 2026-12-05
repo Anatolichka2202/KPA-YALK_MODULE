@@ -214,6 +214,11 @@ PowerState Akip1160::readOutput() const
     return state;
 }
 
+bool Akip1160::outputEnabled() const
+{
+    return serial_->outputEnabled();
+}
+
 double Akip1160::overcurrentProtection() const
 {
     return serial_->overcurrentProtection();

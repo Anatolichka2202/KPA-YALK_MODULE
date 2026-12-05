@@ -68,6 +68,7 @@ struct ScenarioRunResult {
     RunVerdict verdict = RunVerdict::NotRun;
     std::vector<StepRunResult> steps;
     std::vector<RunEvent> events;
+    std::map<std::string, std::string> configuration;
 };
 
 inline bool usedWorkingTolerance(const StepRunResult& step)

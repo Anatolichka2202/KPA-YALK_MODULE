@@ -66,3 +66,5 @@ v7:
     - USB[0-9]*::5710::3501::?*INSTR
   timeout_ms: 25000
   voltage_command: MEAS:VOLT:DC?
+  # Укажите фактическое место щупов на стенде, чтобы оно вошло в отчёт.
+  # measurement_location: "X1/22–1, рассечка ЯГР"

@@ -23,6 +23,7 @@
 #include <QComboBox>
 #include <QCheckBox>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QDialog>
@@ -91,12 +92,19 @@ struct CaptureStopResult {
 };
 constexpr int captureTimeoutMs = 3000;
 
-YAML::Node loadStand(const QDir& root)
+std::string sha256(const QByteArray& contents)
+{
+    return QCryptographicHash::hash(contents, QCryptographicHash::Sha256).toHex().toStdString();
+}
+
+YAML::Node loadStand(const QDir& root, std::string* digest = nullptr)
 {
     QFile file(root.filePath(QStringLiteral("data/stand_brp.yaml")));
     if (!file.open(QIODevice::ReadOnly)) throw std::runtime_error("Профиль стенда БРП не открыт");
-    const auto profile = YAML::Load(file.readAll().toStdString());
+    const auto contents = file.readAll();
+    const auto profile = YAML::Load(contents.toStdString());
     if (profile["schema"].as<int>() != 1) throw std::runtime_error("Неверная схема профиля стенда БРП");
+    if (digest) *digest = sha256(contents);
     return profile;
 }
 
@@ -141,6 +149,12 @@ tu::hardware::IsdPreparedState::Baseline isdBaseline(const YAML::Node& profile)
             node["dac_last"].as<unsigned>(), node["command_gap_ms"].as<unsigned>()};
 }
 
+struct AnalogPointEvent {
+    qint64 elapsedMicroseconds;
+    const char* phase;
+    std::optional<double> volts;
+};
+
 struct DrivenAnalogResult {
     CodeRange codes;
     std::optional<double> before;
@@ -150,10 +164,136 @@ struct DrivenAnalogResult {
     bool cleanupConfirmed = false;
     bool v7Failed = false;
     std::string v7Resource;
+    QString v7VoltageCommand;
+    QString v7ProfileLocation;
     std::optional<qint64> settleMilliseconds;
+    QDateTime timelineStartUtc;
+    std::vector<AnalogPointEvent> timeline;
+    bool captureRequested = false;
     std::optional<tu::hardware::PowerState> stimulus;
-    std::optional<tu::hardware::PowerState> stimulusAfter;
 };
+
+QString analogTimeline(const DrivenAnalogResult& result)
+{
+    QStringList events;
+    for (const auto& event : result.timeline) {
+        QString entry = QStringLiteral("%1:%2").arg(event.elapsedMicroseconds).arg(QLatin1String(event.phase));
+        if (event.volts) entry += QLatin1Char(':') + QString::number(*event.volts, 'g', 12);
+        events.append(entry);
+    }
+    return events.join(QLatin1Char(','));
+}
+
+std::map<std::string, std::string> analogTimelineAttributes(const DrivenAnalogResult& result)
+{
+    std::map<std::string, std::string> attributes{
+        {"analog_timeline_start_utc", result.timelineStartUtc.toString(Qt::ISODateWithMs).toStdString()},
+        {"analog_timeline_us", analogTimeline(result).toStdString()},
+        {"v7_location_profile", result.v7ProfileLocation.toStdString()},
+        {"v7_voltage_command", result.v7VoltageCommand.toStdString()},
+        {"v7_visa_resource", result.v7Resource}
+    };
+    if (result.settleMilliseconds)
+        attributes["v7_settling_elapsed_ms"] = std::to_string(*result.settleMilliseconds);
+    return attributes;
+}
+
+struct DrivenDryResult {
+    CodeRange codes;
+    QString error;
+    bool cleanupPending = false;
+    bool cleanupConfirmed = false;
+#if BRP_ENABLE_MANUAL_TESTS
+    QString dryDiagnosticPath;
+    QString dryDiagnosticError;
+#endif
+};
+
+#if BRP_ENABLE_MANUAL_TESTS
+struct ServiceContactTrace {
+    struct RelayExchange {
+        bool on;
+        QDateTime requestUtc;
+        QDateTime ackUtc;
+    };
+    std::array<RelayExchange, 2> exchanges{};
+    std::size_t exchangeCount = 0;
+    QDateTime captureStartedUtc;
+    std::optional<uint64_t> fence;
+    std::optional<uint64_t> firstGroupOrigin;
+    std::optional<uint32_t> boardSeconds;
+    int capturedGroups = 0;
+    unsigned rejectedGroups = 0;
+    QString captureError;
+    std::vector<RawAnalogSample> partialRaw;
+};
+
+void switchDryRelay(tu::hardware::IsdRouter& router, unsigned relay, bool on, ServiceContactTrace* trace)
+{
+    ServiceContactTrace::RelayExchange* exchange = nullptr;
+    if (trace && trace->exchangeCount < trace->exchanges.size()) {
+        exchange = &trace->exchanges[trace->exchangeCount++];
+        exchange->on = on;
+        exchange->requestUtc = QDateTime::currentDateTimeUtc();
+    }
+    router.setSwitch(2, relay, on);
+    if (exchange) exchange->ackUtc = QDateTime::currentDateTimeUtc();
+}
+
+QString saveServiceContactDiagnostic(const ServiceContactTrace& trace, const CodeRange& codes,
+    bool cleanupConfirmed, const QString& error, const QString& runId, const QString& stepId,
+    unsigned relay, unsigned expected)
+{
+    const auto folder = QFileInfo(brpPowerLockPath()).dir().filePath(QStringLiteral("diagnostics"));
+    if (!QDir().mkpath(folder)) throw std::runtime_error("Не удалось создать каталог диагностики.");
+    const auto path = QDir(folder).filePath(QStringLiteral("%1_%2_%3.csv").arg(runId, stepId,
+        QUuid::createUuid().toString(QUuid::Id128)));
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+        throw std::runtime_error("Не удалось открыть файл диагностики сухого контакта.");
+
+    QTextStream out(&file);
+    const auto decimal = [](const auto& value) {
+        return value ? QString::number(static_cast<qulonglong>(*value)) : QString{};
+    };
+    const auto singleLine = [](QString value) { return value.replace('\r', ' ').replace('\n', ' '); };
+    out << "# mode=service_contact\n# run=" << runId << "\n# point=" << stepId
+        << "\n# isd_type=2\n# isd_relay=" << relay << "\n# expected_m16=" << expected
+        << "\n# contact_model=closed_0_open_1\n# physical_contact_feedback=not_recorded"
+        << "\n# capture_start_utc=" << trace.captureStartedUtc.toString(Qt::ISODateWithMs)
+        << "\n# freshness_fence_sample=" << decimal(trace.fence)
+        << "\n# first_group_lower_sample=" << decimal(trace.firstGroupOrigin)
+        << "\n# last_fresh_board_seconds_at_capture_end=" << decimal(trace.boardSeconds)
+        << "\n# captured_groups=" << trace.capturedGroups << "\n# freshness_rejected_groups=" << trace.rejectedGroups
+        << "\n# route_off_confirmed=" << (cleanupConfirmed ? "yes" : "not_recorded")
+        << "\n# capture_error=" << singleLine(trace.captureError)
+        << "\n# point_error=" << singleLine(error) << '\n';
+    for (std::size_t i = 0; i < trace.exchangeCount; ++i) {
+        const auto command = i + 1;
+        const auto& exchange = trace.exchanges[i];
+        out << "# isd_command_" << command << "_val=" << (exchange.on ? 1 : 0)
+            << "\n# isd_command_" << command << "_request_utc=" << exchange.requestUtc.toString(Qt::ISODateWithMs)
+            << "\n# isd_command_" << command << "_ack_utc=" << exchange.ackUtc.toString(Qt::ISODateWithMs) << '\n';
+    }
+
+    // ЯФК сдвигает байт сигналов на три разряда. P07 и P08 принадлежат одному слову M16.
+    out << "index,group,cycle,word_index,group_elapsed_ns,payload,p07,p08,fill\n";
+    const auto& samples = codes.raw.empty() ? trace.partialRaw : codes.raw;
+    std::size_t index = 0;
+    for (const auto& raw : samples) {
+        const bool fill = raw.payload == 0x2AA;
+        out << index++ << ',' << raw.group << ',' << raw.cycle << ',' << raw.wordIndex << ','
+            << static_cast<qlonglong>(raw.elapsedNanoseconds) << ',' << raw.payload << ',';
+        if (fill) out << ',';
+        else out << ((raw.payload >> 4) & 1u) << ',' << ((raw.payload >> 3) & 1u);
+        out << ',' << (fill ? 1 : 0) << '\n';
+    }
+    out.flush();
+    if (out.status() != QTextStream::Ok || !file.commit())
+        throw std::runtime_error("Не удалось сохранить диагностическую выборку сухого контакта.");
+    return path;
+}
+#endif
 
 // Separate durable obligation for a dry contact; no power-supply identity
 // or meter is involved in the ISD exchange.
@@ -314,10 +454,26 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                                    const std::string& v7Resource = {}, bool verifyV7BeforeRetry = false)
 {
     DrivenAnalogResult result;
+    result.timelineStartUtc = QDateTime::currentDateTimeUtc();
+    QElapsedTimer timelineClock;
+    timelineClock.start();
+    // Хронология нужна в отчёте точки. Не копируем её в очередные обновления GUI.
+    std::vector<AnalogPointEvent> timeline;
+    const auto mark = [&](const char* phase, std::optional<double> volts = std::nullopt) noexcept {
+        if (timeline.size() < timeline.capacity())
+            timeline.push_back({timelineClock.nsecsElapsed() / 1000, phase, volts});
+    };
     try {
+        timeline.reserve(40);
+        mark("point_started");
+        result.v7ProfileLocation = QString::fromStdString(profile["v7"]["measurement_location"]
+            .as<std::string>("not_recorded")).simplified();
+        if (result.v7ProfileLocation.isEmpty()) result.v7ProfileLocation = QStringLiteral("not_recorded");
         if (route.connector == 5 && !profile["isd"]["x5_cable_verified"].as<bool>(false))
             throw std::runtime_error("X5: редакция физического кабеля не подтверждена в профиле стенда. Воздействие заблокировано.");
+        mark("akip_check_off_started");
         verifyStimulusSupplyOff(profile, rs485);
+        mark("akip_check_off_confirmed");
         const auto stimulus = profile["stimulus_akip"];
         auto config = akipDevice(stimulus);
         config.overvoltageLimitV = stimulus["ovp_v"].as<double>();
@@ -334,27 +490,37 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
             || stableSamples < 1 || stableSamples > 10
             || static_cast<std::uint64_t>(pollMs) * (stableSamples - 1) >= timeoutMs)
             throw std::runtime_error("Некорректные параметры ожидания напряжения по В7.");
+        // Резервируем два события на опрос и запас на коммутацию до подачи напряжения.
+        timeline.reserve(2 * (timeoutMs / pollMs + 1) + 40);
         // Только локальная сессия worker аналоговой точки, не общий порт GUI.
         tu::hardware::Akip1160 supply(config, true);
         tu::hardware::IsdRouter isd({host.toStdString()});
         auto meter = loadV7(root);
+        result.v7VoltageCommand = QString::fromStdString(meter.dcVoltageCommand).simplified();
         if (!v7Resource.empty()) meter.visa.resources = {v7Resource};
         // Ограничиваем ожидание ответа В7 при включённом воздействии.
         meter.visa.timeoutMilliseconds = std::min(meter.visa.timeoutMilliseconds, 3000u);
-        if (cancelled.load()) return result;
+        if (cancelled.load()) {
+            mark("point_cancelled");
+            result.timeline = std::move(timeline);
+            return result;
+        }
         // Поиск ресурса и открытие VISA выполняем при подтверждённом OFF,
         // а не между включением воздействия и снятием результата.
         publish(result, QStringLiteral("Подключение В7 (VISA) до включения воздействия."));
         std::unique_ptr<tu::hardware::VisaInstrument> meterSession;
         try {
+            mark("v7_session_open_started");
             meterSession = std::make_unique<tu::hardware::VisaInstrument>(meter.visa);
             result.v7Resource = meterSession->resourceName();
             // При подтверждённом OFF очистить незавершённый обмен до любых
             // воздействий; при повторе дополнительно получить новый ответ В7.
             tu::hardware::prepareV7Session(*meterSession);
+            mark("v7_session_ready");
             if (verifyV7BeforeRetry) {
                 publish(result, QStringLiteral("В7: проверка связи при выключенном воздействии."));
-                tu::hardware::readV7Voltage(*meterSession, meter.dcVoltageCommand);
+                mark("v7_retry_read_started");
+                mark("v7_retry_read", tu::hardware::readV7Voltage(*meterSession, meter.dcVoltageCommand));
             }
         } catch (const std::exception& error) {
             result.v7Failed = true;
@@ -368,6 +534,17 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                 throw std::runtime_error(std::string("В7: ") + phase + ": " + error.what());
             }
         };
+        const auto captureM16 = [&] {
+            result.captureRequested = true;
+            mark("m16_capture_requested");
+            result.codes = capture();
+            mark("m16_capture_returned");
+        };
+        const auto measureAfterCapture = [&](const char* phase) {
+            mark("v7_after_read_started");
+            result.after = measureV7(phase);
+            mark("v7_after_read", result.after);
+        };
         const AnalogPointIo io{
             [&] {
                 rememberPendingPowerOff(config, PendingIsdRoute{host, route.signalRelay, route.returnRelay,
@@ -376,18 +553,28 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
             },
             [&] {
                 publish(result, QStringLiteral("Задаются напряжение и ограничение тока АКИП."));
+                mark("akip_setpoint_started", target);
                 supply.setCurrentLimit(limit);
                 supply.setVoltage(target);
+                mark("akip_setpoint_sent", target);
             },
             [&](bool on) {
                 if (on) publish(result, QStringLiteral("ИСД замыкает реле точки."));
+                mark(on ? "isd_return_on_requested" : "isd_return_off_requested");
                 isd.setSwitch(2, route.returnRelay, on);
+                mark(on ? "isd_return_on_ack" : "isd_return_off_ack");
             },
-            [&](bool on) { switchYagrSignal(isd, route.signalRelay, route.sourceBusRelay, route.targetBusRelay, on); },
+            [&](bool on) {
+                mark(on ? "isd_signal_path_on_requested" : "isd_signal_path_off_requested");
+                switchYagrSignal(isd, route.signalRelay, route.sourceBusRelay, route.targetBusRelay, on);
+                mark(on ? "isd_signal_path_on_ack" : "isd_signal_path_off_ack");
+            },
             [&](bool on) {
                 publish(result, on ? QStringLiteral("Включение выхода АКИП.")
                                    : QStringLiteral("Выключение АКИП, затем размыкание реле ИСД."));
+                mark(on ? "akip_on_requested" : "akip_off_requested");
                 supply.setOutput(on);
+                mark(on ? "akip_on_confirmed" : "akip_off_confirmed");
                 if (!on) publish(result, QStringLiteral("АКИП OFF подтверждён. ИСД размыкает реле."));
             },
             [&] {
@@ -414,15 +601,21 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                     // снижается, хотя собственный измеритель АКИП уже показывает ноль.
                     // Допускаем захват только после устойчивых отсчётов В7 в окне точки.
                     const double settlingBand = std::min(0.05, targetWindow);
+                    mark("v7_settling_started");
                     v7AtTarget = waitForStableVoltage([&] {
                         const auto previous = result.before;
+                        mark("v7_settling_read_started");
                         result.before = measureV7("ожидание уровня перед M16");
+                        const bool stable = inWindow(*result.before) && (!previous
+                            || (inWindow(*previous) && std::abs(*previous - *result.before) <= settlingBand));
+                        mark(stable ? "v7_settling_read_accepted" : "v7_settling_read_rejected", result.before);
                         publish(result, QStringLiteral("Установка уровня по В7: %1 В · точка %2 В · %3 мс.")
                             .arg(*result.before, 0, 'f', 3).arg(target, 0, 'f', 3).arg(settling.elapsed()));
-                        return inWindow(*result.before) && (!previous
-                            || (inWindow(*previous) && std::abs(*previous - *result.before) <= settlingBand));
+                        return stable;
                     }, cancelled, timeoutMs, pollMs, stableSamples);
+                    if (v7AtTarget) mark("v7_settling_confirmed", result.before);
                 } catch (const std::exception& error) {
+                    mark("v7_settling_failed");
                     if (!holdMilliseconds) throw;
                     meterError = QString::fromUtf8(error.what());
                 }
@@ -436,9 +629,9 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                     publish(result, v7AtTarget
                         ? QStringLiteral("Захват M16 для диагностики.")
                         : QStringLiteral("В7 вне окна уставки. Записывается одна выборка M16, затем OFF."));
-                    result.codes = capture();
+                    captureM16();
                     if (cancelled.load()) return;
-                    if (result.before) result.after = measureV7("после диагностического захвата M16");
+                    if (result.before) measureAfterCapture("после диагностического захвата M16");
                     if (!result.codes.count || result.codes.fillCount)
                         throw std::runtime_error("Нет целостной выборки M16 при удержании.");
                     if (!meterError.isEmpty())
@@ -465,10 +658,10 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                     return; // executeAnalogPoint отключит источник, затем разомкнёт реле.
                 }
                 publish(result, QStringLiteral("Захват M16."));
-                result.codes = capture();
+                captureM16();
                 if (!cancelled.load() && result.codes.count) {
                     publish(result, QStringLiteral("Считывается В7 после захвата M16."));
-                    result.after = measureV7("после захвата M16");
+                    measureAfterCapture("после захвата M16");
                     if (cancelled.load()) return;
                     // Окно воздействия и погрешность проверяются по В7.
                     // Снятие напряжения подтверждается отдельно командой OFF.
@@ -479,12 +672,16 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                 clearPendingPowerOff(config);
                 result.cleanupPending = false;
                 result.cleanupConfirmed = true;
+                mark("cleanup_confirmed");
             }
         };
         executeAnalogPoint(io, cancelled);
     } catch (const std::exception& error) {
         result.error = QString::fromUtf8(error.what());
     }
+    if (!result.error.isEmpty()) mark("point_failed");
+    else mark(cancelled.load() ? "point_cancelled" : "point_finished");
+    result.timeline = std::move(timeline);
     return result;
 }
 
@@ -512,10 +709,11 @@ DrivenAnalogResult driveDiscreteVoltagePoint(const QDir& root, const YAML::Node&
         tu::hardware::prepareV7Session(meterSession);
         const auto target = spec.target(expected);
         const auto readVoltage = [&] { return tu::hardware::readV7Voltage(meterSession, meter.dcVoltageCommand); };
-        const auto readSupply = [&] {
-            const auto state = supply.readOutput();
-            if (!state.outputEnabled) throw std::runtime_error((signalName + QStringLiteral(": активный АКИП потерял ON.")).toStdString());
-            return state;
+        const auto requireOutputOn = [&] {
+            // Для подтверждения воздействия достаточно статуса выхода и показаний В7.
+            // Диагностические запросы напряжения и тока АКИП выполняет фоновый опрос.
+            if (!supply.outputEnabled())
+                throw std::runtime_error((signalName + QStringLiteral(": активный АКИП потерял ON.")).toStdString());
         };
         const auto timeout = stimulus["settle_timeout_ms"].as<unsigned>(18000);
         const auto poll = stimulus["settle_poll_ms"].as<unsigned>(150);
@@ -547,12 +745,12 @@ DrivenAnalogResult driveDiscreteVoltagePoint(const QDir& root, const YAML::Node&
                             && std::abs(*previous - *result.before) <= 0.05));
                 }, cancelled, timeout, poll, stable)) return;
                 if (cancelled.load()) return;
-                result.stimulus = readSupply();
+                requireOutputOn();
                 publish(signalName + QStringLiteral(": захват свежего дискретного сигнала M16."));
                 result.codes = capture();
                 if (cancelled.load()) return;
                 result.after = readVoltage();
-                result.stimulusAfter = readSupply();
+                requireOutputOn();
                 publish(signalName + QStringLiteral(": снятие воздействия."));
             },
             [&] {
@@ -932,7 +1130,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
                 && previousDevice->expectedSerial == stimulus["serial"].as<std::string>("");
             tu::hardware::Akip1160 previous(*previousDevice, true);
             previous.probe();
-            if (previous.readOutput().outputEnabled) {
+            if (previous.outputEnabled()) {
                 if (!ownedMain && !ownedStimulus)
                     throw std::runtime_error("После сбоя включён источник без подтверждённой принадлежности стенду.");
                 previous.setOutput(false);
@@ -1562,9 +1760,9 @@ struct BrpTuWindow::Impl {
             dryChannel->setObjectName(QStringLiteral("brpDryContactChannel"));
             dryTest = new QPushButton(QStringLiteral("Проверить сухой контакт по M16"), instruments);
             dryTest->setObjectName(QStringLiteral("brpDryContactTest"));
-            dryTest->setToolTip(QStringLiteral("ИСД переключает только реле Uск. Активный АКИП остаётся выключен. "
-                "Проверяются три состояния M16: 1 → 0 → 1."));
-            instrumentsLayout->addRow(QStringLiteral("ЯГР‑4 · Uск"), dryChannel);
+            dryTest->setToolTip(QStringLiteral("ИСД переключает одно реле. Активный АКИП остаётся выключен. "
+                "Ожидаемый переход M16: 1 → 0 → 1."));
+            instrumentsLayout->addRow(QStringLiteral("ЯГР‑4 · сухой контакт"), dryChannel);
             instrumentsLayout->addRow(dryTest);
             QObject::connect(wiring, &QPushButton::clicked, &window, [this] { showYagrWiring(); });
             QObject::connect(dryTest, &QPushButton::clicked, &window, [this] { testDryContact(); });
@@ -1640,7 +1838,9 @@ struct BrpTuWindow::Impl {
         try {
             QFile config(root.filePath(QStringLiteral("data/frame_checks.yaml")));
             if (!config.open(QIODevice::ReadOnly)) throw std::runtime_error("Файл кадровых проверок БРП не открыт");
-            checks = loadFrameChecks(config.readAll().toStdString());
+            const auto contents = config.readAll();
+            checks = loadFrameChecks(contents.toStdString());
+            frameChecksDigest = sha256(contents);
             loadTuAddressGroup();
 #if BRP_ENABLE_MANUAL_TESTS
             if (dryChannel) {
@@ -1709,7 +1909,7 @@ struct BrpTuWindow::Impl {
         }
         if (analogWatcher) {
             cancelAnalog.store(true);
-            analogWatcher->future().waitForFinished();
+            analogWatcher->waitForFinished();
         }
         if (bbPrWatcher) {
             cancelBbPr.store(true);
@@ -1819,7 +2019,8 @@ struct BrpTuWindow::Impl {
         if (!file.open(QIODevice::ReadOnly)) throw std::runtime_error("Не открыта группа адресов БРП");
         AddressSetModel group;
         QString error;
-        if (!group.restore(file.readAll(), &error)) throw std::runtime_error(error.toStdString());
+        const auto contents = file.readAll();
+        if (!group.restore(contents, &error)) throw std::runtime_error(error.toStdString());
         const auto& addresses = group.at(group.activeIndex()).specs;
         if (group.count() != 1 || addresses.empty())
             throw std::runtime_error("Для ТУ нужен один непустой набор адресов БРП");
@@ -1840,6 +2041,7 @@ struct BrpTuWindow::Impl {
         if (channels.size() != expectedCount)
             throw std::runtime_error("Группа БРП должна содержать все адреса кадровых проверок");
         tuAddressChannels = std::move(channels);
+        addressGroupDigest = sha256(contents);
     }
 
 #if BRP_ENABLE_MANUAL_TESTS
@@ -2241,9 +2443,11 @@ struct BrpTuWindow::Impl {
         // Проверка готовности восстанавливает подтверждённый OFF после сбоя
         // и настраивает защиту активного источника. Основное питание не включается.
         YAML::Node profile;
+        std::string standDigest;
         try {
             discoveredStand = YAML::Node{};
-            profile = loadStand(root);
+            discoveredStandDigest.clear();
+            profile = loadStand(root, &standDigest);
             scenarioIsdHost = QString::fromStdString(profile["isd"]["host"].as<std::string>()).trimmed();
             if (scenarioIsdHost.isEmpty()) throw std::runtime_error("В профиле отсутствует адрес ИСД.");
         } catch (const std::exception& exception) {
@@ -2254,7 +2458,8 @@ struct BrpTuWindow::Impl {
         probing = true;
         updateCaptureControls();
         auto* watcher = new QFutureWatcher<Readiness>(&window);
-        QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, isd, meter, supply, adc] {
+        QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
+                         [this, watcher, isd, meter, supply, adc, standDigest] {
             const auto result = watcher->result();
             watcher->deleteLater();
             probing = false;
@@ -2262,6 +2467,7 @@ struct BrpTuWindow::Impl {
             if (result.errors[2].isEmpty()) {
                 unconfirmedPowerDevice.reset();
                 discoveredStand = result.profile;
+                discoveredStandDigest = standDigest;
             }
             const std::array codes{isd, meter, supply, adc};
             for (std::size_t i = 0; i < codes.size(); ++i)
@@ -2319,6 +2525,16 @@ struct BrpTuWindow::Impl {
         }
 
         run = {};
+        run.configuration = {{"frame_checks_sha256", frameChecksDigest}, {"brp_addresses_sha256", addressGroupDigest}};
+        if (!simulation) {
+            run.configuration.emplace("stand_profile_discovery_sha256", discoveredStandDigest);
+            QFile profile(root.filePath(QStringLiteral("data/stand_brp.yaml")));
+            if (profile.open(QIODevice::ReadOnly)) {
+                const auto contents = profile.readAll();
+                if (profile.error() == QFileDevice::NoError)
+                    run.configuration.emplace("stand_profile_run_start_sha256", sha256(contents));
+            }
+        }
         lastMainPowerSample.reset();
         automaticMeasurementShown = false;
         run.objectSerial = serialNumber.toStdString();
@@ -2945,8 +3161,7 @@ struct BrpTuWindow::Impl {
                     return;
                 }
                 if (!result.error.isEmpty() || !result.cleanupConfirmed
-                    || !result.before || !result.after || !result.stimulus || !result.stimulusAfter
-                    || !result.codes.count || result.codes.fillCount) {
+                    || !result.before || !result.after || !result.codes.count || result.codes.fillCount) {
                     finishPoint(pointName() + QStringLiteral(" %1: измерение не завершено. %2").arg(signalName, result.error)
                         + receivedVoltages(result), RunVerdict::Error);
                     return;
@@ -2965,11 +3180,12 @@ struct BrpTuWindow::Impl {
                     {"samples", std::to_string(result.codes.count)}, {"target_v", std::to_string(spec.target(expected))},
                     {"v7_before_v", std::to_string(*result.before)}, {"v7_after_v", std::to_string(*result.after)},
                     {"current_limit_a", std::to_string(spec.currentLimitA)},
-                    {"input_current_verified", "no"}, {"route_off_confirmed", "yes"}};
+                    {"verification_scope", "functional"}, {"input_current_verified", "no"},
+                    {"stimulus_on_confirmed", "yes"}, {"route_off_confirmed", "yes"}};
                 const auto verdict = !voltageOk ? RunVerdict::Error
                     : !bitOk ? RunVerdict::Fail : RunVerdict::Ok;
                 const auto detail = pointName()
-                    + QStringLiteral(" %1 отсч., состояния %2–%3, ожидалось %4. В7 до/после %5 / %6 В. "
+                    + QStringLiteral(" Функциональная проверка: %1 отсч., состояния %2–%3, ожидалось %4. В7 до/после %5 / %6 В. "
                                      "%7. Ток входа отдельно не измерялся. OFF подтверждён.")
                         .arg(result.codes.count).arg(result.codes.minimum).arg(result.codes.maximum).arg(expected)
                         .arg(*result.before, 0, 'f', 3).arg(*result.after, 0, 'f', 3)
@@ -3004,6 +3220,13 @@ struct BrpTuWindow::Impl {
 
     void startAutomaticDryPoint(std::size_t check, std::size_t channel, unsigned relay, unsigned expected)
     {
+#if BRP_ENABLE_MANUAL_TESTS
+        const auto& address = checks.at(check).addresses.at(channel);
+        const bool captureService = (relay == 29 && address == "M16P1A30B40C21T05P07")
+            || (relay == 30 && address == "M16P1A30B40C21T05P08");
+        const auto runId = QString::fromStdString(run.runId);
+        const auto stepId = QString::fromStdString(run.steps.at(currentStage).nodeId);
+#endif
         {
             std::lock_guard<std::mutex> lock(dataMutex);
             activeCheck = check;
@@ -3016,8 +3239,8 @@ struct BrpTuWindow::Impl {
         ++pointId;
         cancelAnalog.store(false);
         setProgress(QStringLiteral("ИСД: сухой контакт · состояние %1.").arg(expected));
-        // Reuse the existing driven-point lifetime/stop machinery, not the analog method.
-        auto* watcher = new QFutureWatcher<DrivenAnalogResult>(&window);
+        // Остановка и закрытие окна ждут завершения рабочего потока и подтверждения OFF.
+        auto* watcher = new QFutureWatcher<DrivenDryResult>(&window);
         analogWatcher = watcher;
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
                          [this, watcher, expected] {
@@ -3025,6 +3248,12 @@ struct BrpTuWindow::Impl {
             analogWatcher = nullptr;
             watcher->deleteLater();
             const auto stopRequest = std::exchange(analogStop, std::nullopt);
+#if BRP_ENABLE_MANUAL_TESTS
+            if (!result.dryDiagnosticPath.isEmpty())
+                appendLog(QStringLiteral("Диагностика сухого контакта: %1").arg(result.dryDiagnosticPath));
+            if (!result.dryDiagnosticError.isEmpty())
+                appendLog(QStringLiteral("Ошибка сохранения диагностики сухого контакта: %1").arg(result.dryDiagnosticError));
+#endif
             if (result.cleanupPending) {
                 invalidateIsdPreparation();
                 closeWhenStopped = false;
@@ -3049,13 +3278,24 @@ struct BrpTuWindow::Impl {
             value.verdict = matched ? RunVerdict::Ok : RunVerdict::Fail;
             value.attributes = {{"min", std::to_string(result.codes.minimum)}, {"max", std::to_string(result.codes.maximum)},
                 {"samples", std::to_string(result.codes.count)}, {"route_off_confirmed", "yes"}};
+#if BRP_ENABLE_MANUAL_TESTS
+            if (!result.dryDiagnosticPath.isEmpty())
+                value.attributes["diagnostic_csv"] = result.dryDiagnosticPath.toStdString();
+#endif
             const auto verdict = value.verdict;
-            finishPoint(pointName() + QStringLiteral(" %1 отсч., состояния %2–%3, ожидалось %4. ИСД OFF подтверждён.")
+            finishPoint(pointName() + QStringLiteral(" %1 отсч., состояния %2–%3, ожидалось %4. ИСД подтвердил OFF после захвата.")
                 .arg(result.codes.count).arg(result.codes.minimum).arg(result.codes.maximum).arg(expected),
                 verdict, {std::move(value)});
         });
-        watcher->setFuture(QtConcurrent::run([this, host = scenarioIsdHost, relay, expected] {
-            DrivenAnalogResult result;
+        watcher->setFuture(QtConcurrent::run([this, host = scenarioIsdHost, relay, expected
+#if BRP_ENABLE_MANUAL_TESTS
+                                              , captureService, runId, stepId
+#endif
+        ] {
+            DrivenDryResult result;
+#if BRP_ENABLE_MANUAL_TESTS
+            ServiceContactTrace trace;
+#endif
             try {
                 // A dry-contact point must not configure or query an unrelated supply.
                 // An unresolved active-stimulus OFF obligation still blocks switching.
@@ -3066,19 +3306,32 @@ struct BrpTuWindow::Impl {
                 tu::hardware::IsdRouter router({host.toStdString()});
                 const DryPointIo io{
                     [&] { rememberDryOff(host, relay); result.cleanupPending = true; },
-                    [&](bool on) { router.setSwitch(2, relay, on); },
+                    [&](bool on) {
+#if BRP_ENABLE_MANUAL_TESTS
+                        switchDryRelay(router, relay, on, captureService ? &trace : nullptr);
+#else
+                        router.setSwitch(2, relay, on);
+#endif
+                    },
                     [&] {
                         for (int i = 0; i < 20 && !cancelAnalog.load(); ++i)
                             std::this_thread::sleep_for(std::chrono::milliseconds(50));
                         if (cancelAnalog.load()) return;
+#if BRP_ENABLE_MANUAL_TESTS
+                        beginFrameCapture(captureService);
+#else
                         beginFrameCapture();
+#endif
                         for (;;) {
                             {
                                 std::lock_guard<std::mutex> lock(dataMutex);
                                 if (cancelAnalog.load() || groupGap || captureTimedOut() || groupCount == captureGroupTarget) {
                                     reading = false;
-                                    if (!cancelAnalog.load() && !groupGap && groupCount == captureGroupTarget)
-                                        result.codes = std::move(codes);
+                                    const bool complete = !cancelAnalog.load() && !groupGap && groupCount == captureGroupTarget;
+#if BRP_ENABLE_MANUAL_TESTS
+                                    if (captureService) recordServiceContactCapture(trace, complete);
+#endif
+                                    if (complete) result.codes = std::move(codes);
                                     break;
                                 }
                             }
@@ -3089,8 +3342,46 @@ struct BrpTuWindow::Impl {
                 };
                 executeDryPoint(io, expected, cancelAnalog);
             } catch (const std::exception& error) { result.error = QString::fromUtf8(error.what()); }
+#if BRP_ENABLE_MANUAL_TESTS
+            if (captureService && trace.exchangeCount) {
+                try {
+                    result.dryDiagnosticPath = saveServiceContactDiagnostic(trace, result.codes,
+                        result.cleanupConfirmed, result.error, runId, stepId, relay, expected);
+                } catch (const std::exception& error) {
+                    result.dryDiagnosticError = QString::fromUtf8(error.what());
+                }
+            }
+#endif
             return result;
         }));
+    }
+
+    void appendAnalogTimeline(const DrivenAnalogResult& result, const YagrRelayRoute& route)
+    {
+        const auto& step = run.steps[currentStage];
+        auto data = analogTimelineAttributes(result);
+        data["point_id"] = std::to_string(pointId);
+        data["attempt"] = std::to_string(step.children.size() + 1);
+        data["isd_connector"] = "X" + std::to_string(route.connector);
+        data["isd_type2_signal"] = std::to_string(route.signalRelay);
+        data["isd_type2_return"] = std::to_string(route.returnRelay);
+        data["isd_type3_source"] = std::to_string(route.sourceBusRelay);
+        data["isd_type3_target"] = std::to_string(route.targetBusRelay);
+        if (result.captureRequested) {
+            std::lock_guard<std::mutex> lock(dataMutex);
+            data["capture_start_utc"] = captureStartedUtc.toString(Qt::ISODateWithMs).toStdString();
+            data["freshness_rejected_groups"] = std::to_string(captureRejectedGroups);
+            data["m16_accepted_groups"] = std::to_string(groupCount);
+            if (captureFreshFence) data["freshness_fence_sample"] = std::to_string(*captureFreshFence);
+            if (captureFirstOrigin) data["first_group_lower_sample"] = std::to_string(*captureFirstOrigin);
+        }
+        // Событие сохраняется вместе с результатом попытки, в том числе перед повтором В7.
+        const tu::RunEvent event{std::chrono::system_clock::now(), step.nodeId, "ANALOG_TIMELINE",
+            QStringLiteral("Фазы аналоговой точки: %1; точка В7 по профилю: %2.")
+                .arg(result.timeline.size()).arg(result.v7ProfileLocation).toStdString(),
+            RunVerdict::NotRun, std::move(data)};
+        run.events.push_back(event);
+        page->appendRunEvent(event);
     }
 
     void startAutomaticVoltagePoint(std::size_t check, std::size_t channel, double target,
@@ -3121,6 +3412,7 @@ struct BrpTuWindow::Impl {
             analogWatcher = nullptr;
             watcher->deleteLater();
             const auto stopRequest = std::exchange(analogStop, std::nullopt);
+            appendAnalogTimeline(result, checks[check].relayRoutes.at(channel));
             const bool captureHealthy = bridge && bridge->isRunning() && bridge->lastError().empty();
             if (tu::hardware::canRetryV7Point(result.v7Failed, result.cleanupPending,
                     v7Retry, stopRequest.has_value() || cancelAnalog.load(), captureHealthy)
@@ -3179,7 +3471,7 @@ struct BrpTuWindow::Impl {
                     codes = result.codes;
                 }
                 referenceBefore = *result.before;
-                meterResult({*result.after, {}}, true, result.stimulus, true);
+                meterResult({*result.after, {}}, true, &result);
             }
         });
         auto previousPoll = powerTelemetryWatcher ? powerTelemetryWatcher->future()
@@ -3702,7 +3994,7 @@ struct BrpTuWindow::Impl {
                         compareVoltage(*check.scale, result.codes, *result.before, *result.after));
                 const auto path = saveAnalogDiagnostic(result.codes, check, activeChannel,
                     result.before, result.after, result.stimulus, target, result.cleanupConfirmed,
-                    QStringLiteral("manual_hold"), route, meterLocation);
+                    QStringLiteral("manual_hold"), route, meterLocation, &result);
                 if (!path.isEmpty()) appendLog(QStringLiteral("Диагностическая выборка: %1").arg(path));
             }
             const auto outcome = result.cleanupPending
@@ -4975,7 +5267,7 @@ struct BrpTuWindow::Impl {
         std::optional<double> before, std::optional<double> after,
         const std::optional<tu::hardware::PowerState>& stimulus, std::optional<double> target,
         bool cleanupConfirmed, const QString& mode, std::optional<YagrRelayRoute> route = std::nullopt,
-        const QString& meterLocation = {})
+        const QString& meterLocation = {}, const DrivenAnalogResult* driven = nullptr)
     {
         if (sample.raw.empty()) return {};
         try {
@@ -5013,6 +5305,10 @@ struct BrpTuWindow::Impl {
                 << "\n# max_error_avg16_v=" << val(compared ? compared->maximumAveragedErrorVolts : std::nullopt)
                 << "\n# route_off_confirmed=" << (cleanupConfirmed ? "yes" : "not_recorded");
             if (!meterLocation.isEmpty()) out << "\n# v7_location_operator=" << meterLocation;
+            if (driven) {
+                for (const auto& [key, value] : analogTimelineAttributes(*driven))
+                    out << "\n# " << QString::fromStdString(key) << '=' << QString::fromStdString(value);
+            }
             if (route)
                 out << "\n# isd_connector=X" << route->connector
                     << "\n# isd_type2_signal=" << route->signalRelay
@@ -5097,9 +5393,7 @@ struct BrpTuWindow::Impl {
         return currentStage >= 0 || page->flow()->voltageAverageEnabled();
     }
 
-    void meterResult(const MeterReading& result, bool after,
-                     const std::optional<tu::hardware::PowerState>& stimulus = std::nullopt,
-                     bool automaticPoint = false)
+    void meterResult(const MeterReading& result, bool after, const DrivenAnalogResult* driven = nullptr)
     {
         if (!result.error.isEmpty()) {
             finishPoint(pointName() + QStringLiteral(" Ошибка В7. %1").arg(result.error), RunVerdict::Error);
@@ -5135,6 +5429,7 @@ struct BrpTuWindow::Impl {
         const double workingLimit = (scale.maxVolts - scale.minVolts) * workingVoltageToleranceFraction;
         bool workingOnly = false;
         const auto target = currentStage >= 3 ? pointTargets.at(currentStage - 3) : std::nullopt;
+        const auto stimulus = driven ? driven->stimulus : std::nullopt;
         if (!simulation && target && *target == 0.0)
             detail += QStringLiteral(" Нулевой замер не подтверждает подключение кабеля.");
         if (stimulus) detail += stimulusDetail(*stimulus);
@@ -5143,8 +5438,10 @@ struct BrpTuWindow::Impl {
             detail += QStringLiteral(" Сырые коды: среднее %1, медиана %2, P95 %3, P99 %4.")
                 .arg(format(stats->mean), format(stats->median)).arg(stats->p95).arg(stats->p99);
         }
+        const auto route = driven ? std::optional(check.relayRoutes.at(activeChannel)) : std::nullopt;
         const auto diagnosticPath = saveAnalogDiagnostic(codes, check, activeChannel, referenceBefore,
-            result.volts, stimulus, target, automaticPoint, QStringLiteral("comparison"));
+            result.volts, stimulus, target, driven && driven->cleanupConfirmed, QStringLiteral("comparison"),
+            route, {}, driven);
         if (!diagnosticPath.isEmpty()) detail += QStringLiteral(" Выборка: %1.").arg(diagnosticPath);
 #endif
         const double stimulusWindow = target ? check.stimulusWindow(*target) : 0.0;
@@ -5213,6 +5510,10 @@ struct BrpTuWindow::Impl {
                 {"average_window_samples", std::to_string(voltageAverageSamples)},
                 {"average_window_count", std::to_string(compared.averagedVolts.size())}
             };
+            if (driven) {
+                value.attributes["analog_timeline_point_id"] = std::to_string(pointId);
+                value.attributes["v7_location_profile"] = driven->v7ProfileLocation.toStdString();
+            }
 #if BRP_ENABLE_MANUAL_TESTS
             if (!diagnosticPath.isEmpty()) value.attributes["diagnostic_csv"] = diagnosticPath.toStdString();
 #endif
@@ -5229,7 +5530,7 @@ struct BrpTuWindow::Impl {
             }
             measurements.push_back(std::move(value));
         }
-        finishPoint(pointName() + detail, verdict, std::move(measurements), automaticPoint);
+        finishPoint(pointName() + detail, verdict, std::move(measurements), driven != nullptr);
     }
 
     void shutdown()
@@ -5454,6 +5755,7 @@ struct BrpTuWindow::Impl {
     QString scenarioIsdHost;
     tu::hardware::IsdPreparationProgress isdPreparationProgress;
     YAML::Node discoveredStand;
+    std::string frameChecksDigest, addressGroupDigest, discoveredStandDigest;
 #if BRP_ENABLE_MANUAL_TESTS
     MetadataService metadata;
 #endif
@@ -5517,7 +5819,7 @@ struct BrpTuWindow::Impl {
     QFutureWatcher<BbPrCommandResult>* bbPrWatcher = nullptr;
     std::optional<DeferredStop> bbPrStop;
     std::atomic_bool cancelAnalog{false};
-    QFutureWatcher<DrivenAnalogResult>* analogWatcher = nullptr;
+    QFutureWatcherBase* analogWatcher = nullptr;
     std::optional<DeferredStop> analogStop;
     QPushButton *start = nullptr, *stop = nullptr, *capture = nullptr, *prepare = nullptr,
                 *yasmFile = nullptr, *purumk = nullptr;

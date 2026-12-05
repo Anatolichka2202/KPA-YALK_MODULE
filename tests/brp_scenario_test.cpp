@@ -9,6 +9,7 @@
 #include <QSpinBox>
 #include <QWheelEvent>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -41,6 +42,12 @@
 #include <iostream>
 #include <utility>
 #include <stdexcept>
+
+#ifdef Q_OS_LINUX
+#include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -123,6 +130,58 @@ bool waitUntil(Predicate condition, int timeout = 8000)
     }
     return condition();
 }
+
+#ifdef Q_OS_LINUX
+void testAkipOutputStatusWithoutCurrentTelemetry()
+{
+    const int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+    require(master >= 0, "cannot create AKIP PTY");
+    struct FdGuard { int fd; ~FdGuard() { close(fd); } } guard{master};
+    require(grantpt(master) == 0 && unlockpt(master) == 0, "cannot unlock AKIP PTY");
+    const char* slave = ptsname(master);
+    require(slave != nullptr, "cannot resolve AKIP PTY");
+
+    tu::hardware::AkipConfig config;
+    config.portName = slave;
+    config.timeoutMilliseconds = 300;
+    auto verification = QtConcurrent::run([config] {
+        tu::hardware::Akip1160 supply(config, true);
+        bool currentReadFailed = false;
+        try {
+            supply.readOutput();
+        } catch (const std::exception& error) {
+            currentReadFailed = QByteArray(error.what()).contains("measured current");
+        }
+        const bool confirmedOn = supply.outputEnabled();
+        const bool confirmedOff = !supply.outputEnabled();
+        return currentReadFailed && confirmedOn && confirmedOff;
+    });
+
+    // Отклоняем только измерение тока. Состояние выхода доступно независимо.
+    QByteArray pending;
+    QList<QByteArray> commands;
+    bool on = true;
+    require(waitUntil([&] {
+        char buffer[128];
+        const auto count = read(master, buffer, sizeof(buffer));
+        if (count > 0) pending.append(buffer, static_cast<qsizetype>(count));
+        for (auto newline = pending.indexOf('\n'); newline >= 0; newline = pending.indexOf('\n')) {
+            const auto command = pending.left(newline).trimmed();
+            pending.remove(0, newline + 1);
+            commands.append(command);
+            QByteArray reply = "ERROR\n";
+            if (command == "MEAS:VOLT?") reply = "27.000\n";
+            if (command == "OUTP?") reply = std::exchange(on, false) ? "ON\n" : "OFF\n";
+            require(write(master, reply.constData(), static_cast<std::size_t>(reply.size())) == reply.size(),
+                    "could not send an AKIP PTY reply");
+        }
+        return verification.isFinished();
+    }, 3000), "AKIP PTY verification timed out");
+    require(verification.result(), "a diagnostic current error interfered with AKIP ON/OFF confirmation");
+    require(commands == QList<QByteArray>{"MEAS:VOLT?", "MEAS:CURR?", "OUTP?", "OUTP?"},
+            "AKIP output confirmation queried voltage or current diagnostics");
+}
+#endif
 
 void testIsdPreparation()
 {
@@ -925,10 +984,14 @@ void testOperatorBuild()
     }, 20000), "report entry is missing after asynchronous stop");
     const QDir output(reports.path());
     const auto protocols = output.entryInfoList({QStringLiteral("TU_*.txt")}, QDir::Files);
-    require(protocols.size() == 1 && readText(protocols.front().absoluteFilePath()).contains(QStringLiteral("Ептм"))
-        && readText(protocols.front().absoluteFilePath()).contains(QStringLiteral("Передача счётчика прекращена, приём M16 продолжается"))
+    require(protocols.size() == 1, "operator build did not save its TXT");
+    const auto protocol = readText(protocols.front().absoluteFilePath());
+    require(protocol.contains(QStringLiteral("Ептм"))
+        && protocol.contains(QStringLiteral("Передача счётчика прекращена, приём M16 продолжается"))
+        && protocol.contains(QStringLiteral("build_revision = "))
+        && protocol.contains(QStringLiteral("frame_checks_sha256 = "))
         && !output.exists(QStringLiteral("runs")) && !output.exists(QStringLiteral("diagnostics")),
-        "operator build did not save its TXT or wrote engineering history");
+        "operator protocol lacks provenance or wrote engineering history");
     if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
     else qputenv("TU_REPORT_DIR", previous);
 }
@@ -975,6 +1038,15 @@ void testPosVoltageSweep()
         require(run.value("serial").toString() == "BRP-POS-SWEEP", "POS checkpoint belongs to a different run");
         require(run.value("scenario").toString() == "brp.m16.sim.yagr3" && run.value("simulation").toBool(),
                 "partial simulated scenario is not identified correctly");
+        const auto provenance = run.value("provenance").toObject();
+        QFile config(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("data/frame_checks.yaml")));
+        require(config.open(QIODevice::ReadOnly), "frame checks data is missing");
+        const auto expected = QCryptographicHash::hash(config.readAll(), QCryptographicHash::Sha256).toHex();
+        require(provenance.value("frame_checks_sha256").toString() == QString::fromLatin1(expected)
+                && provenance.value("brp_addresses_sha256").toString().size() == 64
+                && provenance.value("executable_sha256").toString().size() == 64
+                && !provenance.value("build_revision").toString().isEmpty(),
+                "run checkpoint did not record the build and runtime configuration");
         return run.value("steps").toArray();
     };
     const auto waitForPoint = [&] {
@@ -1188,6 +1260,9 @@ int main(int argc, char** argv)
 #endif
         testPreviousVoltageRemainsVisible();
         testStageSections();
+#ifdef Q_OS_LINUX
+        testAkipOutputStatusWithoutCurrentTelemetry();
+#endif
         testIsdPreparation();
 #if BRP_ENABLE_MANUAL_TESTS
         testMissingPurumk();

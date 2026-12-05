@@ -376,6 +376,28 @@ int main(int argc, char** argv)
             state.consume(discrete, contacts, channel);
             require(state.matches(channel % 2 == 0, channel % 2 == 0), "wrong dry contact value");
         }
+        // Четыре слова группы из ROM ЯФК. Независимые переходы выявляют перестановку P07/P08.
+        const std::array<unsigned, 4> serviceSlots{180, 692, 1204, 1716};
+        const std::array<uint16_t, 4> servicePayloads{0x00, 0x10, 0x08, 0x18};
+        auto serviceWords = std::vector<uint16_t>(groupWords, 0);
+        for (std::size_t i = 0; i < serviceSlots.size(); ++i)
+            serviceWords[serviceSlots[i]] = 0x800u | servicePayloads[i];
+        const auto requireServiceBit = [&](int row, const std::array<unsigned, 4>& expected) {
+            CodeRange state;
+            state.collectRaw = true;
+            state.consume(serviceWords, byNumber(row), 0, 3, 2, 140);
+            require(state.count == expected.size() && state.raw.size() == expected.size() && !state.fillCount,
+                "service contact did not retain four M16 samples");
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                const auto& sample = state.raw[i];
+                require(sample.wordIndex == serviceSlots[i] && sample.payload == servicePayloads[i],
+                    "service contact read the wrong M16 slot or payload");
+                require(sample.code == expected[i] && sample.group == 3 && sample.cycle == 2
+                    && sample.elapsedNanoseconds == 140, "service contact value or sample metadata is incorrect");
+            }
+        };
+        requireServiceBit(14, {0, 1, 0, 1});
+        requireServiceBit(15, {0, 0, 1, 1});
         CodeRange command;
         command.consume(discrete, byNumber(6), 0);
         require(command.matches(1, 1), "wrong Command 1 bit");

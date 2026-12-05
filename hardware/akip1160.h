@@ -29,6 +29,7 @@ public:
     std::string probe() const;
     PowerState readState() const;
     PowerState readOutput() const;
+    bool outputEnabled() const;
     double overcurrentProtection() const;
     // Только при подтверждённом OFF; уставки из утверждённого профиля.
     void configureProtectionOff(double ovpVolts, double ocpAmperes);
