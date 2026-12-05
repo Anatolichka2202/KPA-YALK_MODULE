@@ -428,7 +428,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                 }
             },
             [&] {
-                clearPendingPowerOff();
+                clearPendingPowerOff(config);
                 result.cleanupPending = false;
                 result.cleanupConfirmed = true;
             }
@@ -595,6 +595,8 @@ struct BrpPowerProfile {
     tu::hardware::AkipConfig device;
     double voltage;
     double currentLimit;
+    double overcurrentProtection;
+    double nominalWindow;
     unsigned settleMs;
     bool external;
 };
@@ -618,15 +620,22 @@ BrpPowerProfile loadPowerProfile(const YAML::Node& stand, const QString& rs485)
     profile.voltage = power["voltage_v"].as<double>(0.0);
     profile.currentLimit = power["current_limit_a"].as<double>(0.0);
     profile.device.overvoltageLimitV = power["ovp_v"].as<double>(0.0);
+    profile.overcurrentProtection = power["ocp_a"].as<double>(0.0);
+    profile.nominalWindow = power["nominal_window_v"].as<double>(0.4);
     profile.settleMs = power["settle_ms"].as<unsigned>(300);
-    // Рабочий диапазон БРП по ЛВРМ.468157.004 ТУ v1.3: 24–35 В, до 1,5 А.
-    profile.device.maximumVoltageV = 35.0;
-    profile.device.maximumCurrentA = 1.5;
+    // Рабочие границы из существующего ТУ отдельно от аппаратной защиты.
+    // 40 В и 2 А — пределы защиты, а не разрешённая рабочая уставка.
+    profile.device.maximumVoltageV = 40.0;
+    profile.device.maximumCurrentA = 2.0;
     if (!(profile.voltage >= 24 && profile.voltage <= 35
           && profile.currentLimit >= 0.005 && profile.currentLimit <= 1.5
           && profile.device.overvoltageLimitV >= profile.voltage
-          && profile.device.overvoltageLimitV <= 35))
-        throw std::runtime_error("Задайте в профиле БРП voltage_v (24–35), current_limit_a (0,005–1,5) и ovp_v (от уставки до 35).");
+          && profile.device.overvoltageLimitV <= 40
+          && profile.overcurrentProtection >= profile.currentLimit
+          && profile.overcurrentProtection <= 2
+          && profile.nominalWindow > 0 && profile.nominalWindow <= 1
+          && profile.settleMs <= 5000))
+        throw std::runtime_error("Некорректные рабочие уставки или защитные пределы основного АКИП.");
     return profile;
 }
 
@@ -647,11 +656,26 @@ void requireExternalPower(const tu::hardware::AkipConfig& device, const tu::hard
     throw std::runtime_error(reason.toUtf8().toStdString());
 }
 
+void requireManagedPower(const BrpPowerProfile& profile, const tu::hardware::PowerState& state)
+{
+    if (state.outputEnabled && std::isfinite(state.measuredVoltageV)
+        && state.measuredVoltageV >= 24 && state.measuredVoltageV <= 35
+        && std::abs(state.measuredVoltageV - profile.voltage) <= profile.nominalWindow
+        && std::isfinite(state.measuredCurrentA) && state.measuredCurrentA >= 0
+        && state.measuredCurrentA <= profile.currentLimit + profile.device.currentSetpointToleranceA)
+        return;
+    throw std::runtime_error(QStringLiteral("Основной АКИП: выход %1, %2 В, %3 А; ожидается %4 ± %5 В, ток до %6 А.")
+        .arg(state.outputEnabled ? QStringLiteral("ON") : QStringLiteral("OFF"))
+        .arg(state.measuredVoltageV, 0, 'f', 3).arg(state.measuredCurrentA, 0, 'f', 3)
+        .arg(profile.voltage, 0, 'f', 3).arg(profile.nominalWindow, 0, 'f', 3)
+        .arg(profile.currentLimit, 0, 'f', 3).toUtf8().toStdString());
+}
+
 PowerStartResult startBrpPower(const BrpPowerProfile& profile, const std::atomic_bool& cancelled)
 {
     PowerStartResult result;
     try {
-        tu::hardware::Akip1160 supply(profile.device);
+        tu::hardware::Akip1160 supply(profile.device, true);
         supply.probe();
         if (cancelled.load()) return result;
         if (profile.external) {
@@ -664,6 +688,7 @@ PowerStartResult startBrpPower(const BrpPowerProfile& profile, const std::atomic
         result.needsOff = true;
         supply.setOutput(false);
         if (cancelled.load()) return result;
+        supply.configureProtectionOff(profile.device.overvoltageLimitV, profile.overcurrentProtection);
         supply.setCurrentLimit(profile.currentLimit);
         supply.setVoltage(profile.voltage);
         if (cancelled.load()) return result;
@@ -674,12 +699,8 @@ PowerStartResult startBrpPower(const BrpPowerProfile& profile, const std::atomic
             waited += slice;
         }
         if (cancelled.load()) return result;
-        result.state = supply.readState();
-        if (!result.state.outputEnabled || !(result.state.measuredVoltageV >= 24
-            && result.state.measuredVoltageV <= 35 && result.state.measuredCurrentA >= 0
-            && result.state.measuredCurrentA <= profile.currentLimit + profile.device.currentSetpointToleranceA
-            && result.state.measuredCurrentA <= 1.5))
-            throw std::runtime_error("Выход АКИП не подтвердил рабочее напряжение и ток БРП.");
+        result.state = supply.readOutput();
+        requireManagedPower(profile, result.state);
     } catch (const std::exception& error) {
         result.error = QString::fromUtf8(error.what());
     }
@@ -758,10 +779,11 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         const auto power = loadPowerProfile(result.profile, rs485);
         tu::hardware::Akip1160 supply(power.device);
         supply.probe();
-        verifyStimulusSupplyOff(result.profile, rs485);
-        auto pending = readPendingPowerOff();
-        if (!pending && unconfirmedDevice) pending = PendingPowerOff{*unconfirmedDevice, std::nullopt};
-        if (pending) {
+        auto obligations = readPendingPowerOffs();
+        if (obligations.empty() && unconfirmedDevice)
+            obligations.push_back(PendingPowerOff{*unconfirmedDevice, std::nullopt});
+        for (auto& obligation : obligations) {
+            auto* pending = &obligation;
             auto* previousDevice = &pending->supply;
             if (!previousDevice->expectedSerial.empty()
                 && previousDevice->expectedSerial == power.device.expectedSerial)
@@ -770,10 +792,17 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
             if (stimulus && !previousDevice->expectedSerial.empty()
                 && previousDevice->expectedSerial == stimulus["serial"].as<std::string>(""))
                 previousDevice->portName = akipDevice(stimulus).portName;
-            tu::hardware::Akip1160 previous(*previousDevice);
+            const bool ownedMain = !power.external && !previousDevice->expectedSerial.empty()
+                && previousDevice->expectedSerial == power.device.expectedSerial;
+            const bool ownedStimulus = stimulus && !previousDevice->expectedSerial.empty()
+                && previousDevice->expectedSerial == stimulus["serial"].as<std::string>("");
+            tu::hardware::Akip1160 previous(*previousDevice, true);
             previous.probe();
-            if (previous.readState().outputEnabled)
-                throw std::runtime_error("После сбоя выход АКИП всё ещё включён. Отключите его и повторите проверку стенда.");
+            if (previous.readOutput().outputEnabled) {
+                if (!ownedMain && !ownedStimulus)
+                    throw std::runtime_error("После сбоя включён источник без подтверждённой принадлежности стенду.");
+                previous.setOutput(false);
+            }
             if (pending->route) {
                 const auto& route = *pending->route;
                 tu::hardware::IsdRouter isd({route.host.toStdString()});
@@ -787,9 +816,12 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
                 isd.setSwitch(2, route.returnRelay, false);
                 if (signalFailure) std::rethrow_exception(signalFailure);
             }
-            clearPendingPowerOff();
+            clearPendingPowerOff(*previousDevice);
         }
+        verifyStimulusSupplyOff(result.profile, rs485);
         if (power.external) requireExternalPower(power.device, supply.readOutput());
+        // Основной управляемый источник включается только после запуска прогона,
+        // не при открытии экрана готовности.
         result.supplyDetail = QStringLiteral("АКИП основной · %1").arg(QString::fromStdString(power.device.portName));
         const YAML::Node stimulus = result.profile["stimulus_akip"];
         if (stimulus && stimulus["enabled"].as<bool>(true))
@@ -2071,8 +2103,8 @@ struct BrpTuWindow::Impl {
             return;
         }
 
-        // Проверка доступности только читает приборы. Адресные команды OFF
-        // посылаются после проверки интерфейса в самом испытании.
+        // Проверка готовности восстанавливает подтверждённый OFF после сбоя
+        // и настраивает защиту активного источника. Основное питание не включается.
         YAML::Node profile;
         try {
             discoveredStand = YAML::Node{};
@@ -2301,7 +2333,7 @@ struct BrpTuWindow::Impl {
                 // До первой команды изменения выхода ошибка не оставляет
                 // обязательства отключения.
                 try {
-                    clearPendingPowerOff();
+                    clearPendingPowerOff(runPowerProfile->device);
                 } catch (const std::exception& error) {
                     result.error = QString::fromUtf8(error.what());
                 }
@@ -2401,8 +2433,8 @@ struct BrpTuWindow::Impl {
 
     bool usesAutomaticVoltage(std::size_t check) const
     {
-        if (simulation || !checks.at(check).automaticVoltage || !runPowerProfile || !runPowerProfile->external
-            || !discoveredStand.IsMap()) return false;
+        if (simulation || !checks.at(check).automaticVoltage || !runPowerProfile
+            || (!runPowerProfile->external && !poweredDevice) || !discoveredStand.IsMap()) return false;
         const YAML::Node profile = discoveredStand;
         const auto stimulus = profile["stimulus_akip"];
         return stimulus && stimulus["enabled"].as<bool>(true) && stimulus["analog_current_limit_a"] &&
@@ -2465,6 +2497,12 @@ struct BrpTuWindow::Impl {
             if (lastPowerRead.isValid()) lastPowerRead.waitForFinished();
             try {
                 verifyStimulusSupplyOff(profile, rs485);
+                const auto power = loadPowerProfile(profile, rs485);
+                tu::hardware::Akip1160 mainSupply(power.device, true);
+                mainSupply.probe();
+                const auto state = mainSupply.readOutput();
+                if (power.external) requireExternalPower(power.device, state);
+                else requireManagedPower(power, state);
                 return readMeter(root);
             } catch (const std::exception& error) {
                 return MeterReading{0.0, QString::fromUtf8(error.what())};
@@ -2617,9 +2655,19 @@ struct BrpTuWindow::Impl {
         }
         // Ошибка стенда блокирует принудительный ОК.
         if (currentStage >= 2 && result == RunVerdict::Error) {
-            // Измерение В7 не управляет выходами. При внешнем основном питании
-            // сохраняем поток и разрешаем повтор после проверки стенда.
-            if (currentStage >= 3 && (simulation || (runPowerProfile && runPowerProfile->external))) {
+            // Основное управляемое питание может оставаться включённым только
+            // если снятие активного воздействия подтверждено и его запись OFF удалена.
+            bool stimulusSafe = simulation;
+            if (!simulation) {
+                try {
+                    const auto pending = readPendingPowerOffs();
+                    stimulusSafe = std::none_of(pending.begin(), pending.end(), [](const auto& p) {
+                        return p.route.has_value();
+                    });
+                } catch (...) { stimulusSafe = false; }
+            }
+            if (currentStage >= 3 && stimulusSafe && (simulation || (runPowerProfile
+                && (runPowerProfile->external || poweredDevice.has_value())))) {
                 pendingDecision = equipmentFaultPaused = true;
                 waitingForPoint = false;
                 forcedOkActive = false;
@@ -4820,7 +4868,7 @@ struct BrpTuWindow::Impl {
                     auto powerError = device ? stopBrpPower(*device) : QString{};
                     if (device && powerError.isEmpty()) {
                         try {
-                            clearPendingPowerOff();
+                            clearPendingPowerOff(*device);
                         } catch (const std::exception& error) {
                             powerError = QString::fromUtf8(error.what());
                         }

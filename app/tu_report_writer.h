@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QString>
 #include <optional>
+#include <vector>
 
 // Текстовый протокол обновляется в ходе ТУ. JSON для просмотра истории ведётся в инженерной сборке.
 void writeTuProgress(const tu::ScenarioRunResult& result);
@@ -33,7 +34,8 @@ struct PendingPowerOff {
 void rememberPendingPowerOff(const tu::hardware::AkipConfig& supply,
                              std::optional<PendingIsdRoute> route = std::nullopt);
 std::optional<PendingPowerOff> readPendingPowerOff();
-void clearPendingPowerOff();
+std::vector<PendingPowerOff> readPendingPowerOffs();
+void clearPendingPowerOff(const tu::hardware::AkipConfig& supply);
 QString brpPowerLockPath();
 
 QString writeTuReport(const tu::ScenarioRunResult& result, const QString& operatorName);

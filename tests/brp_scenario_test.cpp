@@ -1071,14 +1071,21 @@ void testHistoryAfterCrash()
         QLockFile lock(brpPowerLockPath());
         lock.setStaleLockTime(0);
         require(lock.tryLock(), "crashed process permanently locked stand recovery");
-        rememberPendingPowerOff(pending->supply, PendingIsdRoute{QStringLiteral("127.0.0.1"), 17, 13, 7, 5});
+        auto activeSupply = pending->supply;
+        activeSupply.portName = "COM91";
+        activeSupply.expectedSerial = "TEST-STIMULUS";
+        rememberPendingPowerOff(activeSupply, PendingIsdRoute{QStringLiteral("127.0.0.1"), 17, 13, 7, 5});
+        require(readPendingPowerOffs().size() == 2, "main OFF obligation overwritten by stimulus");
         const auto analogPending = readPendingPowerOff();
-        require(analogPending && analogPending->supply.expectedSerial == "TEST-AKIP"
+        require(analogPending && analogPending->supply.expectedSerial == "TEST-STIMULUS"
                 && analogPending->route && analogPending->route->host == QStringLiteral("127.0.0.1")
                 && analogPending->route->signalRelay == 17 && analogPending->route->returnRelay == 13
                 && analogPending->route->sourceBusRelay == 7 && analogPending->route->targetBusRelay == 5,
                 "analog recovery guard lost the ISD route");
-        clearPendingPowerOff();
+        clearPendingPowerOff(activeSupply);
+        require(readPendingPowerOff() && readPendingPowerOff()->supply.expectedSerial == "TEST-AKIP",
+                "stimulus OFF erased main obligation");
+        clearPendingPowerOff(pending->supply);
         require(!readPendingPowerOff(), "confirmed power recovery did not clear the guard");
     }
     const auto savedFile = listTuCheckpoints().first().filePath();

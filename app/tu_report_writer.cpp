@@ -14,6 +14,7 @@
 #include <QStringList>
 #include <QTextStream>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -294,7 +295,16 @@ void writeTuProgress(const tu::ScenarioRunResult& result)
 #endif
 }
 
-void rememberPendingPowerOff(const tu::hardware::AkipConfig& supply, std::optional<PendingIsdRoute> route)
+namespace {
+
+bool sameSupply(const tu::hardware::AkipConfig& a, const tu::hardware::AkipConfig& b)
+{
+    if (!a.expectedSerial.empty() && !b.expectedSerial.empty())
+        return a.expectedSerial == b.expectedSerial && a.expectedIdentity == b.expectedIdentity;
+    return a.portName == b.portName && a.expectedIdentity == b.expectedIdentity;
+}
+
+QJsonObject encodePending(const tu::hardware::AkipConfig& supply, const std::optional<PendingIsdRoute>& route)
 {
     QJsonObject data{
         {QStringLiteral("schema"), route ? 2 : 1},
@@ -311,19 +321,11 @@ void rememberPendingPowerOff(const tu::hardware::AkipConfig& supply, std::option
             data.insert(QStringLiteral("isd_target_bus"), static_cast<int>(route->targetBusRelay));
         }
     }
-    const auto bytes = QJsonDocument(data).toJson(QJsonDocument::Compact);
-    QSaveFile file(pendingPowerOffPath());
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
-        throw std::runtime_error("Не удалось сохранить обязательство отключить АКИП.");
+    return data;
 }
 
-std::optional<PendingPowerOff> readPendingPowerOff()
+PendingPowerOff decodePending(const QJsonObject& data)
 {
-    QFile file(pendingPowerOffPath());
-    if (!file.exists()) return std::nullopt;
-    if (!file.open(QIODevice::ReadOnly))
-        throw std::runtime_error("Не удалось прочитать состояние питания предыдущего прогона.");
-    const auto data = QJsonDocument::fromJson(file.readAll()).object();
     PendingPowerOff pending;
     auto& supply = pending.supply;
     supply.portName = data.value(QStringLiteral("port")).toString().toStdString();
@@ -351,11 +353,86 @@ std::optional<PendingPowerOff> readPendingPowerOff()
     return pending;
 }
 
-void clearPendingPowerOff()
+void savePending(const std::vector<PendingPowerOff>& entries)
+{
+    if (entries.empty()) {
+        QFile file(pendingPowerOffPath());
+        if (file.exists() && !file.remove())
+            throw std::runtime_error("Не удалось снять отметку о неподтверждённом OFF АКИП.");
+        return;
+    }
+    QJsonArray array;
+    for (const auto& entry : entries) array.append(encodePending(entry.supply, entry.route));
+    const QJsonObject data{{QStringLiteral("schema"), 3}, {QStringLiteral("supplies"), array}};
+    const auto bytes = QJsonDocument(data).toJson(QJsonDocument::Compact);
+    QSaveFile file(pendingPowerOffPath());
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+        throw std::runtime_error("Не удалось сохранить обязательства отключить АКИП.");
+}
+
+} // namespace
+
+std::vector<PendingPowerOff> readPendingPowerOffs()
 {
     QFile file(pendingPowerOffPath());
-    if (file.exists() && !file.remove())
-        throw std::runtime_error("Не удалось снять отметку о неподтверждённом OFF АКИП.");
+    if (!file.exists()) return {};
+    if (!file.open(QIODevice::ReadOnly))
+        throw std::runtime_error("Не удалось прочитать состояние питания предыдущего прогона.");
+    QJsonParseError parseError;
+    const auto document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject())
+        throw std::runtime_error("Повреждён журнал OFF АКИП.");
+    const auto data = document.object();
+    std::vector<PendingPowerOff> entries;
+    if (data.value(QStringLiteral("schema")).toInt() == 3) {
+        const auto array = data.value(QStringLiteral("supplies"));
+        if (!array.isArray() || array.toArray().isEmpty() || array.toArray().size() > 2)
+            throw std::runtime_error("Повреждён список обязательств OFF АКИП.");
+        for (const auto& entry : array.toArray()) {
+            if (!entry.isObject()) throw std::runtime_error("Повреждена запись OFF АКИП.");
+            auto parsed = decodePending(entry.toObject());
+            if (std::any_of(entries.begin(), entries.end(), [&](const auto& existing) {
+                    return sameSupply(existing.supply, parsed.supply);
+                })) throw std::runtime_error("Дублирующее обязательство OFF АКИП.");
+            entries.push_back(std::move(parsed));
+        }
+    } else {
+        // Миграция схем 1/2 предыдущих версий без потери обязательства OFF.
+        entries.push_back(decodePending(data));
+    }
+    // Сначала активный источник и его реле, затем основное питание.
+    std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        return a.route.has_value() && !b.route.has_value();
+    });
+    return entries;
+}
+
+std::optional<PendingPowerOff> readPendingPowerOff()
+{
+    auto entries = readPendingPowerOffs();
+    if (entries.empty()) return std::nullopt;
+    return entries.front();
+}
+
+void rememberPendingPowerOff(const tu::hardware::AkipConfig& supply, std::optional<PendingIsdRoute> route)
+{
+    auto entries = readPendingPowerOffs();
+    if (entries.size() >= 2 || std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+            return sameSupply(entry.supply, supply);
+        })) throw std::runtime_error("Предыдущий OFF АКИП не подтверждён; новое воздействие запрещено.");
+    entries.push_back({supply, std::move(route)});
+    savePending(entries);
+}
+
+void clearPendingPowerOff(const tu::hardware::AkipConfig& supply)
+{
+    auto entries = readPendingPowerOffs();
+    const auto end = std::remove_if(entries.begin(), entries.end(), [&](const auto& entry) {
+        return sameSupply(entry.supply, supply);
+    });
+    if (end == entries.end()) return;
+    entries.erase(end, entries.end());
+    savePending(entries);
 }
 
 QString brpPowerLockPath()

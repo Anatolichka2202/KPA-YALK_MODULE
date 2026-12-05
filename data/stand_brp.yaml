@@ -21,11 +21,14 @@ akip:
   port: COM9
   expected_idn: AKIP-1160/6
   serial: "23510413"
-  external: true
-  # Указать утверждённые уставки конкретного стенда до запуска реального ТУ.
-  voltage_v: null
-  current_limit_a: null
-  ovp_v: null
+  external: false
+  # Уставки основного питания подтверждены оператором 05.12.2026.
+  voltage_v: 27.0
+  current_limit_a: 0.8
+  ovp_v: 40.0
+  ocp_a: 2.0
+  # Окно штатного питания, не метрологический допуск аналогового канала.
+  nominal_window_v: 0.4
   settle_ms: 300
 
 # Активный БП проверяется перед сбросом реле. OVP и OCP читаются отдельно
