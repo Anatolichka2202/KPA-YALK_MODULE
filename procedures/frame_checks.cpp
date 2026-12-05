@@ -70,11 +70,12 @@ void executeDryPoint(const DryPointIo& io, unsigned expected, const std::atomic_
 bool PnaStimulus::voltageMatches(unsigned expected, double volts) const noexcept
 {
     return std::isfinite(volts) && (expected == 0 ? std::abs(volts) <= 1.0
-        : expected == 1 && volts >= 3.7 && volts <= 35.0);
+        : expected == 1 && volts >= highMinVoltageV && volts <= 35.0);
 }
 
 bool PnaStimulus::currentMatches(unsigned expected, double amperes) const noexcept
 {
+    if (!requireLoadCurrent) return true;
     return std::isfinite(amperes) && (expected == 0 ? std::abs(amperes) <= 0.015
         : expected == 1 && amperes >= 0.007 && amperes <= 0.015);
 }
@@ -373,6 +374,21 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
                 || !std::isfinite(spec.currentLimitA) || spec.currentLimitA < 0.007 || spec.currentLimitA > 0.015)
                 throw std::runtime_error("Некорректная автоматическая методика ПНА.");
             check.pnaStimulus = spec;
+        }
+        if (const auto command = node["command_stimulus"]) {
+            const PnaStimulus spec{command["high_voltage_v"].as<double>(),
+                command["current_limit_a"].as<double>(), 7.0, false};
+            if (check.number != 6 || check.bits != 1 || check.automaticVoltage || check.scale
+                || check.addresses != std::vector<std::string>{"M16P1A30B40C11T05P04"}
+                || check.relayRoutes.size() != 1
+                || check.relayRoutes.front().connector != 6
+                || check.relayRoutes.front().signalRelay != 33
+                || check.relayRoutes.front().returnRelay != 37
+                || check.relayRoutes.front().sourceBusRelay || check.relayRoutes.front().targetBusRelay
+                || !std::isfinite(spec.highVoltageV) || spec.highVoltageV < 7.0 || spec.highVoltageV > 35.0
+                || !std::isfinite(spec.currentLimitA) || spec.currentLimitA < 0.005 || spec.currentLimitA > 0.015)
+                throw std::runtime_error("Некорректная автоматическая методика Команда 1.");
+            check.commandStimulus = spec;
         }
         if (const auto dry = node["automatic_dry_relays"]) {
             check.automaticDryRelays = dry.as<std::vector<unsigned>>();

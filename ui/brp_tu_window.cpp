@@ -485,9 +485,9 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
     return result;
 }
 
-DrivenAnalogResult drivePnaPoint(const QDir& root, const YAML::Node& profile,
+DrivenAnalogResult driveDiscreteVoltagePoint(const QDir& root, const YAML::Node& profile,
                                 const QString& host, const QString& rs485,
-                                YagrRelayRoute route, PnaStimulus spec, unsigned expected,
+                                YagrRelayRoute route, PnaStimulus spec, unsigned expected, const QString& signalName,
                                 const std::atomic_bool& cancelled,
                                 const std::function<CodeRange()>& capture,
                                 const std::function<void(const QString&)>& publish)
@@ -497,7 +497,7 @@ DrivenAnalogResult drivePnaPoint(const QDir& root, const YAML::Node& profile,
         if (cancelled.load()) return result;
         const auto stimulus = profile["stimulus_akip"];
         if (!stimulus || !stimulus["enabled"].as<bool>(true))
-            throw std::runtime_error("ПНА: активный АКИП недоступен.");
+            throw std::runtime_error((signalName + QStringLiteral(": активный АКИП недоступен.")).toStdString());
         verifyStimulusSupplyOff(profile, rs485);
         auto config = akipDevice(stimulus);
         config.overvoltageLimitV = stimulus["ovp_v"].as<double>();
@@ -511,7 +511,7 @@ DrivenAnalogResult drivePnaPoint(const QDir& root, const YAML::Node& profile,
         const auto readVoltage = [&] { return tu::hardware::readV7Voltage(meterSession, meter.dcVoltageCommand); };
         const auto readSupply = [&] {
             const auto state = supply.readOutput();
-            if (!state.outputEnabled) throw std::runtime_error("ПНА: активный АКИП потерял ON.");
+            if (!state.outputEnabled) throw std::runtime_error((signalName + QStringLiteral(": активный АКИП потерял ON.")).toStdString());
             return state;
         };
         const auto timeout = stimulus["settle_timeout_ms"].as<unsigned>(18000);
@@ -520,7 +520,7 @@ DrivenAnalogResult drivePnaPoint(const QDir& root, const YAML::Node& profile,
         if (timeout < 500 || timeout > 30000 || poll < 20 || poll > 1000
             || stable < 2 || stable > 10
             || static_cast<std::uint64_t>(poll) * (stable - 1) >= timeout)
-            throw std::runtime_error("ПНА: неверные параметры стабилизации.");
+            throw std::runtime_error((signalName + QStringLiteral(": неверные параметры стабилизации.")).toStdString());
         const AnalogPointIo io{
             [&] {
                 rememberPendingPowerOff(config, PendingIsdRoute{host, route.signalRelay, route.returnRelay,
@@ -535,7 +535,7 @@ DrivenAnalogResult drivePnaPoint(const QDir& root, const YAML::Node& profile,
             [&](bool on) { switchYagrSignal(isd, route.signalRelay, route.sourceBusRelay, route.targetBusRelay, on); },
             [&](bool on) { supply.setOutput(on); },
             [&] {
-                publish(QStringLiteral("ПНА: ожидание устойчивого напряжения В7."));
+                publish(signalName + QStringLiteral(": ожидание устойчивого напряжения В7."));
                 if (!waitForStableVoltage([&] {
                     const auto previous = result.before;
                     result.before = readVoltage();
@@ -545,12 +545,12 @@ DrivenAnalogResult drivePnaPoint(const QDir& root, const YAML::Node& profile,
                 }, cancelled, timeout, poll, stable)) return;
                 if (cancelled.load()) return;
                 result.stimulus = readSupply();
-                publish(QStringLiteral("ПНА: захват свежего дискретного сигнала M16."));
+                publish(signalName + QStringLiteral(": захват свежего дискретного сигнала M16."));
                 result.codes = capture();
                 if (cancelled.load()) return;
                 result.after = readVoltage();
                 result.stimulusAfter = readSupply();
-                publish(QStringLiteral("ПНА: снятие воздействия."));
+                publish(signalName + QStringLiteral(": снятие воздействия."));
             },
             [&] {
                 clearPendingPowerOff(config);
@@ -2780,13 +2780,13 @@ struct BrpTuWindow::Impl {
             expected < 0 ? QStringLiteral("ЯГР макс., В") : QStringLiteral("Ожидаемое состояние"),
             automatic && automaticMeasurementShown);
         waitingForPoint = true;
-        if (!simulation && expected >= 0 && checks[check].pnaStimulus) {
+        if (!simulation && expected >= 0 && (checks[check].pnaStimulus || checks[check].commandStimulus)) {
             if (!pointCanStart()) {
                 endSession(QStringLiteral("Нет готовности перед проверкой ПНА."), RunVerdict::Error);
                 return;
             }
             waitingForPoint = false;
-            startAutomaticPnaPoint(check, channel, static_cast<unsigned>(expected));
+            startAutomaticDiscreteVoltagePoint(check, channel, static_cast<unsigned>(expected));
             return;
         }
         if (!simulation && expected >= 0 && !checks[check].automaticDryRelays.empty()) {
@@ -2885,7 +2885,7 @@ struct BrpTuWindow::Impl {
         beginPoint(check, channel, expectedBit < 0 ? 0u : static_cast<unsigned>(expectedBit));
     }
 
-    void startAutomaticPnaPoint(std::size_t check, std::size_t channel, unsigned expected)
+    void startAutomaticDiscreteVoltagePoint(std::size_t check, std::size_t channel, unsigned expected)
     {
         {
             std::lock_guard<std::mutex> lock(dataMutex);
@@ -2895,17 +2895,18 @@ struct BrpTuWindow::Impl {
             minimumTrace.clear();
             maximumTrace.clear();
         }
-        const auto spec = *checks.at(check).pnaStimulus;
+        const auto spec = checks.at(check).pnaStimulus ? *checks.at(check).pnaStimulus : *checks.at(check).commandStimulus;
+        const auto signalName = QString::fromStdString(checks.at(check).title);
         const auto route = checks.at(check).relayRoutes.at(channel);
         pointActive = true;
         ++pointId;
         const auto id = pointId;
         cancelAnalog.store(false);
-        setProgress(QStringLiteral("ПНА: автоматическое состояние %1, уставка %2 В.").arg(expected).arg(spec.target(expected)));
+        setProgress(QStringLiteral("%1: автоматическое состояние %2, уставка %3 В.").arg(signalName).arg(expected).arg(spec.target(expected)));
         auto* watcher = new QFutureWatcher<DrivenAnalogResult>(&window);
         analogWatcher = watcher;
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
-            [this, watcher, expected, spec] {
+            [this, watcher, expected, spec, signalName] {
                 const auto result = watcher->result();
                 analogWatcher = nullptr;
                 watcher->deleteLater();
@@ -2913,7 +2914,7 @@ struct BrpTuWindow::Impl {
                 if (result.cleanupPending) {
                     invalidateIsdPreparation();
                     closeWhenStopped = false;
-                    endSession(QStringLiteral("ПНА: снятие воздействия не подтверждено. %1").arg(result.error), RunVerdict::Error);
+                    endSession(QStringLiteral("%1: снятие воздействия не подтверждено. %2").arg(signalName, result.error), RunVerdict::Error);
                     return;
                 }
                 if (stopRequest) {
@@ -2923,7 +2924,7 @@ struct BrpTuWindow::Impl {
                 if (!result.error.isEmpty() || !result.cleanupConfirmed
                     || !result.before || !result.after || !result.stimulus || !result.stimulusAfter
                     || !result.codes.count || result.codes.fillCount) {
-                    finishPoint(pointName() + QStringLiteral(" ПНА: измерение не завершено. %1").arg(result.error)
+                    finishPoint(pointName() + QStringLiteral(" %1: измерение не завершено. %2").arg(signalName, result.error)
                         + receivedVoltages(result), RunVerdict::Error);
                     return;
                 }
@@ -2938,14 +2939,14 @@ struct BrpTuWindow::Impl {
                 value.reference = value.lowerLimit = value.upperLimit = expected;
                 value.measured = result.codes.minimum;
                 value.unit = "бит";
-                value.verdict = voltageOk ? (bitOk ? RunVerdict::Ok : RunVerdict::Fail) : RunVerdict::Incomplete;
+                value.verdict = voltageOk ? (bitOk ? (currentOk ? RunVerdict::Ok : RunVerdict::Incomplete) : RunVerdict::Fail) : RunVerdict::Incomplete;
                 value.attributes = {{"min", std::to_string(result.codes.minimum)}, {"max", std::to_string(result.codes.maximum)},
                     {"samples", std::to_string(result.codes.count)}, {"target_v", std::to_string(spec.target(expected))},
                     {"v7_before_v", std::to_string(*result.before)}, {"v7_after_v", std::to_string(*result.after)},
                     {"akip_current_before_a", std::to_string(result.stimulus->measuredCurrentA)},
                     {"akip_current_after_a", std::to_string(result.stimulusAfter->measuredCurrentA)},
                     {"current_limit_a", std::to_string(spec.currentLimitA)},
-                    {"current_range_confirmed", currentOk ? "yes" : "no"}, {"route_off_confirmed", "yes"}};
+                    {"current_range_confirmed", !spec.requireLoadCurrent ? "not_required" : currentOk ? "yes" : "no"}, {"route_off_confirmed", "yes"}};
                 const auto verdict = !voltageOk ? RunVerdict::Error
                     : !bitOk ? RunVerdict::Fail
                     : !currentOk ? RunVerdict::Incomplete : RunVerdict::Ok;
@@ -2958,15 +2959,15 @@ struct BrpTuWindow::Impl {
                         .arg(1000 * result.stimulusAfter->measuredCurrentA, 0, 'f', 1)
                         .arg(voltageOk ? (bitOk ? QStringLiteral("Бит совпал") : QStringLiteral("Бит не совпал"))
                             : QStringLiteral("Напряжение вне диапазона"))
-                        .arg(currentOk ? QStringLiteral("Ток в допустимом диапазоне")
+                        .arg(!spec.requireLoadCurrent ? QStringLiteral("Ток записан; критерий тока не задан") : currentOk ? QStringLiteral("Ток в допустимом диапазоне")
                             : QStringLiteral("Ток по АКИП вне допустимого диапазона; электрическое условие не подтверждено"));
                 finishPoint(detail, verdict, {std::move(value)});
             });
         auto previousPoll = powerTelemetryWatcher ? powerTelemetryWatcher->future() : QFuture<PowerTelemetry>{};
         watcher->setFuture(QtConcurrent::run([this, profile = discoveredStand, host = scenarioIsdHost,
-            rs485 = selectedPort(), previousPoll, route, spec, expected, id]() mutable {
+            rs485 = selectedPort(), previousPoll, route, spec, expected, id, signalName]() mutable {
             if (previousPoll.isValid()) previousPoll.waitForFinished();
-            return drivePnaPoint(root, profile, host, rs485, route, spec, expected, cancelAnalog, [this] {
+            return driveDiscreteVoltagePoint(root, profile, host, rs485, route, spec, expected, signalName, cancelAnalog, [this] {
                 beginFrameCapture();
                 for (;;) {
                     {

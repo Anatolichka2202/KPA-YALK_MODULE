@@ -125,6 +125,8 @@ bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
 struct PnaStimulus {
     double highVoltageV;
     double currentLimitA;
+    double highMinVoltageV = 3.7;
+    bool requireLoadCurrent = true;
     double target(unsigned expected) const noexcept { return expected ? highVoltageV : 0.0; }
     bool voltageMatches(unsigned expected, double volts) const noexcept;
     bool currentMatches(unsigned expected, double amperes) const noexcept;
@@ -142,6 +144,7 @@ struct FrameCheck {
     std::array<std::string, 2> stateInstructions;
     std::vector<unsigned> automaticDryRelays; // 0: no automatic route for this channel
     std::optional<PnaStimulus> pnaStimulus;
+    std::optional<PnaStimulus> commandStimulus;
     bool automaticVoltage = false;
     bool unverifiedConversion = false;
     std::vector<orbita::M16GroupChannel> layouts;
