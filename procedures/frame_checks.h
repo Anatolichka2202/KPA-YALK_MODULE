@@ -122,6 +122,14 @@ bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
                           const std::atomic_bool& cancelled, unsigned timeoutMs,
                           unsigned pollMs, unsigned consecutiveSamples);
 
+struct PnaStimulus {
+    double highVoltageV;
+    double currentLimitA;
+    double target(unsigned expected) const noexcept { return expected ? highVoltageV : 0.0; }
+    bool voltageMatches(unsigned expected, double volts) const noexcept;
+    bool currentMatches(unsigned expected, double amperes) const noexcept;
+};
+
 struct FrameCheck {
     int number;
     std::string title;
@@ -133,6 +141,7 @@ struct FrameCheck {
     std::vector<YagrRelayRoute> relayRoutes;
     std::array<std::string, 2> stateInstructions;
     std::vector<unsigned> automaticDryRelays; // 0: no automatic route for this channel
+    std::optional<PnaStimulus> pnaStimulus;
     bool automaticVoltage = false;
     bool unverifiedConversion = false;
     std::vector<orbita::M16GroupChannel> layouts;

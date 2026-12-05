@@ -137,6 +137,19 @@ int main(int argc, char** argv)
         require(!byNumber(1).unverifiedConversion && byNumber(1).automaticVoltage
             && byNumber(3).automaticVoltage && byNumber(4).automaticVoltage && byNumber(5).automaticVoltage,
             "automatic stimulus must include the configured POS acceptance points");
+        const auto& pna = byNumber(2);
+        require(pna.pnaStimulus && pna.bits == 1 && !pna.scale && !pna.automaticVoltage,
+            "PNA must be a voltage-driven discrete input");
+        const auto pnaSpec = *pna.pnaStimulus;
+        require(pnaSpec.target(0) == 0.0 && pnaSpec.target(1) == 27.0 && pnaSpec.currentLimitA == 0.015,
+            "PNA nominal stimulus changed");
+        require(pnaSpec.voltageMatches(0, 1.0) && !pnaSpec.voltageMatches(0, 1.01)
+            && pnaSpec.voltageMatches(1, 3.7) && pnaSpec.voltageMatches(1, 35.0)
+            && !pnaSpec.voltageMatches(1, 3.69) && !pnaSpec.voltageMatches(1, 35.01),
+            "PNA voltage criteria");
+        require(pnaSpec.currentMatches(1, 0.007) && pnaSpec.currentMatches(1, 0.015)
+            && !pnaSpec.currentMatches(1, 0.006) && !pnaSpec.currentMatches(1, 0.016),
+            "PNA current criteria");
         require(!byNumber(10).stateInstructions[0].empty() && !byNumber(10).stateInstructions[1].empty(),
             "dry contact method has no instructions for both states");
 
