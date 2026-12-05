@@ -409,25 +409,35 @@ unsigned IsdRouter::prepareYagr(unsigned type2Last, unsigned type3Last, unsigned
         throw std::invalid_argument("Некорректный диапазон адресной подготовки ИСД");
     const std::lock_guard<std::recursive_mutex> lock(impl_->requestMutex);
     const auto total = type2Last + type3Last + dacLast;
-    unsigned acknowledged = 0;
-    const auto gap = [&] {
-        if (++acknowledged < total) std::this_thread::sleep_for(std::chrono::milliseconds(commandGapMs));
-    };
-    // Последовательность адресных OFF из stand.addressed_baseline. Выходы
-    // ЦАП сбрасываем командой work=0, без краткого включения измерительной шины.
-    for (unsigned channel = 1; channel <= type3Last; ++channel) {
-        setSwitch(3, channel, false);
-        gap();
+    // Только адресные OFF: после исчерпания транспортных повторов
+    // допускаем один полный повтор подготовки. Не предполагаем перезапуск
+    // оператором и не восстанавливаем никакие активные воздействия.
+    for (unsigned attempt = 0;; ++attempt) {
+        unsigned acknowledged = 0;
+        const auto gap = [&] {
+            if (++acknowledged < total) std::this_thread::sleep_for(std::chrono::milliseconds(commandGapMs));
+        };
+        try {
+            // ЦАП сбрасываем командой work=0 без включения измерительной шины.
+            for (unsigned channel = 1; channel <= type3Last; ++channel) {
+                setSwitch(3, channel, false);
+                gap();
+            }
+            for (unsigned channel = 1; channel <= type2Last; ++channel) {
+                setSwitch(2, channel, false);
+                gap();
+            }
+            for (unsigned channel = 1; channel <= dacLast; ++channel) {
+                setAnalog(channel, 0, false);
+                gap();
+            }
+            return acknowledged;
+        } catch (const IsdNoResponse&) {
+            if (attempt >= 1) throw;
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(impl_->config.retryDelayMilliseconds));
+        }
     }
-    for (unsigned channel = 1; channel <= type2Last; ++channel) {
-        setSwitch(2, channel, false);
-        gap();
-    }
-    for (unsigned channel = 1; channel <= dacLast; ++channel) {
-        setAnalog(channel, 0, false);
-        gap();
-    }
-    return acknowledged;
 }
 
 void IsdRouter::setSwitch(unsigned type, unsigned channel, bool enabled)

@@ -131,6 +131,7 @@ MeterReading readMeter(const QDir& root)
 struct IsdPreparation {
     unsigned acknowledged = 0;
     QString error;
+    bool stimulusOffConfirmed = false;
 };
 
 struct DrivenAnalogResult {
@@ -443,16 +444,18 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
 IsdPreparation prepareIsd(const QDir& root, const QString& host, const QString& rs485,
                           const YAML::Node& discovered)
 {
+    bool stimulusOffConfirmed = false;
     try {
         const auto profile = discovered.IsMap() ? discovered : discoverPowerPorts(loadStand(root), rs485);
         verifyStimulusSupplyOff(profile, rs485);
+        stimulusOffConfirmed = true;
         const auto baseline = profile["isd_baseline"];
         tu::hardware::IsdRouter isd({host.toStdString()});
         return {isd.prepareYagr(baseline["type2_last"].as<unsigned>(),
                     baseline["type3_last"].as<unsigned>(), baseline["dac_last"].as<unsigned>(),
-                    baseline["command_gap_ms"].as<unsigned>()), {}};
+                    baseline["command_gap_ms"].as<unsigned>()), {}, true};
     } catch (const std::exception& error) {
-        return {0, QString::fromUtf8(error.what())};
+        return {0, QString::fromUtf8(error.what()), stimulusOffConfirmed};
     }
 }
 
@@ -871,7 +874,7 @@ struct BrpTuWindow::Impl {
             setProgress(QStringLiteral("Принудительный ОК отмечен. Измерение продолжается в штатном режиме."));
         });
         QObject::connect(page, &TestPage::retryStageRequested, &window, [this] {
-            if (!pendingDecision || currentStage < 2 || checkingRecovery) return;
+            if (!pendingDecision || currentStage < 1 || checkingRecovery || preparingIsd) return;
             if (equipmentFaultPaused) verifyStandAndRetryPoint();
             else retryCurrentStage();
         });
@@ -2454,6 +2457,13 @@ struct BrpTuWindow::Impl {
         if (!recordStageEvent("OPERATOR_RETRY", QStringLiteral("Оператор повторяет текущий пункт."))) return;
         equipmentFaultPaused = pendingDecision = forcedOkActive = false;
         page->setRetryAvailable(false);
+        if (currentStage == 1) {
+            const auto detail = QStringLiteral("Повтор полной адресной подготовки ИСД: реле и ЦАП OFF.");
+            if (!recordStageEvent("ISD_PREPARE_RETRY", detail)) return;
+            setProgress(detail);
+            startIsdPreparation();
+            return;
+        }
         if (currentStage == 2) {
             page->setStage(2, QString::fromStdString(run.steps[2].title),
                 QStringLiteral("Общий план · контроль адресов M16"), QStringLiteral("код"),
@@ -3469,8 +3479,30 @@ struct BrpTuWindow::Impl {
                 ? QStringLiteral("ИСД: подтверждены %1 адресных OFF, включая ЦАП.").arg(result.acknowledged)
                 : QStringLiteral("ИСД не подготовлен. %1").arg(result.error);
             appendLog(message);
-            if (session == interfaceSessionId && currentStage == 1)
-                completeStage(confirmed ? RunVerdict::Ok : RunVerdict::Error, message);
+            if (session == interfaceSessionId && currentStage == 1) {
+                // Не завершаем прогон при отказе ИСД, если активное воздействие
+                // гарантированно снято и нет незакрытого обязательства OFF маршрута.
+                bool safeToPause = false;
+                if (!confirmed && result.stimulusOffConfirmed && runPowerProfile
+                    && (runPowerProfile->external || poweredDevice.has_value())) {
+                    try {
+                        const auto pending = readPendingPowerOffs();
+                        safeToPause = std::none_of(pending.begin(), pending.end(), [](const auto& p) {
+                            return p.route.has_value();
+                        });
+                    } catch (...) { safeToPause = false; }
+                }
+                if (safeToPause) {
+                    recordStage(RunVerdict::Error, message);
+                    pendingDecision = equipmentFaultPaused = true;
+                    waitingForPoint = forcedOkActive = false;
+                    page->setRetryAvailable(true, false);
+                    setProgress(QStringLiteral("Пауза: %1 Восстановите связь с ИСД, затем повторите подготовку стенда.")
+                        .arg(message));
+                } else {
+                    completeStage(confirmed ? RunVerdict::Ok : RunVerdict::Error, message);
+                }
+            }
             updateCaptureControls();
         });
         watcher->setFuture(QtConcurrent::run(prepareIsd, root, host, selectedPort(),
