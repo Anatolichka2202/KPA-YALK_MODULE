@@ -3143,9 +3143,11 @@ struct BrpTuWindow::Impl {
                 QString freshness;
                 {
                     std::lock_guard<std::mutex> lock(dataMutex);
-                    freshness = QStringLiteral(" Барьер M16: %1; отброшено групп %2.")
+                    freshness = QStringLiteral(" Барьер M16: %1; отброшено групп %2; без отметки происхождения %3;"
+                                               " до барьера %4; принято %5/%6 групп; причина: %7.")
                         .arg(captureFreshFence ? QString::number(static_cast<qulonglong>(*captureFreshFence)) : QStringLiteral("не установлен"))
-                        .arg(captureRejectedGroups);
+                        .arg(captureRejectedGroups).arg(captureMissingOrigin).arg(captureBeforeFence)
+                        .arg(groupCount).arg(captureGroupTarget).arg(captureDiagnosticReason());
                 }
                 finishPoint(pointName() + QStringLiteral(" Нет полного набора свежих отсчётов M16. Воздействие снято.")
                     + freshness + receivedVoltages(result), RunVerdict::Error);
@@ -4235,16 +4237,25 @@ struct BrpTuWindow::Impl {
         // Время callback не является временем захвата. Не смешиваем старые группы.
         if (!simulation && (!captureFreshFence || !origin || *origin < *captureFreshFence)) {
             ++captureRejectedGroups;
-            if (groupCount) groupGap = true;
+            if (!origin) ++captureMissingOrigin;
+            else if (captureFreshFence && *origin < *captureFreshFence) ++captureBeforeFence;
+            if (groupCount) {
+                groupGap = true;
+                captureGapReason = QStringLiteral("отклонённая группа внутри выборки");
+            }
             return;
         }
         if (group < 1 || group > 32 || cycle < 1 || cycle > 4 || words.size() != groupWords) {
             groupGap = true;
+            captureGapReason = QStringLiteral("неполная группа или некорректный индекс");
             return;
         }
         const int ordinal = (cycle - 1) * 32 + group - 1;
         groupGap = groupCount && ordinal != (lastOrdinal + 1) % groupsPerSecond;
-        if (groupGap) return;
+        if (groupGap) {
+            captureGapReason = QStringLiteral("нарушение последовательности групп");
+            return;
+        }
         lastOrdinal = ordinal;
         if (!groupCount) {
             captureFirstOrigin = origin;
@@ -4830,6 +4841,21 @@ struct BrpTuWindow::Impl {
         setProgress(QStringLiteral("Собираются свежие адресные отсчёты M16 за несколько циклов."));
     }
 
+    // Call with dataMutex held. Diagnostics do not alter capture acceptance.
+    QString captureDiagnosticReason() const
+    {
+        if (groupGap) return captureGapReason;
+        if (!captureFreshFence && !simulation) return QStringLiteral("барьер не установлен");
+        if (groupCount < captureGroupTarget) {
+            if (captureTimedOut())
+                return freshCaptureClock.isValid() ? QStringLiteral("таймаут накопления выборки")
+                                                   : QStringLiteral("таймаут ожидания первой свежей группы");
+            return QStringLiteral("выборка не завершена");
+        }
+        if (codes.fillCount) return QStringLiteral("слова заполнения");
+        return QStringLiteral("полная выборка; результат измерения отсутствует");
+    }
+
     bool captureTimedOut() const
     {
         // Ожидание первого свежего кадра ограничено отдельно от сбора
@@ -4857,6 +4883,9 @@ struct BrpTuWindow::Impl {
         captureFreshFence = !simulation && source ? source->freshSampleFence() : std::nullopt;
         captureFirstOrigin.reset();
         captureRejectedGroups = 0;
+        captureMissingOrigin = 0;
+        captureBeforeFence = 0;
+        captureGapReason.clear();
         minimumTrace.clear();
         maximumTrace.clear();
         groupCount = 0;
@@ -5478,6 +5507,9 @@ struct BrpTuWindow::Impl {
     QDateTime captureStartedUtc;
     std::optional<uint64_t> captureFreshFence, captureFirstOrigin;
     unsigned captureRejectedGroups = 0;
+    unsigned captureMissingOrigin = 0;
+    unsigned captureBeforeFence = 0;
+    QString captureGapReason;
     std::unique_ptr<ISampleSource> source;
     std::unique_ptr<orbita::Orbita> decoder;
     std::unique_ptr<miltech::integration::OrbitaSampleBridge> bridge;
