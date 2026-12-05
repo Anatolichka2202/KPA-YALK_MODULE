@@ -393,12 +393,15 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
         if (const auto dry = node["automatic_dry_relays"]) {
             check.automaticDryRelays = dry.as<std::vector<unsigned>>();
             std::set<unsigned> unique;
-            if (check.bits != 1 || check.number != 10 || check.automaticVoltage
-                || check.automaticDryRelays.size() != check.addresses.size())
+            const bool knownGroup = check.number == 10 || check.number == 14 || check.number == 15;
+            if (check.bits != 1 || !knownGroup || check.automaticVoltage
+                || check.scale || check.automaticDryRelays.size() != check.addresses.size())
                 throw std::runtime_error("Некорректная карта автоматических сухих контактов.");
             for (std::size_t i = 0; i < check.automaticDryRelays.size(); ++i) {
                 const auto relay = check.automaticDryRelays[i];
-                if (relay && (i >= 4 || relay != 25 + i || !unique.insert(relay).second))
+                const auto mapped = check.number == 10 ? (i < 4 ? 25u + static_cast<unsigned>(i) : 0u)
+                    : check.number == 14 ? 29u : 30u;
+                if (relay && (relay != mapped || !unique.insert(relay).second))
                     throw std::runtime_error("Недопустимое реле сухого контакта ЯГР-4.");
             }
         }

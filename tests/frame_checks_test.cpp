@@ -194,6 +194,9 @@ int main(int argc, char** argv)
             && !cmd.voltageMatches(1, 6.99) && cmd.voltageMatches(1, 35.0)
             && !cmd.voltageMatches(1, 35.01),
             "Command 1 thresholds or current limit changed");
+        require(byNumber(14).automaticDryRelays == std::vector<unsigned>{29}
+            && byNumber(15).automaticDryRelays == std::vector<unsigned>{30},
+            "service input relay mapping must match the approved X6 routes");
         require(!byNumber(10).stateInstructions[0].empty() && !byNumber(10).stateInstructions[1].empty(),
             "dry contact method has no instructions for both states");
 
