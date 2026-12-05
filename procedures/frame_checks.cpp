@@ -51,6 +51,22 @@ void executeAnalogPoint(const AnalogPointIo& io, const std::atomic_bool& cancell
     if (failure) std::rethrow_exception(failure);
 }
 
+void executeDryPoint(const DryPointIo& io, unsigned expected, const std::atomic_bool& cancelled)
+{
+    if (expected > 1) throw std::invalid_argument("Invalid dry contact state");
+    if (cancelled.load()) return;
+    io.rememberOff();
+    std::exception_ptr failure;
+    try {
+        if (!cancelled.load()) io.relay(expected == 0);
+        if (!cancelled.load()) io.measure();
+    } catch (...) { failure = std::current_exception(); }
+    // Even a lost ON ACK can mean the relay closed. Always confirm OFF.
+    io.relay(false);
+    io.confirmOff();
+    if (failure) std::rethrow_exception(failure);
+}
+
 bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
                           const std::atomic_bool& cancelled, unsigned timeoutMs,
                           unsigned pollMs, unsigned consecutiveSamples)
@@ -331,6 +347,18 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
                     throw std::runtime_error("Неверная пара контактных реле ИСД строки № "
                                              + std::to_string(check.number));
                 check.relayRoutes.push_back(mapped);
+            }
+        }
+        if (const auto dry = node["automatic_dry_relays"]) {
+            check.automaticDryRelays = dry.as<std::vector<unsigned>>();
+            std::set<unsigned> unique;
+            if (check.bits != 1 || check.number != 10 || check.automaticVoltage
+                || check.automaticDryRelays.size() != check.addresses.size())
+                throw std::runtime_error("Некорректная карта автоматических сухих контактов.");
+            for (std::size_t i = 0; i < check.automaticDryRelays.size(); ++i) {
+                const auto relay = check.automaticDryRelays[i];
+                if (relay && (i >= 4 || relay != 25 + i || !unique.insert(relay).second))
+                    throw std::runtime_error("Недопустимое реле сухого контакта ЯГР-4.");
             }
         }
         if (check.automaticVoltage && (!check.scale || check.pointTargets.empty()

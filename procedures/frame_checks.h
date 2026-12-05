@@ -108,6 +108,14 @@ struct AnalogPointIo {
 
 void executeAnalogPoint(const AnalogPointIo& io, const std::atomic_bool& cancelled);
 
+struct DryPointIo {
+    std::function<void()> rememberOff;
+    std::function<void(bool)> relay;
+    std::function<void()> measure;
+    std::function<void()> confirmOff;
+};
+void executeDryPoint(const DryPointIo& io, unsigned expected, const std::atomic_bool& cancelled);
+
 // Вызывающий код отвечает за соединение с прибором и подтверждение OFF.
 // Отмена возвращает false. Таймаут или потеря выхода прерывают операцию до захвата.
 bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
@@ -124,6 +132,7 @@ struct FrameCheck {
     std::vector<std::string> channelNames;
     std::vector<YagrRelayRoute> relayRoutes;
     std::array<std::string, 2> stateInstructions;
+    std::vector<unsigned> automaticDryRelays; // 0: no automatic route for this channel
     bool automaticVoltage = false;
     bool unverifiedConversion = false;
     std::vector<orbita::M16GroupChannel> layouts;

@@ -124,6 +124,40 @@ bool waitUntil(Predicate condition, int timeout = 8000)
     return condition();
 }
 
+void testDryPointExecution()
+{
+    using miltech::brp::DryPointIo;
+    using miltech::brp::executeDryPoint;
+    std::atomic_bool cancel{false};
+    std::vector<std::string> calls;
+    bool rejectOn = false;
+    bool rejectOff = false;
+    DryPointIo io{
+        [&] { calls.push_back("remember"); },
+        [&](bool on) {
+            calls.push_back(on ? "ON" : "OFF");
+            if ((on && rejectOn) || (!on && rejectOff)) throw std::runtime_error("NACK");
+        },
+        [&] { calls.push_back("measure"); },
+        [&] { calls.push_back("confirmed"); }
+    };
+    executeDryPoint(io, 0, cancel);
+    require(calls == std::vector<std::string>{"remember", "ON", "measure", "OFF", "confirmed"}, "dry contact closed state");
+    calls.clear();
+    executeDryPoint(io, 1, cancel);
+    require(calls == std::vector<std::string>{"remember", "OFF", "measure", "OFF", "confirmed"}, "dry contact open state");
+    calls.clear();
+    rejectOn = true;
+    bool failed = false;
+    try { executeDryPoint(io, 0, cancel); } catch (...) { failed = true; }
+    require(failed && calls == std::vector<std::string>{"remember", "ON", "OFF", "confirmed"}, "lost ON ACK not cleaned");
+    calls.clear();
+    rejectOff = true;
+    failed = false;
+    try { executeDryPoint(io, 0, cancel); } catch (...) { failed = true; }
+    require(failed && calls == std::vector<std::string>{"remember", "ON", "OFF"}, "unconfirmed OFF lost recovery marker");
+}
+
 void testIsdPreparation()
 {
     using tu::hardware::IsdPreparedState;
@@ -1188,6 +1222,7 @@ int main(int argc, char** argv)
 #endif
         testPreviousVoltageRemainsVisible();
         testStageSections();
+        testDryPointExecution();
         testIsdPreparation();
 #if BRP_ENABLE_MANUAL_TESTS
         testMissingPurumk();

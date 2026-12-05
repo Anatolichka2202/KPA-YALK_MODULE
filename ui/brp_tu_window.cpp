@@ -154,6 +154,44 @@ struct DrivenAnalogResult {
     std::optional<tu::hardware::PowerState> stimulus;
 };
 
+// Separate durable obligation for a dry contact; no power-supply identity
+// or meter is involved in the ISD exchange.
+QString pendingDryOffPath() { return brpPowerLockPath() + QStringLiteral(".isd-dry-off"); }
+
+void rememberDryOff(const QString& host, unsigned relay)
+{
+    if (host.isEmpty() || relay < 25 || relay > 28 || host.contains('\n') || host.contains('\r'))
+        throw std::runtime_error("Некорректный маршрут сухого контакта.");
+    QSaveFile file(pendingDryOffPath());
+    const auto bytes = (host + QStringLiteral("\n") + QString::number(relay)).toUtf8();
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+        throw std::runtime_error("Не удалось сохранить обязательство OFF ИСД.");
+}
+
+void clearDryOff()
+{
+    QFile file(pendingDryOffPath());
+    if (file.exists() && !file.remove())
+        throw std::runtime_error("Не удалось удалить обязательство OFF ИСД.");
+}
+
+void recoverDryOff(const QString& configuredHost)
+{
+    QFile file(pendingDryOffPath());
+    if (!file.exists()) return;
+    if (!file.open(QIODevice::ReadOnly))
+        throw std::runtime_error("Не удалось прочитать обязательство OFF ИСД.");
+    const auto fields = QString::fromUtf8(file.readAll()).split('\n');
+    file.close();
+    bool valid = false;
+    const auto relay = fields.size() == 2 ? fields[1].toUInt(&valid) : 0u;
+    if (!valid || relay < 25 || relay > 28 || fields[0] != configuredHost)
+        throw std::runtime_error("Неизвестный маршрут сохранённого OFF ИСД.");
+    tu::hardware::IsdRouter router({configuredHost.toStdString()});
+    router.setSwitch(2, relay, false);
+    clearDryOff();
+}
+
 QString canonicalComPort(QString port)
 {
     port = port.trimmed();
@@ -784,6 +822,9 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         lock.setStaleLockTime(0);
         if (!lock.tryLock())
             throw std::runtime_error("Управление питанием занято другим экземпляром БРП.");
+        // Recover a dry contact independently of SCPI/VISA operations.
+        try { recoverDryOff(host); }
+        catch (const std::exception& error) { result.errors[0] = QString::fromUtf8(error.what()); }
         result.profile = discoverPowerPorts(profile, rs485);
         const auto power = loadPowerProfile(result.profile, rs485);
         tu::hardware::Akip1160 supply(power.device);
@@ -2182,6 +2223,8 @@ struct BrpTuWindow::Impl {
                 lock->setStaleLockTime(0);
                 if (!lock->tryLock())
                     throw std::runtime_error("Управление питанием занято другим экземпляром БРП.");
+                if (QFile::exists(pendingDryOffPath()))
+                    throw std::runtime_error("Сначала подтвердите OFF ИСД на экране готовности.");
                 if (readPendingPowerOff())
                     throw std::runtime_error("Сначала подтвердите OFF АКИП на экране готовности.");
                 standPowerLock = std::move(lock);
@@ -2656,6 +2699,21 @@ struct BrpTuWindow::Impl {
             expected < 0 ? QStringLiteral("ЯГР макс., В") : QStringLiteral("Ожидаемое состояние"),
             automatic && automaticMeasurementShown);
         waitingForPoint = true;
+        if (!simulation && expected >= 0 && !checks[check].automaticDryRelays.empty()) {
+            const auto relay = checks[check].automaticDryRelays.at(channel);
+            if (!relay) {
+                waitingForPoint = false;
+                completeStage(RunVerdict::Incomplete, QStringLiteral("Uск2: временно исключён из физической проверки; адрес M16 сохранён."));
+                return;
+            }
+            if (!pointCanStart()) {
+                endSession(QStringLiteral("Нет готовности перед проверкой сухого контакта."), RunVerdict::Error);
+                return;
+            }
+            waitingForPoint = false;
+            startAutomaticDryPoint(check, channel, relay, static_cast<unsigned>(expected));
+            return;
+        }
         if (automatic) {
             if (!pointCanStart()) {
                 endSession(QStringLiteral("Стенд потерял готовность перед автоматической точкой."), RunVerdict::Error);
@@ -2735,6 +2793,94 @@ struct BrpTuWindow::Impl {
         setProgress(expectedBit < 0 ? QStringLiteral("Считываются В7 и кадр M16.")
                                    : QStringLiteral("Проверяется состояние дискретного входа M16."));
         beginPoint(check, channel, expectedBit < 0 ? 0u : static_cast<unsigned>(expectedBit));
+    }
+
+    void startAutomaticDryPoint(std::size_t check, std::size_t channel, unsigned relay, unsigned expected)
+    {
+        {
+            std::lock_guard<std::mutex> lock(dataMutex);
+            activeCheck = check;
+            activeChannel = channel;
+            simulatedVoltagePoint.reset();
+            minimumTrace.clear();
+            maximumTrace.clear();
+        }
+        pointActive = true;
+        ++pointId;
+        cancelAnalog.store(false);
+        setProgress(QStringLiteral("ИСД: сухой контакт · состояние %1.").arg(expected));
+        // Reuse the existing driven-point lifetime/stop machinery, not the analog method.
+        auto* watcher = new QFutureWatcher<DrivenAnalogResult>(&window);
+        analogWatcher = watcher;
+        QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
+                         [this, watcher, expected] {
+            const auto result = watcher->result();
+            analogWatcher = nullptr;
+            watcher->deleteLater();
+            const auto stopRequest = std::exchange(analogStop, std::nullopt);
+            if (result.cleanupPending) {
+                invalidateIsdPreparation();
+                closeWhenStopped = false;
+                endSession(QStringLiteral("ИСД: OFF сухого контакта не подтверждён. %1").arg(result.error), RunVerdict::Error);
+                return;
+            }
+            if (stopRequest) {
+                endSession(stopRequest->message, stopRequest->verdict, stopRequest->stageAlreadyRecorded);
+                return;
+            }
+            if (!result.error.isEmpty() || !result.cleanupConfirmed || !result.codes.count || result.codes.fillCount) {
+                finishPoint(pointName() + QStringLiteral(" Сухой контакт: выборка не оценена. %1").arg(result.error), RunVerdict::Error);
+                return;
+            }
+            const bool matched = result.codes.matches(expected, expected);
+            tu::MeasurementResult value;
+            value.parameterKey = checks.at(activeCheck).addresses.at(activeChannel);
+            value.title = "Состояние дискретного входа";
+            value.reference = value.lowerLimit = value.upperLimit = expected;
+            value.measured = result.codes.minimum;
+            value.unit = "бит";
+            value.verdict = matched ? RunVerdict::Ok : RunVerdict::Fail;
+            value.attributes = {{"min", std::to_string(result.codes.minimum)}, {"max", std::to_string(result.codes.maximum)},
+                {"samples", std::to_string(result.codes.count)}, {"route_off_confirmed", "yes"}};
+            const auto verdict = value.verdict;
+            finishPoint(pointName() + QStringLiteral(" %1 отсч., состояния %2–%3, ожидалось %4. ИСД OFF подтверждён.")
+                .arg(result.codes.count).arg(result.codes.minimum).arg(result.codes.maximum).arg(expected),
+                verdict, {std::move(value)});
+        });
+        watcher->setFuture(QtConcurrent::run([this, host = scenarioIsdHost, profile = discoveredStand, rs485 = selectedPort(), relay, expected] {
+            DrivenAnalogResult result;
+            try {
+                // The dry route is independent; confirm the active source is not
+                // applying any previous analog stimulus before switching contacts.
+                verifyStimulusSupplyOff(profile, rs485);
+                tu::hardware::IsdRouter router({host.toStdString()});
+                const DryPointIo io{
+                    [&] { rememberDryOff(host, relay); result.cleanupPending = true; },
+                    [&](bool on) { router.setSwitch(2, relay, on); },
+                    [&] {
+                        for (int i = 0; i < 20 && !cancelAnalog.load(); ++i)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        if (cancelAnalog.load()) return;
+                        beginFrameCapture();
+                        for (;;) {
+                            {
+                                std::lock_guard<std::mutex> lock(dataMutex);
+                                if (cancelAnalog.load() || groupGap || captureTimedOut() || groupCount == captureGroupTarget) {
+                                    reading = false;
+                                    if (!cancelAnalog.load() && !groupGap && groupCount == captureGroupTarget)
+                                        result.codes = std::move(codes);
+                                    break;
+                                }
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        }
+                    },
+                    [&] { clearDryOff(); result.cleanupPending = false; result.cleanupConfirmed = true; }
+                };
+                executeDryPoint(io, expected, cancelAnalog);
+            } catch (const std::exception& error) { result.error = QString::fromUtf8(error.what()); }
+            return result;
+        }));
     }
 
     void startAutomaticVoltagePoint(std::size_t check, std::size_t channel, double target,
@@ -4979,7 +5125,7 @@ struct BrpTuWindow::Impl {
             if (!analogStop || (result == RunVerdict::Error && analogStop->verdict != RunVerdict::Error))
                 analogStop = DeferredStop{message, result, stageAlreadyRecorded};
             cancelAnalog.store(true);
-            setProgress(QStringLiteral("Ожидание снятия воздействия: АКИП OFF, затем реле OFF."));
+            setProgress(QStringLiteral("Ожидание подтверждения снятия воздействия."));
             return;
         }
         if (bbPrBusy) {
