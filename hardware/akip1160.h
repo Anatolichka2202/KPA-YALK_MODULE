@@ -20,7 +20,7 @@ struct PowerState {
 
 class Akip1160 final {
 public:
-    explicit Akip1160(AkipConfig config);
+    explicit Akip1160(AkipConfig config, bool keepSession = false);
     ~Akip1160();
 
     Akip1160(const Akip1160&) = delete;

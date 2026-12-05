@@ -42,63 +42,81 @@ std::string uppercase(std::string value)
 
 class Akip1160::Serial final {
 public:
-    explicit Serial(AkipConfig config) : config_(std::move(config)) {}
+    explicit Serial(AkipConfig config, bool keepSession)
+        : config_(std::move(config)), keepSession_(keepSession) {}
 
     std::string exchange(const std::string& command, bool expectReply) const
     {
-        QSerialPort port(QString::fromStdString(config_.portName));
-        port.setBaudRate(config_.baudRate);
-        port.setDataBits(QSerialPort::Data8);
-        port.setParity(QSerialPort::NoParity);
-        port.setStopBits(QSerialPort::OneStop);
-        port.setFlowControl(QSerialPort::NoFlowControl);
-        if (!port.open(QIODevice::ReadWrite)) {
-            throw serialError("AKIP-1160/6 COM open failed", port.errorString());
+        QElapsedTimer exchangeClock;
+        exchangeClock.start();
+        std::unique_ptr<QSerialPort> temporary;
+        try {
+            if (!keepSession_ || !port_ || !port_->isOpen()) {
+                auto opened = std::make_unique<QSerialPort>(QString::fromStdString(config_.portName));
+                opened->setBaudRate(config_.baudRate);
+                opened->setDataBits(QSerialPort::Data8);
+                opened->setParity(QSerialPort::NoParity);
+                opened->setStopBits(QSerialPort::OneStop);
+                opened->setFlowControl(QSerialPort::NoFlowControl);
+                if (!opened->open(QIODevice::ReadWrite))
+                    throw serialError("AKIP-1160/6 COM open failed", opened->errorString());
+                // Сохраняем обязательную паузу CH340 при реальном открытии.
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                if (!opened->clear(QSerialPort::AllDirections))
+                    throw serialError("AKIP-1160/6 COM clear failed", opened->errorString());
+                if (keepSession_) port_ = std::move(opened);
+                else temporary = std::move(opened);
+            }
+            auto& port = keepSession_ ? *port_ : *temporary;
+            if (keepSession_ && !port.clear(QSerialPort::Input))
+                throw serialError("AKIP-1160/6 COM input clear failed", port.errorString());
+            QByteArray wire = QByteArray::fromStdString(command);
+            if (!wire.endsWith('\n')) wire.append('\n');
+            if (port.write(wire) != wire.size())
+                throw serialError("AKIP-1160/6 COM write failed", port.errorString());
+            QElapsedTimer writeClock;
+            writeClock.start();
+            while (port.bytesToWrite() > 0) {
+                const auto remaining = static_cast<int>(config_.timeoutMilliseconds)
+                    - static_cast<int>(writeClock.elapsed());
+                if (remaining <= 0 || !port.waitForBytesWritten(remaining))
+                    throw serialError("AKIP-1160/6 COM write timeout", port.errorString());
+            }
+            if (!expectReply) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                return {};
+            }
+            QElapsedTimer timer;
+            timer.start();
+            QByteArray reply = port.readAll();
+            while (!reply.contains('\n')) {
+                const int remaining = static_cast<int>(config_.timeoutMilliseconds)
+                    - static_cast<int>(timer.elapsed());
+                if (remaining <= 0 || !port.waitForReadyRead(remaining)) break;
+                reply += port.readAll();
+            }
+            const auto newline = reply.indexOf('\n');
+            if (newline < 0)
+                throw std::runtime_error("AKIP-1160/6 incomplete or missing SCPI reply");
+            if (!reply.mid(newline + 1).trimmed().isEmpty())
+                throw std::runtime_error("AKIP-1160/6 unexpected additional SCPI reply");
+            reply.truncate(newline);
+            if (reply.trimmed().isEmpty())
+                throw std::runtime_error("AKIP-1160/6 empty SCPI reply");
+            return reply.trimmed().toStdString();
+        } catch (const std::exception& error) {
+            // После нарушения обмена не переиспользуем открытый порт.
+            port_.reset();
+            throw std::runtime_error("АКИП: " + command + " (" +
+                std::to_string(exchangeClock.elapsed()) + " мс): " + error.what());
         }
-
-        // Подтверждено старым драйвером стенда: CH340 нужен короткий интервал
-        // после открытия порта перед первым байтом.
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        port.clear(QSerialPort::AllDirections);
-
-        QByteArray wire = QByteArray::fromStdString(command);
-        if (!wire.endsWith('\n')) wire.append('\n');
-        if (port.write(wire) != wire.size()) {
-            throw serialError("AKIP-1160/6 COM write failed", port.errorString());
-        }
-        if (port.bytesToWrite() > 0
-            && !port.waitForBytesWritten(static_cast<int>(config_.timeoutMilliseconds))) {
-            throw serialError("AKIP-1160/6 COM write timeout", port.errorString());
-        }
-
-        if (!expectReply) {
-            // Прибор применяет команду не мгновенно; немедленное закрытие CH340
-            // перед последующим query ранее приводило к потере ответа.
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            return {};
-        }
-
-        QElapsedTimer timer;
-        timer.start();
-        QByteArray reply;
-        while (!reply.contains('\n')) {
-            const int remaining = static_cast<int>(config_.timeoutMilliseconds)
-                - static_cast<int>(timer.elapsed());
-            if (remaining <= 0 || !port.waitForReadyRead(remaining)) break;
-            reply += port.readAll();
-        }
-        if (reply.isEmpty()) {
-            throw std::runtime_error("AKIP-1160/6 did not answer on " + config_.portName);
-        }
-        const auto newline = reply.indexOf('\n');
-        if (newline >= 0) reply.truncate(newline);
-        return reply.trimmed().toStdString();
     }
 
     double number(const std::string& command, const char* valueName) const
     {
         std::string lastFailure;
-        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        const unsigned attempts = keepSession_ ? 1u : 3u;
+        for (unsigned attempt = 0; attempt < attempts; ++attempt) {
             try {
                 const std::string reply = exchange(command, true);
                 std::size_t parsed = 0;
@@ -110,7 +128,8 @@ public:
                 return value;
             } catch (const std::exception& error) {
                 lastFailure = error.what();
-                if (attempt < 2)
+                port_.reset();
+                if (attempt + 1 < attempts)
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
         }
@@ -141,10 +160,12 @@ public:
 
 private:
     AkipConfig config_;
+    bool keepSession_;
+    mutable std::unique_ptr<QSerialPort> port_;
 };
 
-Akip1160::Akip1160(AkipConfig config)
-    : config_(std::move(config)), serial_(std::make_unique<Serial>(config_))
+Akip1160::Akip1160(AkipConfig config, bool keepSession)
+    : config_(std::move(config)), serial_(std::make_unique<Serial>(config_, keepSession))
 {
     if (config_.portName.empty()) throw std::invalid_argument("AKIP-1160/6 COM port is empty");
     if (config_.baudRate <= 0) throw std::invalid_argument("AKIP-1160/6 baud rate is invalid");

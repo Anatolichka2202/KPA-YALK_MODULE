@@ -59,12 +59,20 @@ bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
         throw std::invalid_argument("Invalid voltage stabilization parameters");
     using Clock = std::chrono::steady_clock;
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
-    unsigned stable = 0;
+    unsigned stable = 0, completed = 0;
+    bool lastInWindow = false;
     while (!cancelled.load()) {
         if (Clock::now() >= deadline) break;
         const bool inWindow = sampleInWindow();
+        ++completed;
+        lastInWindow = inWindow;
         if (cancelled.load()) return false;
-        if (Clock::now() >= deadline) break;
+        if (Clock::now() >= deadline) {
+            if (inWindow)
+                throw std::runtime_error("АКИП: ответ в допустимом окне, но превышено время обмена; подтверждений "
+                    + std::to_string(stable) + "/" + std::to_string(consecutiveSamples));
+            break;
+        }
         stable = inWindow ? stable + 1 : 0;
         if (stable >= consecutiveSamples) return true;
         const auto next = std::min(deadline, Clock::now() + std::chrono::milliseconds(pollMs));
@@ -72,7 +80,10 @@ bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
             std::this_thread::sleep_until(std::min(next, Clock::now() + std::chrono::milliseconds(20)));
     }
     if (cancelled.load()) return false;
-    throw std::runtime_error("АКИП: напряжение не стабилизировалось за заданное время");
+    throw std::runtime_error(std::string(lastInWindow ? "АКИП: не успели получить требуемые подтверждения" :
+        "АКИП: воздействие вне допустимого окна") + "; подтверждений "
+        + std::to_string(stable) + "/" + std::to_string(consecutiveSamples)
+        + ", опросов " + std::to_string(completed));
 }
 
 std::vector<uint8_t> counterBytes(unsigned& next, unsigned count)
@@ -213,6 +224,14 @@ void CounterCheck::consume(const std::vector<uint16_t>& words, int group, int cy
     }
 }
 
+double FrameCheck::stimulusWindow(double target) const noexcept
+{
+    if (scale && target > scale->minVolts && target < scale->maxVolts && interiorTargetWindowVolts > 0)
+        return std::max(targetWindowVolts, std::min(interiorTargetWindowVolts,
+            std::min(target - scale->minVolts, scale->maxVolts - target)));
+    return targetWindowVolts;
+}
+
 std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
 {
     const auto root = YAML::Load(yaml);
@@ -266,8 +285,11 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
         if (node["point_targets_v"]) {
             check.pointTargets = node["point_targets_v"].as<std::vector<double>>();
             check.targetWindowVolts = node["point_target_window_v"].as<double>(0.5);
+            check.interiorTargetWindowVolts = node["point_interior_window_v"].as<double>(0.0);
             if (!check.scale || check.pointTargets.size() < 2 || !std::isfinite(check.targetWindowVolts)
                 || check.targetWindowVolts <= 0.0 || check.targetWindowVolts > 2.0
+                || !std::isfinite(check.interiorTargetWindowVolts)
+                || check.interiorTargetWindowVolts < 0.0 || check.interiorTargetWindowVolts > 2.0
                 || std::any_of(check.pointTargets.begin(), check.pointTargets.end(), [&check](double value) {
                     return !std::isfinite(value) || value < check.scale->minVolts || value > check.scale->maxVolts;
                 }))

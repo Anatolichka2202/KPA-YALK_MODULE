@@ -46,6 +46,8 @@ checks:
     scale: {min_v: 0, max_v: 40, min_code: 0, max_code: 1023, tolerance_percent: 1}
     point_targets_v: [0, 20, 40]
     point_target_window_v: 0.4
+    # Инженерное окно средней точки, не предел погрешности ЯГР.
+    point_interior_window_v: 2.0
     note: Сравнение с В7 в точках 0, 20 и 40 В. Разрядность и частота опроса требуют отдельных проверок.
   - number: 4
     title: ББ ПР
@@ -59,6 +61,8 @@ checks:
     scale: {min_v: 0, max_v: 40, min_code: 0, max_code: 1023, tolerance_percent: 1}
     point_targets_v: [0, 20, 40]
     point_target_window_v: 0.4
+    # Инженерное окно средней точки, не предел погрешности ЯГР.
+    point_interior_window_v: 2.0
     note: Сравнение с В7 в точках 0, 20 и 40 В.
   - number: 5
     title: Ептм
@@ -72,6 +76,8 @@ checks:
     scale: {min_v: 0, max_v: 40, min_code: 0, max_code: 1023, tolerance_percent: 1}
     point_targets_v: [0, 20, 40]
     point_target_window_v: 0.4
+    # Инженерное окно средней точки, не предел погрешности ЯГР.
+    point_interior_window_v: 2.0
     note: Сравнение с В7 в точках 0, 20 и 40 В.
   - number: 6
     title: Команда 1

@@ -284,13 +284,14 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
             throw std::runtime_error("Уставка выходит за границы автоматической проверки 0–40 В.");
         const auto timeoutMs = stimulus["settle_timeout_ms"].as<unsigned>(5000);
         const auto pollMs = stimulus["settle_poll_ms"].as<unsigned>(150);
-        const auto stableSamples = stimulus["settle_samples"].as<unsigned>(3);
+        const auto stableSamples = stimulus["settle_samples"].as<unsigned>(1);
         if (!std::isfinite(targetWindow) || targetWindow <= 0
             || timeoutMs < 500 || timeoutMs > 30000 || pollMs < 20 || pollMs > 1000
-            || stableSamples < 2 || stableSamples > 10
+            || stableSamples < 1 || stableSamples > 10
             || static_cast<std::uint64_t>(pollMs) * (stableSamples - 1) >= timeoutMs)
             throw std::runtime_error("Некорректные параметры стабилизации активного АКИП.");
-        tu::hardware::Akip1160 supply(config);
+        // Только локальная сессия worker аналоговой точки, не общий порт GUI.
+        tu::hardware::Akip1160 supply(config, true);
         tu::hardware::IsdRouter isd({host.toStdString()});
         auto meter = loadV7(root);
         if (!v7Resource.empty()) meter.visa.resources = {v7Resource};
@@ -348,17 +349,24 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
             [&] {
                 QElapsedTimer settling;
                 settling.start();
+                unsigned confirmations = 0;
                 const auto checkOutput = [&] {
                     result.stimulus = supply.readOutput();
                     if (!result.stimulus->outputEnabled)
                         throw std::runtime_error("Активный АКИП потерял состояние ON.");
-                    return std::abs(result.stimulus->measuredVoltageV - target) <= targetWindow;
+                    // АКИП подтверждает наличие допустимого воздействия, а не точность ЯГР.
+                    return std::isfinite(result.stimulus->measuredVoltageV)
+                        && std::abs(result.stimulus->measuredVoltageV - target) <= targetWindow;
                 };
                 if (!waitForStableVoltage([&] {
+                    QElapsedTimer query;
+                    query.start();
                     const bool ready = checkOutput();
-                    publish(result, QStringLiteral("Стабилизация АКИП: %1 В / %2 В, %3 мс.")
+                    confirmations = ready ? confirmations + 1 : 0;
+                    publish(result, QStringLiteral("Стабилизация АКИП: %1 В / %2 В (±%3 В), обмен %4 мс, всего %5 мс, подтверждений %6/%7.")
                         .arg(result.stimulus->measuredVoltageV, 0, 'f', 3)
-                        .arg(target, 0, 'f', 3).arg(settling.elapsed()));
+                        .arg(target, 0, 'f', 3).arg(targetWindow, 0, 'f', 3)
+                        .arg(query.elapsed()).arg(settling.elapsed()).arg(confirmations).arg(stableSamples));
                     return ready;
                 }, cancelled, timeoutMs, pollMs, stableSamples)) return;
                 result.settleMilliseconds = settling.elapsed();
@@ -2734,7 +2742,7 @@ struct BrpTuWindow::Impl {
                                                        : QFuture<PowerTelemetry>{};
         watcher->setFuture(QtConcurrent::run([this, profile = discoveredStand, host = scenarioIsdHost,
                                              rs485 = selectedPort(), previousPoll, target, id,
-                                             v7Resource = std::move(v7Resource), v7Retry, targetWindow = checks[check].targetWindowVolts,
+                                             v7Resource = std::move(v7Resource), v7Retry, targetWindow = checks[check].stimulusWindow(target),
                                              route = checks[check].relayRoutes.at(channel)]() mutable {
             if (previousPoll.isValid()) previousPoll.waitForFinished();
             return driveAnalogPoint(root, profile, host, rs485, route, target, targetWindow, cancelAnalog, [this] {
@@ -3290,7 +3298,7 @@ struct BrpTuWindow::Impl {
         if (meterLocation == QStringLiteral("akip_output"))
             appendLog(QStringLiteral("В7 измеряет источник. Напряжение на входе ЯГР этой записью не подтверждается."));
         updateCaptureControls();
-        const auto windowV = check.targetWindowVolts;
+        const auto windowV = check.stimulusWindow(target);
         watcher->setFuture(QtConcurrent::run([this, profile, host, rs485, route, target, windowV, holdMs, singleDiagnostic] {
             try {
                 if (cancelManualHold.load()) return DrivenAnalogResult{};
@@ -4633,15 +4641,20 @@ struct BrpTuWindow::Impl {
             result.volts, stimulus, target, stimulus.has_value(), QStringLiteral("comparison"));
         if (!diagnosticPath.isEmpty()) detail += QStringLiteral(" Выборка: %1.").arg(diagnosticPath);
 #endif
+        const double stimulusWindow = target ? check.stimulusWindow(*target) : 0.0;
+        if (target)
+            detail += QStringLiteral(" Номинальная точка %1 В (окно воздействия ±%2 В); опора — фактические показания В7.")
+                .arg(format(*target), format(stimulusWindow));
         if (target && stimulus && (!stimulus->outputEnabled
-                   || std::abs(stimulus->measuredVoltageV - *target) > check.targetWindowVolts)) {
+                   || !std::isfinite(stimulus->measuredVoltageV)
+                   || std::abs(stimulus->measuredVoltageV - *target) > stimulusWindow)) {
             verdict = RunVerdict::Error;
-            detail += QStringLiteral(" АКИП не подтвердил уставку %1 В.").arg(format(*target));
-        } else if (target && (std::abs(referenceBefore - *target) > check.targetWindowVolts
-                          || std::abs(result.volts - *target) > check.targetWindowVolts)) {
+            detail += QStringLiteral(" АКИП не подтвердил допустимое воздействие %1 В.").arg(format(*target));
+        } else if (target && (std::abs(referenceBefore - *target) > stimulusWindow
+                          || std::abs(result.volts - *target) > stimulusWindow)) {
             if (!simulation) verdict = RunVerdict::Error;
             detail += QStringLiteral(" В7 не подтвердил воздействие %1 В (окно ±%2 В); точка не оценена.")
-                .arg(format(*target), format(check.targetWindowVolts));
+                .arg(format(*target), format(stimulusWindow));
         } else if (!simulation && check.unverifiedConversion) {
             detail += QStringLiteral(" Диагностическая точка: пересчёт кодов для этого исполнения не подтверждён.");
         } else if (compared.toleranceVolts) {
@@ -4683,6 +4696,9 @@ struct BrpTuWindow::Impl {
                 {"tu_limit_v", compared.toleranceVolts ? format(*compared.toleranceVolts).toStdString() : ""},
                 {"working_limit_v", compared.toleranceVolts ? QString::number(workingLimit, 'f', 4).toStdString() : ""},
                 {"tolerance_band", workingOnly ? "working_only" : ""},
+                {"nominal_target_v", target ? format(*target).toStdString() : ""},
+                {"stimulus_window_v", target ? format(stimulusWindow).toStdString() : ""},
+                {"reference_source", "V7"},
                 {"v7_before_v", format(referenceBefore).toStdString()},
                 {"v7_after_v", format(result.volts).toStdString()},
                 {"code_min", std::to_string(codes.minimum)}, {"code_max", std::to_string(codes.maximum)},

@@ -42,6 +42,14 @@ void testVoltageStabilization()
         waitForStableVoltage([] { return false; }, cancelled, 15, 1, 3);
     } catch (const std::runtime_error&) { timedOut = true; }
     require(timedOut, "unreachable voltage did not time out");
+    unsigned polls = 0;
+    require(waitForStableVoltage([&] { ++polls; return true; }, cancelled, 1000, 1, 1)
+        && polls == 1, "one confirmed source reading must allow measurement");
+    bool late = false;
+    try {
+        waitForStableVoltage([] { std::this_thread::sleep_for(30ms); return true; }, cancelled, 5, 1, 1);
+    } catch (const std::runtime_error& e) { late = std::string(e.what()).find("время обмена") != std::string::npos; }
+    require(late, "late valid response was confused with unstable voltage");
     require(!waitForStableVoltage([&] { cancelled.store(true); return true; },
         cancelled, 1000, 1, 3), "cancelled stabilization accepted");
     cancelled.store(false);
@@ -275,6 +283,13 @@ int main(int argc, char** argv)
         for (const int row : {3, 4, 5})
             require(byNumber(row).pointTargets == std::vector<double>{0.0, 20.0, 40.0},
                     "0 to 40 V channels must measure both endpoints and midpoint");
+        for (const int row : {3, 4, 5}) {
+            const auto& check = byNumber(row);
+            require(check.stimulusWindow(20.0) == 2.0 && check.stimulusWindow(0.0) == 0.4
+                && check.stimulusWindow(40.0) == 0.4, "interior and endpoint windows must remain distinct");
+            require(std::abs(compareVoltage(*check.scale, codes, 19.995, 19.995).maximumErrorVolts
+                - std::abs(check.scale->volts(512) - 19.995)) < 1e-9, "nominal setpoint substituted for V7");
+        }
         const auto requireRelayRoute = [&](int row, std::size_t channel, unsigned connector,
                                            unsigned signal, unsigned returnRelay,
                                            unsigned sourceBus = 0, unsigned targetBus = 0) {

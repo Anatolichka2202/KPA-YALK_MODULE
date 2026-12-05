@@ -133,7 +133,9 @@ struct FrameCheck {
     std::string voltagePointRequirement;
     std::vector<double> pointTargets; // Точки перебора, заданные в профиле.
     std::vector<double> hardwarePointTargets; // Подмножество точек, доступных на стенде.
-    double targetWindowVolts = 0.5; // Окно подтверждения уставки. Допуск ТУ задан отдельно.
+    double targetWindowVolts = 0.5; // Окно крайних точек. Допуск ТУ задан отдельно.
+    double interiorTargetWindowVolts = 0.0; // 0: использовать обычное окно.
+    double stimulusWindow(double target) const noexcept;
 };
 
 std::vector<FrameCheck> loadFrameChecks(const std::string& yaml);
