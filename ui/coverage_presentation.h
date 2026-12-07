@@ -12,7 +12,7 @@ inline QString coverageMessage(bool fresh, bool windowHealthy, bool hasData, boo
     if (!fresh) reasons.append(QStringLiteral("Не подтверждена свежесть потока M16"));
     if (!windowHealthy) reasons.append(QStringLiteral("Не выполнен критерий окна M16"));
     if (!hasData) reasons.append(individual
-        ? QStringLiteral("Нет данных или только заполнение в одном из окон")
+        ? QStringLiteral("Нет данных в одном из окон")
         : QStringLiteral("Не подтверждено наличие всех адресов"));
     if (reasons.isEmpty()) return individual
         ? QStringLiteral("Данные приняты в обоих окнах")

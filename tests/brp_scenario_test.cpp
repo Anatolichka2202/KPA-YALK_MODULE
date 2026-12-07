@@ -73,7 +73,7 @@ void testCoveragePresentation()
         "combined coverage reasons were lost");
     require(coverageMessage(true, true, true, true) == QStringLiteral("Данные приняты в обоих окнах")
         && coverageMessage(false, true, false, true) ==
-        QStringLiteral("Не подтверждена свежесть потока M16; Нет данных или только заполнение в одном из окон"),
+        QStringLiteral("Не подтверждена свежесть потока M16; Нет данных в одном из окон"),
         "per-address coverage presentation lost a reason");
 }
 
@@ -938,7 +938,7 @@ void testScenarioAndReport()
     const auto checkpoint = readText(reports.path() + QStringLiteral("/runs/") + runId + QStringLiteral(".json"));
     require(checkpoint.contains(QStringLiteral("\"forcedOk\": true"))
         && checkpoint.contains(QStringLiteral("\"first_cycle_samples\""))
-        && checkpoint.contains(QStringLiteral("\"second_cycle_fill\""))
+        && checkpoint.contains(QStringLiteral("\"second_cycle_samples\""))
         && checkpoint.contains(QStringLiteral("\"attempt_1\"")) == false
         && checkpoint.contains(QStringLiteral(".attempt_1"))
         && checkpoint.contains(QStringLiteral(".attempt_2"))

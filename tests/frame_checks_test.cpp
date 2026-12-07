@@ -234,11 +234,11 @@ int main(int argc, char** argv)
         std::array<CodeRange, 2> observations{};
         for (auto& window : observations) window.consume(groupWordsAt(0), checks.front(), 0);
         require(presentInBothWindows(observations), "constant signal in fresh groups was rejected");
-        observations[0].fillCount = observations[0].count - 1;
-        observations[1].fillCount = observations[1].count - 1;
-        require(presentInBothWindows(observations), "presence must allow one valid word in each window");
-        observations[1].fillCount = observations[1].count;
-        require(!presentInBothWindows(observations), "stale first window masked fill in the second");
+        observations[1] = CodeRange{};
+        require(!presentInBothWindows(observations), "first window masked missing data in the second");
+        observations[1].consume(groupWordsAt(0), checks.front(), 0);
+        observations[0] = CodeRange{};
+        require(!presentInBothWindows(observations), "second window masked missing data in the first");
         require(shouldObserveCounter(false, true, true)
                 && !shouldObserveCounter(false, true, false)
                 && !shouldObserveCounter(true, false, false),
@@ -338,9 +338,11 @@ int main(int argc, char** argv)
             "partial window was used in evaluation");
         rawWindow.raw.push_back(rawWindow.raw.front());
         ++rawWindow.count;
-        ++rawWindow.fillCount;
+        require(compareVoltage(scale, rawWindow, baseline, baseline).averagedVolts.size() == 32,
+            "restoring a complete window did not restore the averages");
+        rawWindow.raw.pop_back();
         require(!compareVoltage(scale, rawWindow, baseline, baseline).maximumAveragedErrorVolts,
-            "fill data were silently used in evaluation");
+            "inconsistent raw sample count was used in evaluation");
         require(byNumber(1).scale->minVolts == 0.0 && byNumber(1).scale->maxVolts == 3.3
                 && byNumber(1).scale->tolerancePercent
                 && byNumber(1).pointTargets == std::vector<double>{0.0, 3.3}
@@ -395,7 +397,7 @@ int main(int argc, char** argv)
             CodeRange state;
             state.collectRaw = true;
             state.consume(serviceWords, byNumber(row), 0, 3, 2, 140);
-            require(state.count == expected.size() && state.raw.size() == expected.size() && !state.fillCount,
+            require(state.count == expected.size() && state.raw.size() == expected.size(),
                 "service contact did not retain four M16 samples");
             for (std::size_t i = 0; i < expected.size(); ++i) {
                 const auto& sample = state.raw[i];
@@ -410,9 +412,12 @@ int main(int argc, char** argv)
         CodeRange command;
         command.consume(discrete, byNumber(6), 0);
         require(command.matches(1, 1), "wrong Command 1 bit");
-        CodeRange fill;
-        fill.consume(std::vector<uint16_t>(groupWords, 0x2AA), byNumber(2), 0);
-        require(fill.count && fill.count == fill.fillCount, "missing FPGA fill detection");
+        CodeRange ordinary;
+        ordinary.collectRaw = true;
+        ordinary.consume(std::vector<uint16_t>(groupWords, 0x2AA), byNumber(2), 0);
+        require(ordinary.count && ordinary.raw.size() == ordinary.count
+                && ordinary.matches(1, 1) && !ordinary.matches(0, 0),
+                "ordinary payload did not follow the addressed bit and range");
 
         YasmCheck absent({0x01, 0x02, 0x03});
         absent.consume(groupWordsAt(0), 1, 1);
@@ -493,45 +498,53 @@ int main(int argc, char** argv)
         const auto& eptmCheck = byNumber(5);
         const auto eptmLayout = eptmCheck.layouts.at(0);
         // Меняем только слова Ептм, сохраняя физическое кодирование и маркеры групп.
-        auto fillSource = miltech::integration::createOrbitaSampleSimulator([eptmLayout](std::size_t word) {
+        auto valueSource = miltech::integration::createOrbitaSampleSimulator([eptmLayout](std::size_t word) {
             const auto offset = word % groupWords;
             if (offset >= eptmLayout.firstWord && (offset - eptmLayout.firstWord) % eptmLayout.stride == 0)
                 return uint16_t{0x2AA};
             return simulatedWord(word);
         });
-        require(fillSource->open(), "could not open M16 fill simulator");
-        orbita::Orbita fillDecoder;
-        CodeRange fillCapture;
-        fillCapture.collectRaw = true;
+        require(valueSource->open(), "could not open M16 value simulator");
+        orbita::Orbita valueDecoder;
+        CodeRange valueCapture;
+        valueCapture.collectRaw = true;
         CodeRange adjacentCapture;
-        std::atomic_uint fillGroups{0};
-        bool contiguousFillGroups = true;
+        std::atomic_uint valueGroups{0};
+        bool contiguousValueGroups = true;
         int previousOrdinal = -1;
-        fillDecoder.setGroupCallback([&](const auto& words, int group, int cycle) {
-            if (fillGroups == 128) return;
+        valueDecoder.setGroupCallback([&](const auto& words, int group, int cycle) {
+            if (valueGroups == 128) return;
             const int ordinal = (cycle - 1) * 32 + group - 1;
             if (previousOrdinal >= 0 && ordinal != (previousOrdinal + 1) % 128)
-                contiguousFillGroups = false;
+                contiguousValueGroups = false;
             previousOrdinal = ordinal;
-            fillCapture.consume(words, eptmCheck, 0, group, cycle);
+            valueCapture.consume(words, eptmCheck, 0, group, cycle);
             adjacentCapture.consume(words, byNumber(3), 0);
-            ++fillGroups;
+            ++valueGroups;
         });
-        miltech::integration::OrbitaSampleBridge fillBridge(*fillSource, fillDecoder);
-        if (!fillBridge.start()) throw std::runtime_error(fillBridge.lastError());
-        const auto fillDeadline = std::chrono::steady_clock::now() + 8s;
-        while (fillGroups < 128 && fillBridge.lastError().empty() && std::chrono::steady_clock::now() < fillDeadline)
+        miltech::integration::OrbitaSampleBridge valueBridge(*valueSource, valueDecoder);
+        if (!valueBridge.start()) throw std::runtime_error(valueBridge.lastError());
+        const auto valueDeadline = std::chrono::steady_clock::now() + 8s;
+        while (valueGroups < 128 && valueBridge.lastError().empty() && std::chrono::steady_clock::now() < valueDeadline)
             std::this_thread::sleep_for(10ms);
-        fillBridge.stop();
-        require(fillBridge.lastError().empty() && fillGroups == 128 && contiguousFillGroups,
-                "the synthetic fill must travel in a healthy, contiguous M16 stream");
-        require(fillCapture.count == 512 && fillCapture.raw.size() == 512 && fillCapture.fillCount == 512
-                && fillCapture.minimum == 341 && fillCapture.maximum == 341,
-                "rejected Eptm signature was not reproduced in the decoder and collector");
-        require(adjacentCapture.count && adjacentCapture.matches(512, 512) && !adjacentCapture.fillCount,
-                "a different channel was affected by synthetic Eptm fill");
-        require(eptmCheck.scale && averageVoltageWindows(*eptmCheck.scale, fillCapture).empty(),
-                "fill must not contribute to any of the average-16 windows");
+        valueBridge.stop();
+        require(valueBridge.lastError().empty() && valueGroups == 128 && contiguousValueGroups,
+                "the synthetic value must travel in a healthy, contiguous M16 stream");
+        require(valueCapture.count == 512 && valueCapture.raw.size() == 512
+                && valueCapture.matches(341, 341) && !valueCapture.matches(512, 512),
+                "Eptm code was not retained in the decoder and collector");
+        require(adjacentCapture.count && adjacentCapture.matches(512, 512),
+                "a different channel was affected by the synthetic Eptm value");
+        const auto eptmStatistics = valueCapture.statistics();
+        require(eptmStatistics && eptmStatistics->mean == 341 && eptmStatistics->median == 341
+                && eptmStatistics->standardDeviation == 0,
+                "ordinary Eptm samples were lost from statistics");
+        require(eptmCheck.scale.has_value(), "missing Eptm voltage scale");
+        const auto eptmAverages = averageVoltageWindows(*eptmCheck.scale, valueCapture);
+        require(eptmAverages.size() == voltageCaptureSamples / voltageAverageSamples
+                && std::all_of(eptmAverages.begin(), eptmAverages.end(), [&](double value) {
+                    return std::abs(value - eptmCheck.scale->volts(341)) < 1e-9;
+                }), "ordinary Eptm samples were lost from average-16 windows");
 
         auto invertedSource = miltech::integration::createOrbitaSampleSimulator(simulatedWord);
         require(invertedSource->open(), "could not open inverted M16 simulator");
