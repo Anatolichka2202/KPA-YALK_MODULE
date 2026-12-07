@@ -277,16 +277,13 @@ QString saveServiceContactDiagnostic(const ServiceContactTrace& trace, const Cod
     }
 
     // ЯФК сдвигает байт сигналов на три разряда. P07 и P08 принадлежат одному слову M16.
-    out << "index,group,cycle,word_index,group_elapsed_ns,payload,p07,p08,fill\n";
+    out << "index,group,cycle,word_index,group_elapsed_ns,payload,p07,p08\n";
     const auto& samples = codes.raw.empty() ? trace.partialRaw : codes.raw;
     std::size_t index = 0;
     for (const auto& raw : samples) {
-        const bool fill = raw.payload == 0x2AA;
         out << index++ << ',' << raw.group << ',' << raw.cycle << ',' << raw.wordIndex << ','
             << static_cast<qlonglong>(raw.elapsedNanoseconds) << ',' << raw.payload << ',';
-        if (fill) out << ',';
-        else out << ((raw.payload >> 4) & 1u) << ',' << ((raw.payload >> 3) & 1u);
-        out << ',' << (fill ? 1 : 0) << '\n';
+        out << ((raw.payload >> 4) & 1u) << ',' << ((raw.payload >> 3) & 1u) << '\n';
     }
     out.flush();
     if (out.status() != QTextStream::Ok || !file.commit())
@@ -656,7 +653,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                     captureM16();
                     if (cancelled.load()) return;
                     if (result.before) measureAfterCapture("после диагностического захвата M16");
-                    if (!result.codes.count || result.codes.fillCount)
+                    if (!result.codes.count)
                         throw std::runtime_error("Нет целостной выборки M16 при удержании.");
                     if (!meterError.isEmpty())
                         throw std::runtime_error(QStringLiteral("В7 не ответил: %1").arg(meterError).toStdString());
@@ -3137,7 +3134,7 @@ struct BrpTuWindow::Impl {
                     return;
                 }
                 if (!result.error.isEmpty() || !result.cleanupConfirmed
-                    || !result.before || !result.after || !result.codes.count || result.codes.fillCount) {
+                    || !result.before || !result.after || !result.codes.count) {
                     finishPoint(pointName() + QStringLiteral(" %1: измерение не завершено. %2").arg(signalName, result.error)
                         + receivedVoltages(result), RunVerdict::Error);
                     return;
@@ -3241,7 +3238,7 @@ struct BrpTuWindow::Impl {
                 endSession(stopRequest->message, stopRequest->verdict, stopRequest->stageAlreadyRecorded);
                 return;
             }
-            if (!result.error.isEmpty() || !result.cleanupConfirmed || !result.codes.count || result.codes.fillCount) {
+            if (!result.error.isEmpty() || !result.cleanupConfirmed || !result.codes.count) {
                 finishPoint(pointName() + QStringLiteral(" Сухой контакт: выборка не оценена. %1").arg(result.error), RunVerdict::Error);
                 return;
             }
@@ -3342,7 +3339,6 @@ struct BrpTuWindow::Impl {
         data["point_id"] = std::to_string(pointId);
         data["attempt"] = std::to_string(step.children.size() + 1);
         data["m16_samples"] = std::to_string(result.codes.count);
-        data["m16_fill_count"] = std::to_string(result.codes.fillCount);
         if (!diagnosticPath.isEmpty()) data["diagnostic_csv"] = diagnosticPath.toStdString();
         data["isd_connector"] = "X" + std::to_string(route.connector);
         data["isd_type2_signal"] = std::to_string(route.signalRelay);
@@ -3401,7 +3397,7 @@ struct BrpTuWindow::Impl {
 #if BRP_ENABLE_MANUAL_TESTS
             // Сохраняем исходную выборку до выхода из обработчика ошибки или повтора В7.
             if (!result.codes.raw.empty() && (stopRequest || result.cleanupPending
-                || !result.error.isEmpty() || !result.before || !result.after || result.codes.fillCount)) {
+                || !result.error.isEmpty() || !result.before || !result.after)) {
                 diagnosticPath = saveAnalogDiagnostic(result.codes, checks[check], channel,
                     result.before, result.after, result.stimulus, target, result.cleanupConfirmed,
                     QStringLiteral("rejected_capture"), route, {}, &result);
@@ -3448,7 +3444,7 @@ struct BrpTuWindow::Impl {
                 QString detail = pointName() + QStringLiteral(" Ошибка стенда. %1").arg(result.error);
                 if (result.stimulus) detail += stimulusDetail(*result.stimulus);
                 finishPoint(detail + receivedVoltages(result), RunVerdict::Error);
-            } else if (!result.before || !result.after || !result.codes.count || result.codes.fillCount) {
+            } else if (!result.before || !result.after || !result.codes.count) {
                 QString freshness;
                 {
                     std::lock_guard<std::mutex> lock(dataMutex);
@@ -3524,7 +3520,7 @@ struct BrpTuWindow::Impl {
         if (!sample.before) return;
         automaticMeasurementShown = true;
         QString difference;
-        if (sample.after && sample.codes.count && !sample.codes.fillCount) {
+        if (sample.after && sample.codes.count) {
             const auto compared = compareVoltage(*checks.at(activeCheck).scale, sample.codes,
                 *sample.before, *sample.after);
             difference = voltageText(compared.maximumAveragedErrorVolts);
@@ -3710,8 +3706,8 @@ struct BrpTuWindow::Impl {
             QString summary = channel->currentText() + (batteryConnected
                 ? QStringLiteral(" · батарея 23 В (номинал)") : QStringLiteral(" · фон"));
             const auto stats = sample.statistics();
-            if (!stats || sample.fillCount) {
-                results->appendPlainText(summary + QStringLiteral(" · нет полного окна M16 без пропусков или заполнения."));
+            if (!stats) {
+                results->appendPlainText(summary + QStringLiteral(" · нет полного окна M16."));
             } else {
                 summary += QStringLiteral(" · %1 отсч. · мин.–макс. %2–%3 · среднее %4 · СКО %5 · размах %6 код.")
                     .arg(sample.count).arg(sample.minimum).arg(sample.maximum).arg(stats->mean, 0, 'f', 2)
@@ -3922,7 +3918,7 @@ struct BrpTuWindow::Impl {
                 cleanupConfirmed = true;
                 std::this_thread::sleep_for(settle);
                 windows[0] = sample(traces[0]);
-                if (!cancelAnalog.load() && windows[0].count && !windows[0].fillCount) {
+                if (!cancelAnalog.load() && windows[0].count) {
                     rememberDryOff(host, route.relay);
                     cleanupConfirmed = false;
                     std::exception_ptr captureFailure;
@@ -3961,11 +3957,11 @@ struct BrpTuWindow::Impl {
                 }
             }
             const auto describe = [](const CodeRange& sample) {
-                if (!sample.count || sample.fillCount) return QStringLiteral("нет целого M16");
+                if (!sample.count) return QStringLiteral("нет целого M16");
                 return QStringLiteral("%1–%2 (%3 отсч.)").arg(sample.minimum).arg(sample.maximum).arg(sample.count);
             };
             const auto matches = [](const CodeRange& sample, unsigned expected) {
-                return !sample.fillCount && sample.matches(expected, expected);
+                return sample.matches(expected, expected);
             };
             const bool matched = matches(windows[0], 1) && matches(windows[1], 0) && matches(windows[2], 1);
             auto message = QStringLiteral("%1 · M16 %2 → %3 → %4 · %5")
@@ -4013,7 +4009,7 @@ struct BrpTuWindow::Impl {
         {
             std::lock_guard<std::mutex> lock(dataMutex);
             const auto sample = monitorAnalog.constFind(address);
-            if (sample == monitorAnalog.cend() || sample->latestFill
+            if (sample == monitorAnalog.cend()
                 || std::chrono::steady_clock::now() - sample->latestAt > std::chrono::seconds(1)) {
                 appendLog(QStringLiteral("Нет свежих данных выбранного адреса M16."));
                 return;
@@ -4080,7 +4076,7 @@ struct BrpTuWindow::Impl {
             if (manualIsdArm) manualIsdArm->setChecked(false);
             if (result.codes.count) {
                 const auto& check = checks.at(activeCheck);
-                if (result.before && result.after && !result.codes.fillCount)
+                if (result.before && result.after)
                     showVoltageComparison(check, result.codes, *result.before, *result.after,
                         compareVoltage(*check.scale, result.codes, *result.before, *result.after));
                 const auto path = saveAnalogDiagnostic(result.codes, check, activeChannel,
@@ -4100,7 +4096,7 @@ struct BrpTuWindow::Impl {
             if (result.stimulus) measurements.append(QStringLiteral("АКИП %1 В · %2 А")
                 .arg(result.stimulus->measuredVoltageV, 0, 'f', 3).arg(result.stimulus->measuredCurrentA, 0, 'f', 3));
             if (result.before) measurements.append(QStringLiteral("В7 %1 В").arg(*result.before, 0, 'f', 4));
-            if (result.codes.count && !result.codes.fillCount)
+            if (result.codes.count)
                 measurements.append(QStringLiteral("M16 %1–%2 · %3 отсч.")
                     .arg(result.codes.minimum).arg(result.codes.maximum).arg(result.codes.count));
             const auto message = measurements.isEmpty() ? outcome
@@ -4605,7 +4601,6 @@ struct BrpTuWindow::Impl {
                     const auto word = words[slot] & 0x7ff;
                     const double stamp = rawTrendGroupStart + groupPeriod * slot / groupWords;
                     point.latest = (word >> point.shift) & 0x3ff;
-                    point.latestFill = word == 0x2aa;
 #if BRP_ENABLE_MANUAL_TESTS
                     // Read-only numerical observations, independent of acceptance and control.
                     point.observationMin = point.observationCount ? std::min(point.observationMin, point.latest) : point.latest;
@@ -4613,8 +4608,7 @@ struct BrpTuWindow::Impl {
                     point.observationSum += point.latest;
                     ++point.observationCount;
 #endif
-                    raw.emplace_back(stamp, point.latestFill ? missing : point.latest);
-                    if (point.latestFill) continue;
+                    raw.emplace_back(stamp, point.latest);
                     point.minimum = point.count ? std::min(point.minimum, point.latest) : point.latest;
                     point.maximum = point.count ? std::max(point.maximum, point.latest) : point.latest;
                     point.sum += point.latest;
@@ -4635,8 +4629,7 @@ struct BrpTuWindow::Impl {
                         point.observationWindow.reset();
                     point.observationCount = point.observationSum = 0;
 #endif
-                    // Публикуем законченные окна по десять групп. Слово заполнения
-                    // разрывает тренд и не участвует в статистике сигнала.
+                    // Публикуем законченные окна по десять групп.
                     if (point.count)
                         point.statistics = brp::ui::HistoryPlot::BarStatistics{
                             static_cast<double>(point.sum) / point.count,
@@ -4776,15 +4769,14 @@ struct BrpTuWindow::Impl {
                 const auto& range = commonLatest[i];
                 const auto name = QString::fromStdString(check.channelNames.empty() ? check.title : check.channelNames[channel]);
                 QString value = QStringLiteral("—");
-                if (fresh && range.count > range.fillCount) {
-                    value = range.fillCount ? QStringLiteral("есть заполнение")
-                        : range.minimum == range.maximum ? QString::number(range.minimum)
+                if (fresh && range.count) {
+                    value = range.minimum == range.maximum ? QString::number(range.minimum)
                         : QStringLiteral("%1–%2").arg(range.minimum).arg(range.maximum);
-                } else if (fresh && range.count) value = QStringLiteral("заполнение");
+                }
                 QString presence;
                 if (currentStage == 2 && i < coverage.size()) {
                     const auto& windows = coverage[i].samples;
-                    const int present = int(windows[0].count > windows[0].fillCount) + int(windows[1].count > windows[1].fillCount);
+                    const int present = int(windows[0].count > 0) + int(windows[1].count > 0);
                     presence = present == 2
                         ? QStringLiteral(" · <span style='color:#65dba1'>2/2 окон</span>")
                         : QStringLiteral(" · %1/2 окон").arg(present);
@@ -4862,7 +4854,7 @@ struct BrpTuWindow::Impl {
             {
                 std::lock_guard<std::mutex> lock(dataMutex);
                 const auto sample = monitorAnalog.constFind(manualHoldAddress);
-                fresh = sample != monitorAnalog.cend() && !sample->latestFill
+                fresh = sample != monitorAnalog.cend()
                     && std::chrono::steady_clock::now() - sample->latestAt <= std::chrono::seconds(1);
             }
             if (!fresh || !trendChannel || trendChannel->currentData().toString() != manualHoldAddress)
@@ -4940,19 +4932,17 @@ struct BrpTuWindow::Impl {
                 const auto average = averages.constFind(address);
                 const bool averaged = average != averages.cend();
                 // Последний принятый код остаётся виден при паузе, с явной
-                // пометкой возраста. Отсутствие данных и заполнитель различаются.
+                // пометкой возраста.
                 const auto updatedAt = averaged ? average->latestAt : channel.updatedAt;
                 const bool received = updatedAt != std::chrono::steady_clock::time_point{}
                     && (averaged || channel.valid);
                 const auto age = now - updatedAt;
                 const bool fresh = received && age < std::chrono::seconds(2);
                 const double value = averaged ? average->latest : channel.value;
-                const bool fillOnly = received && averaged && average->latestFill;
                 const auto statistics = received && averaged ? average->statistics : std::nullopt;
                 const auto name = activeMonitorNames.value(address);
                 const auto label = name.isEmpty() ? address : QStringLiteral("%1 · %2").arg(name, address);
-                QString measurement = fillOnly ? QStringLiteral("заполнение ЯФК 0x2AA")
-                    : received ? QString::number(value) : QStringLiteral("нет отсчёта");
+                QString measurement = received ? QString::number(value) : QStringLiteral("нет отсчёта");
                 if (received && !fresh)
                     measurement += QStringLiteral(" (устарело, %1 с)")
                         .arg(std::chrono::duration<double>(age).count(), 0, 'f', 1);
@@ -4973,8 +4963,7 @@ struct BrpTuWindow::Impl {
                             .arg(window.minimum).arg(window.maximum);
                     }
                     if (observationMode == 2) {
-                        QString classified = !received ? QStringLiteral("нет отсчёта")
-                            : fillOnly ? QStringLiteral("классифицирован как заполнитель") : QString::number(value);
+                        QString classified = received ? QString::number(value) : QStringLiteral("нет отсчёта");
                         if (received && average->observationWindow) {
                             classified += QStringLiteral(" · n=%1").arg(average->classifiedWindowCount);
                             if (statistics)
@@ -4990,7 +4979,7 @@ struct BrpTuWindow::Impl {
                 if (plotEnabled->isChecked()) {
                     const auto barName = name.isEmpty() ? address : name;
                     bars.append({compact ? QStringLiteral("%1 · %2").arg(channelNumber).arg(barName) : barName,
-                                 value, received && !fillOnly, !fresh, address, statistics});
+                                 value, received, !fresh, address, statistics});
                 }
             }
             QString counterStatus;
@@ -5154,9 +5143,7 @@ struct BrpTuWindow::Impl {
                     m.unit = "отсч.";
                     m.attributes = {
                         {"first_cycle_samples", std::to_string(item.samples[0].count)},
-                        {"first_cycle_fill", std::to_string(item.samples[0].fillCount)},
-                        {"second_cycle_samples", std::to_string(item.samples[1].count)},
-                        {"second_cycle_fill", std::to_string(item.samples[1].fillCount)}
+                        {"second_cycle_samples", std::to_string(item.samples[1].count)}
                     };
                     const bool addressHasData = presentInBothWindows(item.samples);
                     m.verdict = sufficient && addressHasData
@@ -5236,11 +5223,6 @@ struct BrpTuWindow::Impl {
         const auto& check = checks.at(activeCheck);
         if (!complete) {
             finishPoint(pointName() + QStringLiteral(" Полный набор последовательных групп не получен."));
-            return;
-        }
-        // Заполнение нельзя пропускать в оценку экстремумов ЯГР или в проверку бита.
-        if (codes.fillCount) {
-            finishPoint(pointName() + QStringLiteral(" В адресе обнаружено заполнение ЯФК 0x2AA. Точка не оценена."));
             return;
         }
         if (check.scale) {
@@ -5340,7 +5322,6 @@ struct BrpTuWindow::Impl {
                                                    : QStringLiteral("таймаут ожидания первой свежей группы");
             return QStringLiteral("выборка не завершена");
         }
-        if (codes.fillCount) return QStringLiteral("слова заполнения");
         return QStringLiteral("полная выборка; результат измерения отсутствует");
     }
 
@@ -5457,7 +5438,7 @@ struct BrpTuWindow::Impl {
             const auto val = [](const std::optional<double>& value) {
                 return value ? QString::number(*value, 'g', 12) : QString{};
             };
-            const auto compared = check.scale && before && after && !sample.fillCount
+            const auto compared = check.scale && before && after
                 ? std::optional(compareVoltage(*check.scale, sample, *before, *after)) : std::nullopt;
             const auto averages = compared ? compared->averagedVolts
                 : check.scale ? averageVoltageWindows(*check.scale, sample) : std::vector<double>{};
@@ -5470,7 +5451,7 @@ struct BrpTuWindow::Impl {
                 << "\n# run=" << runId << "\n# point=" << step << "\n# point_id=" << pointId
                 << "\n# target_v=" << val(target) << "\n# v7_before_v=" << val(before)
                 << "\n# v7_after_v=" << val(after)
-                << "\n# sample_count=" << sample.count << "\n# fill_count=" << sample.fillCount
+                << "\n# sample_count=" << sample.count
                 << "\n# evaluation_method=" << (useAveragedVoltage() ? "average16" : "instantaneous")
                 << "\n# average_window_samples=" << static_cast<qulonglong>(voltageAverageSamples)
                 << "\n# average_window_count=" << static_cast<qulonglong>(averages.size())
@@ -5496,19 +5477,19 @@ struct BrpTuWindow::Impl {
                 out << "\n# mean=" << stats->mean << "\n# median=" << stats->median
                     << "\n# p95=" << stats->p95 << "\n# p99=" << stats->p99
                     << "\n# stddev_codes=" << stats->standardDeviation;
-            out << "\nindex,group,cycle,word_index,group_elapsed_ns,payload,code,fill,"
+            out << "\nindex,group,cycle,word_index,group_elapsed_ns,payload,code,"
                    "voltage_v,window_index,window_average_v,raw_error_v,window_error_v,raw_out_of_tolerance\n";
             std::size_t index = 0;
             for (const auto& raw : sample.raw) {
                 const auto windowIndex = index / voltageAverageSamples;
-                const auto volts = check.scale && raw.payload != 0x2AA
+                const auto volts = check.scale
                     ? std::optional(check.scale->volts(raw.code)) : std::nullopt;
                 const auto mean = windowIndex < averages.size() ? std::optional(averages[windowIndex]) : std::nullopt;
                 const auto error = compared && volts ? std::optional(voltageError(*volts, *before, *after)) : std::nullopt;
                 const auto meanError = compared && mean ? std::optional(voltageError(*mean, *before, *after)) : std::nullopt;
                 out << static_cast<qulonglong>(index++) << ',' << raw.group << ',' << raw.cycle
                     << ',' << raw.wordIndex << ',' << static_cast<qlonglong>(raw.elapsedNanoseconds)
-                    << ',' << raw.payload << ',' << raw.code << ',' << (raw.payload == 0x2AA ? 1 : 0)
+                    << ',' << raw.payload << ',' << raw.code
                     << ',' << val(volts) << ',';
                 if (mean) out << static_cast<qulonglong>(windowIndex);
                 out << ',' << val(mean) << ',' << val(error) << ',' << val(meanError) << ',';
@@ -5950,7 +5931,6 @@ struct BrpTuWindow::Impl {
         unsigned groups = 0, count = 0, sum = 0;
         unsigned minimum = 0, maximum = 0, latest = 0;
         std::optional<brp::ui::HistoryPlot::BarStatistics> statistics;
-        bool latestFill = false;
         std::chrono::steady_clock::time_point latestAt{};
 #if BRP_ENABLE_MANUAL_TESTS
         unsigned observationCount = 0, observationSum = 0, observationMin = 0, observationMax = 0;

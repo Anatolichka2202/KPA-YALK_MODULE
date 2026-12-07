@@ -183,7 +183,6 @@ struct CodeRange {
     unsigned count = 0;
     unsigned minimum = 0;
     unsigned maximum = 0;
-    unsigned fillCount = 0;
     bool collectRaw = false;
     std::vector<RawAnalogSample> raw;
     void consume(const std::vector<uint16_t>& words, const FrameCheck& check, std::size_t channel,

@@ -189,7 +189,7 @@ void YasmCheck::consume(const std::vector<uint16_t>& words, int group, int cycle
         unsigned code = (words[slot] >> 1) & counterLimit;
         if (!alternate_.empty()) {
             // main_fifo.v ЯСМ: бит 0 отмечает командное слово (также он
-            // установлен в заполнении 0x155), биты 9:2 несут байт данных.
+            // установлен в некоторых словах), биты 9:2 несут байт данных.
             if (code & 1) continue;
             code >>= 2;
         }
@@ -451,7 +451,6 @@ void CodeRange::consume(const std::vector<uint16_t>& words,
     for (std::size_t word = layout.firstWord; word < words.size(); word += layout.stride) {
         const auto payload = words[word] & 0x7FF;
         const auto value = (payload >> check.shifts[channel]) & mask;
-        if (payload == 0x2AA) ++fillCount;
         if (collectRaw)
             raw.push_back({static_cast<uint16_t>(payload), value, static_cast<unsigned>(word),
                 group, cycle, elapsedNanoseconds});
@@ -467,7 +466,6 @@ void CodeRange::merge(const CodeRange& group)
     minimum = count ? std::min(minimum, group.minimum) : group.minimum;
     maximum = count ? std::max(maximum, group.maximum) : group.maximum;
     count += group.count;
-    fillCount += group.fillCount;
     if (collectRaw) raw.insert(raw.end(), group.raw.begin(), group.raw.end());
 }
 
@@ -477,7 +475,7 @@ std::optional<CodeStatistics> CodeRange::statistics() const
     std::vector<unsigned> values;
     values.reserve(raw.size());
     for (const auto& sample : raw)
-        if (sample.payload != 0x2AA) values.push_back(sample.code);
+        values.push_back(sample.code);
     if (values.empty()) return std::nullopt;
     std::sort(values.begin(), values.end());
     const auto percentile = [&](unsigned p) {
@@ -513,7 +511,7 @@ std::optional<int> M16PresenceWindow::observe(int group, int cycle, std::size_t 
 bool presentInBothWindows(const std::array<CodeRange, 2>& samples)
 {
     return std::all_of(samples.begin(), samples.end(), [](const auto& window) {
-        return window.count > window.fillCount;
+        return window.count > 0;
     });
 }
 
@@ -530,9 +528,9 @@ double VoltageScale::volts(unsigned code) const
 
 std::vector<double> averageVoltageWindows(const VoltageScale& scale, const CodeRange& codes)
 {
-    // Учитываем каждую позицию исходной выборки. Пропуск или заполнение
-    // делает окно неполным, поэтому соседние отсчёты не сдвигаются.
-    if (codes.raw.empty() || codes.fillCount || codes.raw.size() != codes.count
+    // Учитываем каждую позицию исходной выборки. Отсутствующие отсчёты
+    // делают окно неполным, поэтому соседние отсчёты не сдвигаются.
+    if (codes.raw.empty() || codes.raw.size() != codes.count
         || codes.raw.size() % voltageAverageSamples) return {};
     std::vector<double> averages;
     averages.reserve(codes.raw.size() / voltageAverageSamples);
