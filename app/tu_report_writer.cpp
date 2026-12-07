@@ -110,7 +110,9 @@ void section(QString& output, const QString& title, const QString& tu)
 
 QString stepVerdict(const tu::StepRunResult& step)
 {
-    if (step.forcedOk) return QStringLiteral("НОРМА · ПРИНУДИТЕЛЬНЫЙ ОК");
+    // Отметка о принудительном решении не подменяет фактический вердикт.
+    if (step.forcedOk)
+        return protocolVerdict(step.verdict) + QStringLiteral(" · ПРИНУДИТЕЛЬНЫЙ ОК");
     if (step.verdict == tu::RunVerdict::Ok && tu::usedWorkingTolerance(step))
         return QStringLiteral("ПРОЙДЕНО · 1,5 %");
     return step.operatorSkipped ? QStringLiteral("ПРОПУЩЕНО") : protocolVerdict(step.verdict);

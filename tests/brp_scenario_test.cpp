@@ -816,6 +816,25 @@ void testProtocolPresentation()
         "machine-readable result lost attempts, operator or provenance");
     require(output.entryList({QStringLiteral("TU_*.html"), QStringLiteral("TU_*.csv")}, QDir::Files).isEmpty(),
         "obsolete report exports were created");
+
+    // Отметка о решении оператора сохраняется, но не превращает
+    // отрицательный фактический вердикт в НОРМА в строке протокола.
+    first.forcedOk = true;
+    first.measurements.clear();
+    first.verdict = tu::RunVerdict::Error;
+    run.verdict = tu::RunVerdict::Error;
+    writeTuReport(run, QStringLiteral("Испытатель"));
+    txt = readText(txtPath);
+    require(txt.contains(QStringLiteral("Канал А · точка 1    ОШИБКА СТЕНДА · ПРИНУДИТЕЛЬНЫЙ ОК"))
+        && !txt.contains(QStringLiteral("Канал А · точка 1    НОРМА")),
+        "forced marker replaced the recorded error in TXT");
+    first.verdict = tu::RunVerdict::Aborted;
+    run.verdict = tu::RunVerdict::Aborted;
+    writeTuReport(run, QStringLiteral("Испытатель"));
+    txt = readText(txtPath);
+    require(txt.contains(QStringLiteral("Канал А · точка 1    ОСТАНОВЛЕНО · ПРИНУДИТЕЛЬНЫЙ ОК"))
+        && !txt.contains(QStringLiteral("Канал А · точка 1    НОРМА")),
+        "forced marker replaced the recorded abort in TXT");
     if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
     else qputenv("TU_REPORT_DIR", previous);
 }
