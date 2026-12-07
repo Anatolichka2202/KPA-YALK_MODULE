@@ -353,45 +353,65 @@ tu::hardware::AkipConfig akipDevice(const YAML::Node& node)
     return config;
 }
 
-YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485)
+YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, QString* diagnostic = nullptr)
 {
     auto resolved = YAML::Clone(profile);
     const auto excluded = canonicalComPort(rs485);
-    QStringList candidates;
     QStringList preferred;
+    std::vector<const char*> unresolved;
     for (const char* key : {"akip", "stimulus_akip"}) {
         auto device = resolved[key];
         if (!device.IsMap()) continue;
+        if (device["enabled"] && !device["enabled"].as<bool>()) continue;
         const auto config = akipDevice(device);
         if (config.expectedSerial.empty()) continue;
         preferred << QString::fromStdString(config.portName);
         device["port"] = ""; // COM-подсказка не подтверждает, что на порту нужный прибор.
+        unresolved.push_back(key);
     }
-    for (const auto& port : QSerialPortInfo::availablePorts()) {
-        const auto name = port.portName();
-        if (name.compare(excluded, Qt::CaseInsensitive) == 0) continue;
-        if (preferred.contains(name, Qt::CaseInsensitive))
-            candidates.prepend(name);
-        else if (port.hasVendorIdentifier() && port.hasProductIdentifier()
-                 && port.vendorIdentifier() == 0x1A86 && port.productIdentifier() == 0x7523)
-            candidates.append(name);
-    }
-    for (const auto& port : candidates) {
-        tu::hardware::AkipConfig config;
-        config.portName = port.toStdString();
-        config.timeoutMilliseconds = 350;
-        try {
-            const auto identity = tu::hardware::Akip1160(config).probe();
-            for (const char* key : {"akip", "stimulus_akip"}) {
-                auto device = resolved[key];
-                if (!device.IsMap()) continue;
-                const auto expected = akipDevice(device);
-                if (!expected.expectedSerial.empty() && tu::hardware::matchesAkipIdentity(identity, expected))
-                    device["port"] = port.toStdString();
-            }
-        } catch (const std::exception&) {
-            // У остальных USB-COM может не быть ответа SCPI.
+    QHash<QString, QString> probeResults;
+    for (int attempt = 0; attempt < 2 && !unresolved.empty(); ++attempt) {
+        QStringList knownPorts, usbPorts;
+        for (const auto& port : QSerialPortInfo::availablePorts()) {
+            const auto name = canonicalComPort(port.portName());
+            if (name.compare(excluded, Qt::CaseInsensitive) == 0) continue;
+            if (preferred.contains(name, Qt::CaseInsensitive)) knownPorts.append(name);
+            else if (port.hasVendorIdentifier() || port.hasProductIdentifier()) usbPorts.append(name);
         }
+        const auto candidates = knownPorts + usbPorts;
+        for (const auto& port : candidates) {
+            if (unresolved.empty()) break;
+            if (probeResults.contains(port) && probeResults.value(port).isEmpty()) continue;
+            tu::hardware::AkipConfig config;
+            config.portName = port.toStdString();
+            config.timeoutMilliseconds = attempt == 0 ? 350 : 900;
+            try {
+                const auto identity = tu::hardware::Akip1160(config).probe();
+                const auto matched = std::find_if(unresolved.begin(), unresolved.end(), [&](const char* key) {
+                    return tu::hardware::matchesAkipIdentity(identity, akipDevice(resolved[key]));
+                });
+                if (matched != unresolved.end()) {
+                    resolved[*matched]["port"] = port.toStdString();
+                    unresolved.erase(matched);
+                    probeResults.insert(port, {});
+                } else {
+                    probeResults.insert(port, QStringLiteral("серийный номер не совпал с профилем"));
+                }
+            } catch (const std::exception& error) {
+                probeResults.insert(port, QString::fromUtf8(error.what()));
+            }
+        }
+    }
+    if (diagnostic && !unresolved.empty()) {
+        QStringList details;
+        for (const auto key : unresolved) {
+            const auto expected = akipDevice(profile[key]);
+            const auto port = QString::fromStdString(expected.portName);
+            details << QStringLiteral("%1 · SN %2 · %3: %4")
+                .arg(QString::fromStdString(expected.expectedIdentity), QString::fromStdString(expected.expectedSerial),
+                    port, probeResults.value(port, QStringLiteral("порт не обнаружен или зарезервирован для RS-485")));
+        }
+        *diagnostic = details.join(QStringLiteral("\n"));
     }
     return resolved;
 }
@@ -1104,6 +1124,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
     } catch (const std::exception& exception) {
         result.errors[1] = QString::fromUtf8(exception.what());
     }
+    QString powerDiscoveryDiagnostic;
     try {
         QLockFile lock(brpPowerLockPath());
         lock.setStaleLockTime(0);
@@ -1112,7 +1133,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         // Recover a dry contact independently of SCPI/VISA operations.
         try { recoverDryOff(host); }
         catch (const std::exception& error) { result.errors[0] = QString::fromUtf8(error.what()); }
-        result.profile = discoverPowerPorts(profile, rs485);
+        result.profile = discoverPowerPorts(profile, rs485, &powerDiscoveryDiagnostic);
         const auto power = loadPowerProfile(result.profile, rs485);
         tu::hardware::Akip1160 supply(power.device);
         supply.probe();
@@ -1166,6 +1187,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
                 .arg(QString::fromStdString(stimulus["port"].as<std::string>()));
     } catch (const std::exception& exception) {
         result.errors[2] = QString::fromUtf8(exception.what());
+        if (!powerDiscoveryDiagnostic.isEmpty()) result.errors[2] += QLatin1Char('\n') + powerDiscoveryDiagnostic;
     }
     try {
         auto adc = createE2010SampleSource(profile["e2010"].as<std::map<std::string, std::string>>());
@@ -3047,7 +3069,8 @@ struct BrpTuWindow::Impl {
             const auto relay = checks[check].automaticDryRelays.at(channel);
             if (!relay) {
                 waitingForPoint = false;
-                completeStage(RunVerdict::Incomplete, QStringLiteral("Uск2: временно исключён из физической проверки; адрес M16 сохранён."));
+                completeStage(RunVerdict::Incomplete, QStringLiteral("Для %1 в профиле отсутствует реле ИСД.")
+                    .arg(QString::fromStdString(step.title)));
                 return;
             }
             if (!pointCanStart()) {

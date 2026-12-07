@@ -371,6 +371,8 @@ int main(int argc, char** argv)
 
         auto discrete = groupWordsAt(0);
         const auto& contacts = byNumber(10);
+        require(contacts.automaticDryRelays == std::vector<unsigned>{25, 26, 27, 28},
+                "all four Usk contacts must run with their assigned relays");
         const auto layout = contacts.layouts[0];
         require(contacts.shifts == std::vector<unsigned>{3, 4, 5, 6}, "wrong dry contact bit order");
         for (auto i = layout.firstWord; i < discrete.size(); i += layout.stride)
