@@ -234,6 +234,9 @@ int main(int argc, char** argv)
         std::array<CodeRange, 2> observations{};
         for (auto& window : observations) window.consume(groupWordsAt(0), checks.front(), 0);
         require(presentInBothWindows(observations), "constant signal in fresh groups was rejected");
+        observations[0].fillCount = observations[0].count - 1;
+        observations[1].fillCount = observations[1].count - 1;
+        require(presentInBothWindows(observations), "presence must allow one valid word in each window");
         observations[1].fillCount = observations[1].count;
         require(!presentInBothWindows(observations), "stale first window masked fill in the second");
         require(shouldObserveCounter(false, true, true)
@@ -486,6 +489,49 @@ int main(int argc, char** argv)
                 "Eptm raw code mismatches a constant M16 fixture");
         require(eptmSamples >= 12 && eptmMinimum == 512 && eptmMaximum == 512,
                 "M16 Eptm callback introduced spurious variation in a constant input");
+
+        const auto& eptmCheck = byNumber(5);
+        const auto eptmLayout = eptmCheck.layouts.at(0);
+        // Меняем только слова Ептм, сохраняя физическое кодирование и маркеры групп.
+        auto fillSource = miltech::integration::createOrbitaSampleSimulator([eptmLayout](std::size_t word) {
+            const auto offset = word % groupWords;
+            if (offset >= eptmLayout.firstWord && (offset - eptmLayout.firstWord) % eptmLayout.stride == 0)
+                return uint16_t{0x2AA};
+            return simulatedWord(word);
+        });
+        require(fillSource->open(), "could not open M16 fill simulator");
+        orbita::Orbita fillDecoder;
+        CodeRange fillCapture;
+        fillCapture.collectRaw = true;
+        CodeRange adjacentCapture;
+        std::atomic_uint fillGroups{0};
+        bool contiguousFillGroups = true;
+        int previousOrdinal = -1;
+        fillDecoder.setGroupCallback([&](const auto& words, int group, int cycle) {
+            if (fillGroups == 128) return;
+            const int ordinal = (cycle - 1) * 32 + group - 1;
+            if (previousOrdinal >= 0 && ordinal != (previousOrdinal + 1) % 128)
+                contiguousFillGroups = false;
+            previousOrdinal = ordinal;
+            fillCapture.consume(words, eptmCheck, 0, group, cycle);
+            adjacentCapture.consume(words, byNumber(3), 0);
+            ++fillGroups;
+        });
+        miltech::integration::OrbitaSampleBridge fillBridge(*fillSource, fillDecoder);
+        if (!fillBridge.start()) throw std::runtime_error(fillBridge.lastError());
+        const auto fillDeadline = std::chrono::steady_clock::now() + 8s;
+        while (fillGroups < 128 && fillBridge.lastError().empty() && std::chrono::steady_clock::now() < fillDeadline)
+            std::this_thread::sleep_for(10ms);
+        fillBridge.stop();
+        require(fillBridge.lastError().empty() && fillGroups == 128 && contiguousFillGroups,
+                "the synthetic fill must travel in a healthy, contiguous M16 stream");
+        require(fillCapture.count == 512 && fillCapture.raw.size() == 512 && fillCapture.fillCount == 512
+                && fillCapture.minimum == 341 && fillCapture.maximum == 341,
+                "rejected Eptm signature was not reproduced in the decoder and collector");
+        require(adjacentCapture.count && adjacentCapture.matches(512, 512) && !adjacentCapture.fillCount,
+                "a different channel was affected by synthetic Eptm fill");
+        require(eptmCheck.scale && averageVoltageWindows(*eptmCheck.scale, fillCapture).empty(),
+                "fill must not contribute to any of the average-16 windows");
 
         auto invertedSource = miltech::integration::createOrbitaSampleSimulator(simulatedWord);
         require(invertedSource->open(), "could not open inverted M16 simulator");

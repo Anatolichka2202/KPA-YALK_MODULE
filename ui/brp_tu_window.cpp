@@ -3311,12 +3311,16 @@ struct BrpTuWindow::Impl {
         }));
     }
 
-    void appendAnalogTimeline(const DrivenAnalogResult& result, const YagrRelayRoute& route)
+    void appendAnalogTimeline(const DrivenAnalogResult& result, const YagrRelayRoute& route,
+                              const QString& diagnosticPath)
     {
         const auto& step = run.steps[currentStage];
         auto data = analogTimelineAttributes(result);
         data["point_id"] = std::to_string(pointId);
         data["attempt"] = std::to_string(step.children.size() + 1);
+        data["m16_samples"] = std::to_string(result.codes.count);
+        data["m16_fill_count"] = std::to_string(result.codes.fillCount);
+        if (!diagnosticPath.isEmpty()) data["diagnostic_csv"] = diagnosticPath.toStdString();
         data["isd_connector"] = "X" + std::to_string(route.connector);
         data["isd_type2_signal"] = std::to_string(route.signalRelay);
         data["isd_type2_return"] = std::to_string(route.returnRelay);
@@ -3369,7 +3373,18 @@ struct BrpTuWindow::Impl {
             analogWatcher = nullptr;
             watcher->deleteLater();
             const auto stopRequest = std::exchange(analogStop, std::nullopt);
-            appendAnalogTimeline(result, checks[check].relayRoutes.at(channel));
+            const auto& route = checks[check].relayRoutes.at(channel);
+            QString diagnosticPath;
+#if BRP_ENABLE_MANUAL_TESTS
+            // Сохраняем исходную выборку до выхода из обработчика ошибки или повтора В7.
+            if (!result.codes.raw.empty() && (stopRequest || result.cleanupPending
+                || !result.error.isEmpty() || !result.before || !result.after || result.codes.fillCount)) {
+                diagnosticPath = saveAnalogDiagnostic(result.codes, checks[check], channel,
+                    result.before, result.after, result.stimulus, target, result.cleanupConfirmed,
+                    QStringLiteral("rejected_capture"), route, {}, &result);
+            }
+#endif
+            appendAnalogTimeline(result, route, diagnosticPath);
             const bool captureHealthy = bridge && bridge->isRunning() && bridge->lastError().empty();
             if (tu::hardware::canRetryV7Point(result.v7Failed, result.cleanupPending,
                     v7Retry, stopRequest.has_value() || cancelAnalog.load(), captureHealthy)
