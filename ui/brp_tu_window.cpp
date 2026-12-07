@@ -4571,12 +4571,24 @@ struct BrpTuWindow::Impl {
                     raw.emplace_back(rawTrendGroupStart, missing);
                     point.groups = point.count = point.sum = 0;
                     point.statistics.reset();
+#if BRP_ENABLE_MANUAL_TESTS
+                    point.observationCount = point.observationSum = 0;
+                    point.observationWindow.reset();
+                    point.observationWindowCount = 0;
+#endif
                 }
                 for (auto slot = point.layout.firstWord; slot < words.size(); slot += point.layout.stride) {
                     const auto word = words[slot] & 0x7ff;
                     const double stamp = rawTrendGroupStart + groupPeriod * slot / groupWords;
                     point.latest = (word >> point.shift) & 0x3ff;
                     point.latestFill = word == 0x2aa;
+#if BRP_ENABLE_MANUAL_TESTS
+                    // Read-only numerical observations, independent of acceptance and control.
+                    point.observationMin = point.observationCount ? std::min(point.observationMin, point.latest) : point.latest;
+                    point.observationMax = point.observationCount ? std::max(point.observationMax, point.latest) : point.latest;
+                    point.observationSum += point.latest;
+                    ++point.observationCount;
+#endif
                     raw.emplace_back(stamp, point.latestFill ? missing : point.latest);
                     if (point.latestFill) continue;
                     point.minimum = point.count ? std::min(point.minimum, point.latest) : point.latest;
@@ -4588,6 +4600,16 @@ struct BrpTuWindow::Impl {
                 while (!raw.empty() && (raw.size() > 65536 || raw.front().x() < rawTrendGroupStart - 15.0))
                     raw.pop_front();
                 if (++point.groups == 10) {
+#if BRP_ENABLE_MANUAL_TESTS
+                    point.observationWindowCount = point.observationCount;
+                    if (point.observationCount)
+                        point.observationWindow = brp::ui::HistoryPlot::BarStatistics{
+                            static_cast<double>(point.observationSum) / point.observationCount,
+                            double(point.observationMin), double(point.observationMax)};
+                    else
+                        point.observationWindow.reset();
+                    point.observationCount = point.observationSum = 0;
+#endif
                     // Публикуем законченные окна по десять групп. Слово заполнения
                     // разрывает тренд и не участвует в статистике сигнала.
                     if (point.count)
@@ -4859,6 +4881,11 @@ struct BrpTuWindow::Impl {
             const auto snapshot = decoder->getSnapshot();
             const auto now = std::chrono::steady_clock::now();
             QStringList values;
+#if BRP_ENABLE_MANUAL_TESTS
+            QStringList observations;
+            const bool passiveObservation = !interfaceForScenario && currentStage < 0 && streamMode == 3
+                && !monitorCounterActive && !manualHoldWatcher && !manualIsdBusy && !pointActive && !bbPrBusy;
+#endif
             QVector<brp::ui::HistoryPlot::BarValue> bars;
             const bool compact = plotEnabled->isChecked() && snapshot.values.size() > 8;
             const auto selectedAddress = trendChannel->currentData().toString();
@@ -4901,6 +4928,19 @@ struct BrpTuWindow::Impl {
                         .arg(statistics->minimum).arg(statistics->maximum);
                 if (!compact || address == selectedAddress)
                     values.append(QStringLiteral("%1 = %2").arg(label, measurement));
+#if BRP_ENABLE_MANUAL_TESTS
+                if (passiveObservation && averaged && (!compact || address == selectedAddress)) {
+                    QString observation = received ? QString::number(value) : QStringLiteral("нет отсчёта");
+                    if (received && !fresh) observation += QStringLiteral(" (устарело)");
+                    if (received && average->observationWindow) {
+                        const auto& window = *average->observationWindow;
+                        observation += QStringLiteral(" · n=%1 · сред. %2 · мин. %3 · макс. %4")
+                            .arg(average->observationWindowCount).arg(window.mean, 0, 'f', 1)
+                            .arg(window.minimum).arg(window.maximum);
+                    }
+                    observations.append(QStringLiteral("%1 = %2").arg(label, observation));
+                }
+#endif
                 if (plotEnabled->isChecked()) {
                     const auto barName = name.isEmpty() ? address : name;
                     bars.append({compact ? QStringLiteral("%1 · %2").arg(channelNumber).arg(barName) : barName,
@@ -4963,9 +5003,15 @@ struct BrpTuWindow::Impl {
             const auto syncStatus = !m8 && snapshot.stats.frames_processed == 0 && gateClock.elapsed() >= 1500
                 ? QStringLiteral("\nСинхронизация M16 не найдена. Проверьте сигнал на выбранном входе Е20-10 и полярность.")
                 : QString();
-            status->setText(heading.arg(snapshot.stats.frames_processed)
+            QString monitorStatus = heading.arg(snapshot.stats.frames_processed)
                 .arg(snapshot.stats.phrase_error_percent).arg(snapshot.stats.group_error_percent)
-                + syncStatus + counterStatus + QLatin1Char('\n') + values.join(QLatin1Char('\n')));
+                + syncStatus + counterStatus + QLatin1Char('\n') + values.join(QLatin1Char('\n'));
+#if BRP_ENABLE_MANUAL_TESTS
+            if (passiveObservation && !observations.isEmpty())
+                monitorStatus += QStringLiteral("\n\nЭКСПЕРИМЕНТ #97/#98 · числовые наблюдения без классификации и вердикта\n")
+                    + observations.join(QLatin1Char('\n'));
+#endif
+            status->setText(monitorStatus);
             if (!m8 && !manualFramesReady && snapshot.stats.frames_processed > 0) {
                 manualFramesReady = true;
                 updateCaptureControls();
@@ -5844,6 +5890,11 @@ struct BrpTuWindow::Impl {
         std::optional<brp::ui::HistoryPlot::BarStatistics> statistics;
         bool latestFill = false;
         std::chrono::steady_clock::time_point latestAt{};
+#if BRP_ENABLE_MANUAL_TESTS
+        unsigned observationCount = 0, observationSum = 0, observationMin = 0, observationMax = 0;
+        unsigned observationWindowCount = 0;
+        std::optional<brp::ui::HistoryPlot::BarStatistics> observationWindow;
+#endif
     };
     QComboBox* adcChannel = nullptr;
     QHash<QString, AnalogMonitorPoint> monitorAnalog;
