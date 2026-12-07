@@ -2867,7 +2867,7 @@ struct BrpTuWindow::Impl {
             if (meter.error.isEmpty()) {
                 const auto message = dryRetry
                     ? QStringLiteral("Повтор сухого контакта: ИСД отвечает, неподтверждённых OFF нет.")
-                    : QStringLiteral("Повтор: активный АКИП OFF, В7 ответил %1 В. Подключение кабеля не проверялось.")
+                    : QStringLiteral("Повтор: активный АКИП OFF, В7 ответил %1 В.")
                         .arg(meter.volts, 0, 'f', 3);
                 if (recordStageEvent("INSTRUMENTS_RECHECKED", message)) retryCurrentStage();
             } else {
@@ -5559,8 +5559,6 @@ struct BrpTuWindow::Impl {
         bool workingOnly = false;
         const auto target = currentStage >= 3 ? pointTargets.at(currentStage - 3) : std::nullopt;
         const auto stimulus = driven ? driven->stimulus : std::nullopt;
-        if (!simulation && target && *target == 0.0)
-            detail += QStringLiteral(" Нулевой замер не подтверждает подключение кабеля.");
         if (stimulus) detail += stimulusDetail(*stimulus);
 #if BRP_ENABLE_MANUAL_TESTS
         if (const auto stats = codes.statistics()) {
