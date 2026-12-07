@@ -5,6 +5,17 @@
 #include <optional>
 
 namespace orbita::stand {
+// Декодеру можно дать время разобрать очередь до барьера. Продлеваем ожидание
+// только пока появляются группы с возрастающим происхождением, не более 6 с.
+inline bool firstFreshGroupTimedOut(std::int64_t elapsedMs, std::optional<std::int64_t> lastProgressMs) noexcept
+{
+    constexpr std::int64_t normalLimitMs = 3000;
+    constexpr std::int64_t hardLimitMs = 6000;
+    constexpr std::int64_t recentProgressMs = 750;
+    return elapsedMs >= hardLimitMs
+        || (elapsedMs >= normalLimitMs && (!lastProgressMs || elapsedMs - *lastProgressMs >= recentProgressMs));
+}
+
 // Lusbapi 3.3 §4.5.6: внутренний FIFO 8 Мбайт. Отсчёты, полученные
 // до начала точки, уже в завершённых чтениях либо в FIFO и очереди ReadData.
 // Учитываем их максимальную ёмкость и резервируем ещё один батч.

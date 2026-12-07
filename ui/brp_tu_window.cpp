@@ -9,6 +9,7 @@
 #include "counter_capture_recovery.h"
 #include "encoding_utils.h"
 #include "hardware/akip1160.h"
+#include "hardware/capture_freshness.h"
 #include "hardware/isd_router.h"
 #include "hardware/v7_meter.h"
 #include "hardware/v7_exchange.h"
@@ -3391,6 +3392,8 @@ struct BrpTuWindow::Impl {
             std::lock_guard<std::mutex> lock(dataMutex);
             data["capture_start_utc"] = captureStartedUtc.toString(Qt::ISODateWithMs).toStdString();
             data["freshness_rejected_groups"] = std::to_string(captureRejectedGroups);
+            if (captureLastBeforeFence) data["last_origin_before_fence"] = std::to_string(*captureLastBeforeFence);
+            if (captureFenceProgressMs) data["last_fence_progress_ms"] = std::to_string(*captureFenceProgressMs);
             data["m16_accepted_groups"] = std::to_string(groupCount);
             if (captureFreshFence) data["freshness_fence_sample"] = std::to_string(*captureFreshFence);
             if (captureFirstOrigin) data["first_group_lower_sample"] = std::to_string(*captureFirstOrigin);
@@ -4671,7 +4674,15 @@ struct BrpTuWindow::Impl {
         if (!simulation && (!captureFreshFence || !origin || *origin < *captureFreshFence)) {
             ++captureRejectedGroups;
             if (!origin) ++captureMissingOrigin;
-            else if (captureFreshFence && *origin < *captureFreshFence) ++captureBeforeFence;
+            else if (captureFreshFence && *origin < *captureFreshFence) {
+                ++captureBeforeFence;
+                if (!groupCount && words.size() == groupWords && group >= 1 && group <= 32
+                    && cycle >= 1 && cycle <= 4
+                    && (!captureLastBeforeFence || *origin > *captureLastBeforeFence)) {
+                    if (captureLastBeforeFence) captureFenceProgressMs = captureClock.elapsed();
+                    captureLastBeforeFence = origin;
+                }
+            }
             if (groupCount) {
                 groupGap = true;
                 captureGapReason = QStringLiteral("отклонённая группа внутри выборки");
@@ -5293,8 +5304,8 @@ struct BrpTuWindow::Impl {
     {
         // Ожидание первого свежего кадра ограничено отдельно от сбора
         // непрерывной выборки после границы захвата.
-        return (freshCaptureClock.isValid() ? freshCaptureClock : captureClock).elapsed()
-            >= captureTimeoutMs;
+        if (freshCaptureClock.isValid()) return freshCaptureClock.elapsed() >= captureTimeoutMs;
+        return firstFreshGroupTimedOut(captureClock.elapsed(), captureFenceProgressMs);
     }
 
     void beginFrameCapture(bool forceRaw = false)
@@ -5315,6 +5326,8 @@ struct BrpTuWindow::Impl {
         captureStartedUtc = QDateTime::currentDateTimeUtc();
         captureFreshFence = !simulation && source ? source->freshSampleFence() : std::nullopt;
         captureFirstOrigin.reset();
+        captureLastBeforeFence.reset();
+        captureFenceProgressMs.reset();
         captureRejectedGroups = 0;
         captureMissingOrigin = 0;
         captureBeforeFence = 0;
@@ -5951,7 +5964,8 @@ struct BrpTuWindow::Impl {
     QTimer refresh, powerMonitor;
     QElapsedTimer gateClock, captureClock, freshCaptureClock;
     QDateTime captureStartedUtc;
-    std::optional<uint64_t> captureFreshFence, captureFirstOrigin;
+    std::optional<uint64_t> captureFreshFence, captureFirstOrigin, captureLastBeforeFence;
+    std::optional<std::int64_t> captureFenceProgressMs;
     unsigned captureRejectedGroups = 0;
     unsigned captureMissingOrigin = 0;
     unsigned captureBeforeFence = 0;

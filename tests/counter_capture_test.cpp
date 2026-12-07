@@ -55,6 +55,13 @@ void checkDeniedRetry()
 void checkFreshness()
 {
     using orbita::stand::continuousCaptureFence;
+    using orbita::stand::firstFreshGroupTimedOut;
+    require(!firstFreshGroupTimedOut(2999, std::nullopt) && firstFreshGroupTimedOut(3000, std::nullopt),
+            "missing origin changed initial capture timeout");
+    require(!firstFreshGroupTimedOut(3000, 2800) && !firstFreshGroupTimedOut(5999, 5800),
+            "progress in the decoder backlog did not preserve fresh capture");
+    require(firstFreshGroupTimedOut(3550, 2800) && firstFreshGroupTimedOut(6000, 5999),
+            "stalled or permanently backlogged stream escaped the capture limit");
     constexpr std::size_t batch = 1048576;
     const auto fence = continuousCaptureFence(batch * 2, batch, 4);
     require(fence && *fence == batch * 11, "fence does not include pending I/O and FIFO");
