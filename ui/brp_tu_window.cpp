@@ -1522,6 +1522,27 @@ struct BrpTuWindow::Impl {
         manualBoardTime->setObjectName(QStringLiteral("brpManualBoardTime"));
         interfaceLayout->addWidget(manualBoardTime);
         interfaceLayout->addWidget(status);
+        experimentPanel = new QGroupBox(QStringLiteral("ЭКСПЕРИМЕНТ #97/#98 · пассивные наблюдения"), interfaceBox);
+        experimentPanel->setObjectName(QStringLiteral("brpObservationExperiment"));
+        auto* experimentLayout = new QFormLayout(experimentPanel);
+        experimentMode = new QComboBox(experimentPanel);
+        experimentMode->setObjectName(QStringLiteral("brpObservationInterpretation"));
+        experimentMode->addItems({QStringLiteral("Штатная"), QStringLiteral("Без классификации заполнителя"),
+            QStringLiteral("Сравнение двух моделей")});
+        experimentScope = new QComboBox(experimentPanel);
+        experimentScope->setObjectName(QStringLiteral("brpObservationScope"));
+        experimentScope->addItem(QStringLiteral("ЯГР-3/4 + общие"), 0);
+        experimentScope->addItem(QStringLiteral("ЯГР-3 + общие"), 3);
+        experimentScope->addItem(QStringLiteral("ЯГР-4 + общие"), 4);
+        experimentText = new QLabel(QStringLiteral("Только числовые наблюдения. Не формирует вердикты ТУ."), experimentPanel);
+        experimentText->setTextFormat(Qt::PlainText);
+        experimentText->setWordWrap(true);
+        experimentText->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        experimentLayout->addRow(QStringLiteral("Интерпретация"), experimentMode);
+        experimentLayout->addRow(QStringLiteral("Группа наблюдений"), experimentScope);
+        experimentLayout->addRow(experimentText);
+        experimentPanel->hide();
+        interfaceLayout->addWidget(experimentPanel);
         graph = new brp::ui::HistoryPlot(interfaceBox);
         graph->setObjectName(QStringLiteral("brpCounterPlot"));
         graph->configure(QStringLiteral("Счётчик RS-485 · принятые коды 0–1023"),
@@ -1562,6 +1583,8 @@ struct BrpTuWindow::Impl {
             port->setVisible(!this->simulation && (index == 0
                 || (index == 3 && counterToCom->isChecked())));
             counterToCom->setVisible(index == 3 && !this->simulation);
+            experimentPanel->setVisible(index == 3);
+            experimentText->setText(QStringLiteral("Ожидание пассивного приёма. Не формирует вердикты ТУ."));
             yasmCodes->setVisible(index == 1);
             graph->setVisible(index == 0);
             columns->setAlignment(interfaceBox, index == 0 ? Qt::Alignment{} : Qt::AlignTop);
@@ -4575,6 +4598,7 @@ struct BrpTuWindow::Impl {
                     point.observationCount = point.observationSum = 0;
                     point.observationWindow.reset();
                     point.observationWindowCount = 0;
+                    point.classifiedWindowCount = 0;
 #endif
                 }
                 for (auto slot = point.layout.firstWord; slot < words.size(); slot += point.layout.stride) {
@@ -4602,6 +4626,7 @@ struct BrpTuWindow::Impl {
                 if (++point.groups == 10) {
 #if BRP_ENABLE_MANUAL_TESTS
                     point.observationWindowCount = point.observationCount;
+                    point.classifiedWindowCount = point.count;
                     if (point.observationCount)
                         point.observationWindow = brp::ui::HistoryPlot::BarStatistics{
                             static_cast<double>(point.observationSum) / point.observationCount,
@@ -4885,6 +4910,15 @@ struct BrpTuWindow::Impl {
             QStringList observations;
             const bool passiveObservation = !interfaceForScenario && currentStage < 0 && streamMode == 3
                 && !monitorCounterActive && !manualHoldWatcher && !manualIsdBusy && !pointActive && !bbPrBusy;
+            const int observationMode = experimentMode ? experimentMode->currentIndex() : 0;
+            const int observationScope = experimentScope ? experimentScope->currentData().toInt() : 0;
+            const auto observationInScope = [&](const std::string& address) {
+                if (!observationScope) return true;
+                return std::any_of(checks.cbegin(), checks.cend(), [&](const FrameCheck& check) {
+                    const bool otherGroup = observationScope == 3 ? check.cell == "ЯГР2" : check.cell == "ЯГР1";
+                    return !otherGroup && std::find(check.addresses.cbegin(), check.addresses.cend(), address) != check.addresses.cend();
+                });
+            };
 #endif
             QVector<brp::ui::HistoryPlot::BarValue> bars;
             const bool compact = plotEnabled->isChecked() && snapshot.values.size() > 8;
@@ -4929,7 +4963,7 @@ struct BrpTuWindow::Impl {
                 if (!compact || address == selectedAddress)
                     values.append(QStringLiteral("%1 = %2").arg(label, measurement));
 #if BRP_ENABLE_MANUAL_TESTS
-                if (passiveObservation && averaged && (!compact || address == selectedAddress)) {
+                if (passiveObservation && observationMode != 0 && averaged && observationInScope(channel.address)) {
                     QString observation = received ? QString::number(value) : QStringLiteral("нет отсчёта");
                     if (received && !fresh) observation += QStringLiteral(" (устарело)");
                     if (received && average->observationWindow) {
@@ -4938,7 +4972,19 @@ struct BrpTuWindow::Impl {
                             .arg(average->observationWindowCount).arg(window.mean, 0, 'f', 1)
                             .arg(window.minimum).arg(window.maximum);
                     }
-                    observations.append(QStringLiteral("%1 = %2").arg(label, observation));
+                    if (observationMode == 2) {
+                        QString classified = !received ? QStringLiteral("нет отсчёта")
+                            : fillOnly ? QStringLiteral("классифицирован как заполнитель") : QString::number(value);
+                        if (received && average->observationWindow) {
+                            classified += QStringLiteral(" · n=%1").arg(average->classifiedWindowCount);
+                            if (statistics)
+                                classified += QStringLiteral(" · сред. %1 · мин. %2 · макс. %3")
+                                    .arg(statistics->mean, 0, 'f', 1).arg(statistics->minimum).arg(statistics->maximum);
+                        }
+                        observations.append(QStringLiteral("%1\n  A: %2\n  B: %3").arg(label, classified, observation));
+                    } else {
+                        observations.append(QStringLiteral("%1 = %2").arg(label, observation));
+                    }
                 }
 #endif
                 if (plotEnabled->isChecked()) {
@@ -5007,9 +5053,20 @@ struct BrpTuWindow::Impl {
                 .arg(snapshot.stats.phrase_error_percent).arg(snapshot.stats.group_error_percent)
                 + syncStatus + counterStatus + QLatin1Char('\n') + values.join(QLatin1Char('\n'));
 #if BRP_ENABLE_MANUAL_TESTS
-            if (passiveObservation && !observations.isEmpty())
-                monitorStatus += QStringLiteral("\n\nЭКСПЕРИМЕНТ #97/#98 · числовые наблюдения без классификации и вердикта\n")
-                    + observations.join(QLatin1Char('\n'));
+            if (experimentText) {
+                QString text = QStringLiteral("Штатный монитор не изменён. Выберите альтернативную интерпретацию.");
+                if (!passiveObservation)
+                    text = QStringLiteral("Эксперимент доступен только при пассивном наблюдении M16.");
+                else if (observationMode != 0) {
+                    text = QStringLiteral("Числовые наблюдения · без вердиктов · только каналы текущего профиля");
+                    if (observationMode == 2)
+                        text += QStringLiteral("\nA — штатная классификация; B — все принятые числовые отсчёты.");
+                    text += QLatin1Char('\n') + (observations.isEmpty()
+                        ? QStringLiteral("Нет наблюдаемых числовых каналов выбранной группы.")
+                        : observations.join(QLatin1Char('\n')));
+                }
+                if (experimentText->text() != text) experimentText->setText(text);
+            }
 #endif
             status->setText(monitorStatus);
             if (!m8 && !manualFramesReady && snapshot.stats.frames_processed > 0) {
@@ -5882,6 +5939,11 @@ struct BrpTuWindow::Impl {
     brp::ui::HistoryPlot* detailTrend = nullptr;
     QWidget* plotOptions = nullptr;
     brp::ui::HistoryPlot* monitorPlot = nullptr;
+#if BRP_ENABLE_MANUAL_TESTS
+    QGroupBox* experimentPanel = nullptr;
+    QComboBox *experimentMode = nullptr, *experimentScope = nullptr;
+    QLabel* experimentText = nullptr;
+#endif
     struct AnalogMonitorPoint {
         orbita::M16GroupChannel layout;
         unsigned shift;
@@ -5892,7 +5954,7 @@ struct BrpTuWindow::Impl {
         std::chrono::steady_clock::time_point latestAt{};
 #if BRP_ENABLE_MANUAL_TESTS
         unsigned observationCount = 0, observationSum = 0, observationMin = 0, observationMax = 0;
-        unsigned observationWindowCount = 0;
+        unsigned observationWindowCount = 0, classifiedWindowCount = 0;
         std::optional<brp::ui::HistoryPlot::BarStatistics> observationWindow;
 #endif
     };
