@@ -196,6 +196,10 @@ int main(int argc, char** argv)
         require(byNumber(14).automaticDryRelays == std::vector<unsigned>{29}
             && byNumber(15).automaticDryRelays == std::vector<unsigned>{30},
             "service input relay mapping must match the approved X6 routes");
+        require(standDryRelay(29, false) == 29 && standDryRelay(30, false) == 30
+            && standDryRelay(29, true) == 30 && standDryRelay(30, true) == 29
+            && standDryRelay(27, true) == 27 && standDryRelay(0, true) == 0,
+            "bench service mapping changed the nominal map or other relay channels");
         require(!byNumber(10).stateInstructions[0].empty() && !byNumber(10).stateInstructions[1].empty(),
             "dry contact method has no instructions for both states");
 

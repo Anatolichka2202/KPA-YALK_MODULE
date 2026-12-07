@@ -242,7 +242,7 @@ void switchDryRelay(tu::hardware::IsdRouter& router, unsigned relay, bool on, Se
 
 QString saveServiceContactDiagnostic(const ServiceContactTrace& trace, const CodeRange& codes,
     bool cleanupConfirmed, const QString& error, const QString& runId, const QString& stepId,
-    unsigned relay, unsigned expected)
+    const QString& address, unsigned relay, unsigned expected)
 {
     const auto folder = QFileInfo(brpPowerLockPath()).dir().filePath(QStringLiteral("diagnostics"));
     if (!QDir().mkpath(folder)) throw std::runtime_error("Не удалось создать каталог диагностики.");
@@ -257,7 +257,7 @@ QString saveServiceContactDiagnostic(const ServiceContactTrace& trace, const Cod
         return value ? QString::number(static_cast<qulonglong>(*value)) : QString{};
     };
     const auto singleLine = [](QString value) { return value.replace('\r', ' ').replace('\n', ' '); };
-    out << "# mode=service_contact\n# run=" << runId << "\n# point=" << stepId
+    out << "# mode=service_contact\n# run=" << runId << "\n# point=" << stepId << "\n# address=" << address
         << "\n# isd_type=2\n# isd_relay=" << relay << "\n# expected_m16=" << expected
         << "\n# contact_model=closed_0_open_1\n# physical_contact_feedback=not_recorded"
         << "\n# capture_start_utc=" << trace.captureStartedUtc.toString(Qt::ISODateWithMs)
@@ -395,7 +395,7 @@ YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485)
     return resolved;
 }
 
-void verifyStimulusSupplyOff(const YAML::Node& profile, const QString& rs485)
+void verifyStimulusSupplyOff(const YAML::Node& profile, const QString& rs485, bool configureProtection = true)
 {
     const auto stimulus = profile["stimulus_akip"];
     if (!stimulus || !stimulus["enabled"].as<bool>(true)) return;
@@ -411,12 +411,16 @@ void verifyStimulusSupplyOff(const YAML::Node& profile, const QString& rs485)
         || port.compare(canonicalComPort(rs485), Qt::CaseInsensitive) == 0)
         throw std::runtime_error("Для активного АКИП требуется отдельный COM-порт и модель прибора.");
 
-    const auto ovp = stimulus["ovp_v"].as<double>();
-    const auto ocp = stimulus["ocp_a"].as<double>();
     tu::hardware::Akip1160 supply(akipDevice(stimulus), true);
+    if (!configureProtection) {
+        supply.probe();
+        if (supply.outputEnabled())
+            throw std::runtime_error("Перед коммутацией выключите выход активного АКИП.");
+        return;
+    }
     // При выключенном выходе автоматически применяем уже утверждённые
     // значения защиты. Отказ записи/чтения блокирует готовность.
-    supply.configureProtectionOff(ovp, ocp);
+    supply.configureProtectionOff(stimulus["ovp_v"].as<double>(), stimulus["ocp_a"].as<double>());
 }
 
 void switchYagrSignal(tu::hardware::IsdRouter& isd, unsigned signal, unsigned sourceBus,
@@ -1291,6 +1295,11 @@ struct BrpTuWindow::Impl {
             if (manualHoldWatcher) {
                 manualHoldBack = true;
                 endSession(QStringLiteral("Выход из ручного режима: снятие воздействия."));
+                return;
+            }
+            if (analogWatcher) {
+                manualDryBack = true;
+                endSession(QStringLiteral("Выход из ручного режима: ожидание OFF ИСД."));
                 return;
             }
             if (bridge || counterRecovery.pending())
@@ -2495,6 +2504,12 @@ struct BrpTuWindow::Impl {
                 page->flow()->setEquipmentStatus(QStringLiteral("АКИП"), false, QString::fromUtf8(error.what()));
                 return;
             }
+            try {
+                swapRunServiceContacts = discoveredStand["isd"]["swap_service_contact_relays"].as<bool>(false);
+            } catch (const std::exception& error) {
+                page->flow()->setEquipmentStatus(QStringLiteral("ИСД"), false, QString::fromUtf8(error.what()));
+                return;
+            }
         }
         const bool yasmMode = formalInterfaceMode() == 1;
         const int interfaceRow = yasmMode ? 13 : 12;
@@ -2528,6 +2543,8 @@ struct BrpTuWindow::Impl {
         run.configuration = {{"frame_checks_sha256", frameChecksDigest}, {"brp_addresses_sha256", addressGroupDigest}};
         if (!simulation) {
             run.configuration.emplace("stand_profile_discovery_sha256", discoveredStandDigest);
+            run.configuration.emplace("isd_service_contact_relays",
+                swapRunServiceContacts ? "P07=30; P08=29" : "P07=29; P08=30");
             QFile profile(root.filePath(QStringLiteral("data/stand_brp.yaml")));
             if (profile.open(QIODevice::ReadOnly)) {
                 const auto contents = profile.readAll();
@@ -3037,7 +3054,8 @@ struct BrpTuWindow::Impl {
                 return;
             }
             waitingForPoint = false;
-            startAutomaticDryPoint(check, channel, relay, static_cast<unsigned>(expected));
+            startAutomaticDryPoint(check, channel, standDryRelay(relay, swapRunServiceContacts),
+                static_cast<unsigned>(expected));
             return;
         }
         if (automatic) {
@@ -3222,10 +3240,11 @@ struct BrpTuWindow::Impl {
     {
 #if BRP_ENABLE_MANUAL_TESTS
         const auto& address = checks.at(check).addresses.at(channel);
-        const bool captureService = (relay == 29 && address == "M16P1A30B40C21T05P07")
-            || (relay == 30 && address == "M16P1A30B40C21T05P08");
+        const bool captureService = (relay == 29 || relay == 30)
+            && (address == "M16P1A30B40C21T05P07" || address == "M16P1A30B40C21T05P08");
         const auto runId = QString::fromStdString(run.runId);
         const auto stepId = QString::fromStdString(run.steps.at(currentStage).nodeId);
+        const auto diagnosticAddress = QString::fromStdString(address);
 #endif
         {
             std::lock_guard<std::mutex> lock(dataMutex);
@@ -3238,12 +3257,12 @@ struct BrpTuWindow::Impl {
         pointActive = true;
         ++pointId;
         cancelAnalog.store(false);
-        setProgress(QStringLiteral("ИСД: сухой контакт · состояние %1.").arg(expected));
+        setProgress(QStringLiteral("ИСД · реле %1 · ожидаемое состояние %2.").arg(relay).arg(expected));
         // Остановка и закрытие окна ждут завершения рабочего потока и подтверждения OFF.
         auto* watcher = new QFutureWatcher<DrivenDryResult>(&window);
         analogWatcher = watcher;
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
-                         [this, watcher, expected] {
+                         [this, watcher, expected, relay] {
             const auto result = watcher->result();
             analogWatcher = nullptr;
             watcher->deleteLater();
@@ -3277,7 +3296,8 @@ struct BrpTuWindow::Impl {
             value.unit = "бит";
             value.verdict = matched ? RunVerdict::Ok : RunVerdict::Fail;
             value.attributes = {{"min", std::to_string(result.codes.minimum)}, {"max", std::to_string(result.codes.maximum)},
-                {"samples", std::to_string(result.codes.count)}, {"route_off_confirmed", "yes"}};
+                {"samples", std::to_string(result.codes.count)}, {"route_off_confirmed", "yes"},
+                {"isd_relay", std::to_string(relay)}};
 #if BRP_ENABLE_MANUAL_TESTS
             if (!result.dryDiagnosticPath.isEmpty())
                 value.attributes["diagnostic_csv"] = result.dryDiagnosticPath.toStdString();
@@ -3289,7 +3309,7 @@ struct BrpTuWindow::Impl {
         });
         watcher->setFuture(QtConcurrent::run([this, host = scenarioIsdHost, relay, expected
 #if BRP_ENABLE_MANUAL_TESTS
-                                              , captureService, runId, stepId
+                                              , captureService, runId, stepId, diagnosticAddress
 #endif
         ] {
             DrivenDryResult result;
@@ -3346,7 +3366,7 @@ struct BrpTuWindow::Impl {
             if (captureService && trace.exchangeCount) {
                 try {
                     result.dryDiagnosticPath = saveServiceContactDiagnostic(trace, result.codes,
-                        result.cleanupConfirmed, result.error, runId, stepId, relay, expected);
+                        result.cleanupConfirmed, result.error, runId, stepId, diagnosticAddress, relay, expected);
                 } catch (const std::exception& error) {
                     result.dryDiagnosticError = QString::fromUtf8(error.what());
                 }
@@ -3596,7 +3616,13 @@ struct BrpTuWindow::Impl {
             if (manualIsdPulseButton)
                 manualIsdPulseButton->setEnabled(free && direct && isdReady && manualIsdArm
                     && manualIsdArm->isChecked());
-            if (manualIsdArm) manualIsdArm->setEnabled(free && isdReady);
+            const int dryIndex = dryChannel ? dryChannel->currentIndex() : -1;
+            const bool serviceDry = dryIndex >= 0 && static_cast<std::size_t>(dryIndex) < dryRoutes.size()
+                && dryRoutes[dryIndex].relay >= 29;
+            const bool dryCaptureReady = !simulation && !meterBusy && !stoppingStream && bridge && streamMode == 3
+                && manualFramesReady && !monitorCounterActive && !isdHost->text().trimmed().isEmpty();
+            if (manualIsdArm)
+                manualIsdArm->setEnabled(free && (isdReady || (serviceDry && dryCaptureReady)));
             if (manualHoldTarget) manualHoldTarget->setEnabled(free);
             if (manualHoldMeterLocation) manualHoldMeterLocation->setEnabled(free);
             if (manualHoldStart) manualHoldStart->setEnabled(free && !meterBusy && isdReady
@@ -3604,9 +3630,8 @@ struct BrpTuWindow::Impl {
                 && manualHoldTarget->currentIndex() >= 0 && bridge && streamMode == 3 && manualFramesReady);
             if (manualHoldStop) manualHoldStop->setEnabled(manualHoldWatcher != nullptr);
             if (dryChannel) dryChannel->setEnabled(free);
-            if (dryTest) dryTest->setEnabled(free && !simulation && !meterBusy && isdReady
-                && manualIsdArm->isChecked() && dryChannel->currentIndex() >= 0
-                && bridge && streamMode == 3 && manualFramesReady);
+            if (dryTest) dryTest->setEnabled(free && dryCaptureReady && (isdReady || serviceDry)
+                && manualIsdArm->isChecked() && dryIndex >= 0);
         }
         updateScenario();
     }
@@ -3741,6 +3766,7 @@ struct BrpTuWindow::Impl {
 
     void loadYagrWiring()
     {
+        const bool swapServiceContacts = loadStand(root)["isd"]["swap_service_contact_relays"].as<bool>(false);
         QFile file(root.filePath(QStringLiteral("data/yagr_wiring.yaml")));
         if (!file.open(QIODevice::ReadOnly)) throw std::runtime_error("Не открыт data/yagr_wiring.yaml");
         const auto routes = YAML::Load(file.readAll().toStdString())["routes"];
@@ -3755,25 +3781,36 @@ struct BrpTuWindow::Impl {
             QStringList commands;
             for (const auto number : relay) {
                 if (!number || number > 48) throw std::runtime_error("Недопустимый канал ИСД в карте ЯГР");
-                commands.append(QStringLiteral("type=2 · num=%1").arg(number));
+                const auto actual = standDryRelay(number, swapServiceContacts);
+                if (actual == number)
+                    commands.append(QStringLiteral("type=2 · num=%1").arg(number));
+                else
+                    commands.append(QStringLiteral("type=2 · по схеме %1 · на стенде %2").arg(number).arg(actual));
             }
             wiringRows.append({value("cable"), value("signal"), value("yagr_x1"),
                 value("isd_input"), value("isd_internal"), commands.join(QStringLiteral(", "))});
             if (!route["dry_address"]) continue;
             const auto address = route["dry_address"].as<std::string>();
-            const auto check = std::find_if(checks.cbegin(), checks.cend(), [](const auto& item) {
-                return item.number == 10 && item.bits == 1;
-            });
-            if (check == checks.cend() || relay.size() != 1 || relay.front() < 25 || relay.front() > 28
+            if (relay.size() != 1 || !supportedDryRelay(relay.front())
                 || usedDryRelays.contains(relay.front()))
                 throw std::runtime_error("Неверное реле сухого контакта ЯГР‑4");
+            const bool service = relay.front() >= 29;
+            const auto check = std::find_if(checks.cbegin(), checks.cend(), [&](const auto& item) {
+                return item.bits == 1 && (service
+                    ? std::find(item.automaticDryRelays.cbegin(), item.automaticDryRelays.cend(), relay.front())
+                        != item.automaticDryRelays.cend()
+                    : item.number == 10);
+            });
+            if (check == checks.cend()) throw std::runtime_error("Нет проверки сухого контакта в карте M16");
             const auto channel = std::find(check->addresses.cbegin(), check->addresses.cend(), address);
+            const auto channelIndex = std::distance(check->addresses.cbegin(), channel);
             if (channel == check->addresses.cend()
-                || std::distance(check->addresses.cbegin(), channel) != int(relay.front()) - 25)
-                throw std::runtime_error("Адрес M16 не соответствует каналу Uск");
+                || (!service && channelIndex != int(relay.front()) - 25)
+                || (service && (static_cast<std::size_t>(channelIndex) >= check->automaticDryRelays.size()
+                    || check->automaticDryRelays[channelIndex] != relay.front())))
+                throw std::runtime_error("Адрес M16 не соответствует реле сухого контакта");
             usedDryRelays.insert(relay.front());
-            dryRoutes.push_back({std::size_t(std::distance(checks.cbegin(), check)),
-                std::size_t(std::distance(check->addresses.cbegin(), channel)), relay.front()});
+            dryRoutes.push_back({std::size_t(std::distance(checks.cbegin(), check)), std::size_t(channelIndex), relay.front()});
             dryChannel->addItem(value("signal"));
         }
     }
@@ -3806,13 +3843,39 @@ struct BrpTuWindow::Impl {
         dialog->show();
     }
 
+#if BRP_ENABLE_MANUAL_TESTS
+    // Вызывается под dataMutex: метаданные относятся к той же принятой выборке.
+    void recordServiceContactCapture(ServiceContactTrace& trace, bool complete)
+    {
+        trace.captureStartedUtc = captureStartedUtc;
+        trace.fence = captureFreshFence;
+        trace.firstGroupOrigin = captureFirstOrigin;
+        trace.capturedGroups = groupCount;
+        trace.rejectedGroups = captureRejectedGroups;
+        if (decoder && decoder->isBoardTimeFresh(std::chrono::seconds(2)))
+            trace.boardSeconds = decoder->getBoardTimeSeconds();
+        if (!complete) {
+            trace.captureError = cancelAnalog.load() ? QStringLiteral("Захват прерван.") : captureDiagnosticReason();
+            trace.partialRaw = std::move(codes.raw);
+        }
+    }
+
     void testDryContact()
     {
         if (!dryTest->isEnabled()) return;
-        const auto route = dryRoutes.at(dryChannel->currentIndex());
+        auto route = dryRoutes.at(dryChannel->currentIndex());
         const auto name = dryChannel->currentText();
+        const auto address = QString::fromStdString(checks.at(route.check).addresses.at(route.channel));
         const auto host = isdHost->text().trimmed();
         const auto rs485 = selectedPort();
+        YAML::Node profile;
+        try {
+            profile = loadStand(root);
+            route.relay = standDryRelay(route.relay, profile["isd"]["swap_service_contact_relays"].as<bool>(false));
+        } catch (const std::exception& error) {
+            appendLog(QString::fromUtf8(error.what()));
+            return;
+        }
         {
             const std::lock_guard<std::mutex> guard(dataMutex);
             activeCheck = route.check;
@@ -3820,74 +3883,127 @@ struct BrpTuWindow::Impl {
             simulatedVoltagePoint.reset();
         }
         manualIsdBusy = true;
+        cancelAnalog.store(false);
         updateCaptureControls();
-        appendLog(QStringLiteral("%1: проверка M16 · разомкнуто → замкнуто → разомкнуто.").arg(name));
+        appendLog(QStringLiteral("%1 · реле %2: разомкнуть → замкнуть → разомкнуть.")
+            .arg(name).arg(route.relay));
         auto* watcher = new QFutureWatcher<ManualIsdResult>(&window);
+        analogWatcher = watcher;
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, name] {
             const auto result = watcher->result();
+            analogWatcher = nullptr;
+            const auto stopRequest = std::exchange(analogStop, std::nullopt);
+            const bool back = std::exchange(manualDryBack, false);
             watcher->deleteLater();
             manualIsdBusy = false;
-            if (!result.confirmed) invalidateIsdPreparation();
+            if (!result.confirmed) {
+                invalidateIsdPreparation();
+                closeWhenStopped = false;
+            }
             manualIsdArm->setChecked(false);
             appendLog(QStringLiteral("%1 · %2").arg(name, result.message));
+            if (stopRequest) endSession(stopRequest->message, stopRequest->verdict);
+            if (back) page->showFlow();
             updateCaptureControls();
         });
-        watcher->setFuture(QtConcurrent::run([this, route, host, rs485] {
+        watcher->setFuture(QtConcurrent::run([this, route, host, rs485, profile, address] {
+            const bool service = route.relay >= 29;
+            std::array<ServiceContactTrace, 3> traces;
+            std::array<CodeRange, 3> windows;
+            bool cleanupConfirmed = false;
+            QString failure;
             try {
                 QLockFile lock(brpPowerLockPath());
                 lock.setStaleLockTime(0);
-                if (!lock.tryLock() || readPendingPowerOff())
+                if (!lock.tryLock() || readPendingPowerOff() || QFile::exists(pendingDryOffPath()))
                     throw std::runtime_error("Стенд занят или требуется восстановление OFF");
-                verifyStimulusSupplyOff(discoverPowerPorts(loadStand(root), rs485), rs485);
+                verifyStimulusSupplyOff(discoverPowerPorts(profile, rs485), rs485, false);
                 tu::hardware::IsdRouter router({host.toStdString()});
                 // На стенде при 150 мс в окно попадали оба состояния Uск1 и Uск4.
                 // При паузе 1 с оба канала дали устойчивые окна во всех повторных замерах.
                 constexpr auto settle = std::chrono::seconds(1);
-                const auto sample = [this] {
-                    beginFrameCapture();
+                const auto sample = [this, service](ServiceContactTrace& trace) {
+                    if (cancelAnalog.load()) return CodeRange{};
+                    beginFrameCapture(service);
                     for (;;) {
                         {
                             const std::lock_guard<std::mutex> guard(dataMutex);
-                            if (groupCount == captureGroupTarget || groupGap || captureTimedOut()) {
+                            if (cancelAnalog.load() || groupCount == captureGroupTarget || groupGap || captureTimedOut()) {
                                 reading = false;
-                                return groupCount == captureGroupTarget && !groupGap ? std::move(codes) : CodeRange{};
+                                const bool complete = !cancelAnalog.load() && groupCount == captureGroupTarget && !groupGap;
+                                if (service) recordServiceContactCapture(trace, complete);
+                                return complete ? std::move(codes) : CodeRange{};
                             }
                         }
                         std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     }
                 };
-                router.setSwitch(2, route.relay, false);
-                std::this_thread::sleep_for(settle);
-                const auto openBefore = sample();
-                if (!openBefore.count || openBefore.fillCount)
-                    return ManualIsdResult{true, QStringLiteral("До замыкания нет целого окна M16 · OFF подтверждён")};
-                CodeRange closed;
-                std::exception_ptr failure;
-                try {
-                    router.setSwitch(2, route.relay, true);
-                    std::this_thread::sleep_for(settle);
-                    closed = sample();
-                } catch (...) { failure = std::current_exception(); }
-                router.setSwitch(2, route.relay, false);
-                if (failure) std::rethrow_exception(failure);
-                std::this_thread::sleep_for(settle);
-                const auto openAfter = sample();
-                const auto describe = [](const CodeRange& window) {
-                    if (!window.count || window.fillCount) return QStringLiteral("нет целого M16");
-                    return QStringLiteral("%1–%2 (%3 отсч.)").arg(window.minimum).arg(window.maximum).arg(window.count);
+                const auto command = [&](std::size_t phase, bool on) {
+                    switchDryRelay(router, route.relay, on, service ? &traces[phase] : nullptr);
                 };
-                const auto equal = [](const CodeRange& window, unsigned expected) {
-                    return window.count && !window.fillCount && window.minimum == expected && window.maximum == expected;
-                };
-                return ManualIsdResult{true, QStringLiteral("%1 · M16 %2 → %3 → %4 · OFF подтверждён")
-                    .arg(equal(openBefore, 1) && equal(closed, 0) && equal(openAfter, 1)
-                            ? QStringLiteral("Норма") : QStringLiteral("Ожидаемый переход 1 → 0 → 1 не подтверждён"),
-                         describe(openBefore), describe(closed), describe(openAfter))};
+                rememberDryOff(host, route.relay);
+                command(0, false);
+                clearDryOff();
+                cleanupConfirmed = true;
+                std::this_thread::sleep_for(settle);
+                windows[0] = sample(traces[0]);
+                if (!cancelAnalog.load() && windows[0].count && !windows[0].fillCount) {
+                    rememberDryOff(host, route.relay);
+                    cleanupConfirmed = false;
+                    std::exception_ptr captureFailure;
+                    try {
+                        if (!cancelAnalog.load()) {
+                            command(1, true);
+                            std::this_thread::sleep_for(settle);
+                            windows[1] = sample(traces[1]);
+                        }
+                    } catch (...) { captureFailure = std::current_exception(); }
+                    command(2, false);
+                    clearDryOff();
+                    cleanupConfirmed = true;
+                    if (captureFailure) std::rethrow_exception(captureFailure);
+                    if (!cancelAnalog.load()) {
+                        std::this_thread::sleep_for(settle);
+                        windows[2] = sample(traces[2]);
+                    }
+                }
             } catch (const std::exception& error) {
-                return ManualIsdResult{false, QStringLiteral("Ошибка стенда: %1").arg(QString::fromUtf8(error.what()))};
+                failure = QString::fromUtf8(error.what());
             }
+            QStringList paths;
+            if (service) {
+                const auto diagnosticId = QStringLiteral("MANUAL_%1").arg(
+                    QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz")));
+                for (std::size_t phase = 0; phase < traces.size(); ++phase) {
+                    if (!traces[phase].exchangeCount) continue;
+                    try {
+                        paths << saveServiceContactDiagnostic(traces[phase], windows[phase], cleanupConfirmed,
+                            failure, diagnosticId, QStringLiteral("relay_%1_phase_%2").arg(route.relay).arg(phase + 1),
+                            address, route.relay, phase == 1 ? 0u : 1u);
+                    } catch (const std::exception& error) {
+                        paths << QStringLiteral("Диагностика не сохранена: %1").arg(QString::fromUtf8(error.what()));
+                    }
+                }
+            }
+            const auto describe = [](const CodeRange& sample) {
+                if (!sample.count || sample.fillCount) return QStringLiteral("нет целого M16");
+                return QStringLiteral("%1–%2 (%3 отсч.)").arg(sample.minimum).arg(sample.maximum).arg(sample.count);
+            };
+            const auto matches = [](const CodeRange& sample, unsigned expected) {
+                return !sample.fillCount && sample.matches(expected, expected);
+            };
+            const bool matched = matches(windows[0], 1) && matches(windows[1], 0) && matches(windows[2], 1);
+            auto message = QStringLiteral("%1 · M16 %2 → %3 → %4 · %5")
+                .arg(!failure.isEmpty() ? QStringLiteral("Ошибка стенда: %1").arg(failure)
+                        : matched ? QStringLiteral("Переход выбранного бита подтверждён")
+                                  : QStringLiteral("Ожидаемый переход 1 → 0 → 1 не подтверждён"),
+                    describe(windows[0]), describe(windows[1]), describe(windows[2]),
+                    cleanupConfirmed ? QStringLiteral("OFF подтверждён") : QStringLiteral("OFF не подтверждён"));
+            if (!paths.isEmpty()) message += QLatin1Char('\n') + paths.join(QLatin1Char('\n'));
+            return ManualIsdResult{cleanupConfirmed, message};
         }));
     }
+#endif
 
     void updateManualHoldTargets()
     {
@@ -5755,6 +5871,7 @@ struct BrpTuWindow::Impl {
     QString scenarioIsdHost;
     tu::hardware::IsdPreparationProgress isdPreparationProgress;
     YAML::Node discoveredStand;
+    bool swapRunServiceContacts = false;
     std::string frameChecksDigest, addressGroupDigest, discoveredStandDigest;
 #if BRP_ENABLE_MANUAL_TESTS
     MetadataService metadata;
@@ -5805,6 +5922,7 @@ struct BrpTuWindow::Impl {
     std::atomic_bool cancelManualHold{false};
     QFutureWatcher<DrivenAnalogResult>* manualHoldWatcher = nullptr;
     bool manualHoldStopStream = false, manualHoldBack = false;
+    bool manualDryBack = false;
     bool manualIsdBusy = false;
     QCheckBox* m8Invert = nullptr;
     QGroupBox* checksPanel = nullptr;

@@ -89,12 +89,14 @@ routes:
     isd_input: "X6/7,6 → 8К1,8К0"
     isd_internal: "A2 X56 · K4 23–24"
     relay: [29]
+    dry_address: M16P1A30B40C21T05P07
   - cable: ЯГР‑4
     signal: Исправность
     yagr_x1: "34 / 12–13"
     isd_input: "X6/8,6 → 8К2,8К0"
     isd_internal: "A2 X56 · K3 21–22"
     relay: [30]
+    dry_address: M16P1A30B40C21T05P08
   - cable: ЯГР‑4
     signal: Uрезерв1
     yagr_x1: "36 / 0 В гр. 5"

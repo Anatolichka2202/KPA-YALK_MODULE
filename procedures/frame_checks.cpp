@@ -67,6 +67,13 @@ void executeDryPoint(const DryPointIo& io, unsigned expected, const std::atomic_
     if (failure) std::rethrow_exception(failure);
 }
 
+unsigned standDryRelay(unsigned nominal, bool swapServiceContacts) noexcept
+{
+    if (swapServiceContacts && nominal == 29) return 30;
+    if (swapServiceContacts && nominal == 30) return 29;
+    return nominal;
+}
+
 bool PnaStimulus::voltageMatches(unsigned expected, double volts) const noexcept
 {
     return std::isfinite(volts) && (expected == 0 ? std::abs(volts) <= 1.0

@@ -149,8 +149,9 @@ void testAkipOutputStatusWithoutCurrentTelemetry()
         bool currentReadFailed = false;
         try {
             supply.readOutput();
-        } catch (const std::exception& error) {
-            currentReadFailed = QByteArray(error.what()).contains("measured current");
+        } catch (const std::exception&) {
+            // Последовательность SCPI ниже проверяет, что отказ произошёл именно на чтении тока.
+            currentReadFailed = true;
         }
         const bool confirmedOn = supply.outputEnabled();
         const bool confirmedOff = !supply.outputEnabled();
@@ -441,8 +442,10 @@ void testManualIsdConfiguration()
     auto* wiring = real.findChild<QPushButton*>("brpYagrWiring");
     auto* dry = real.findChild<QComboBox*>("brpDryContactChannel");
     auto* dryTest = real.findChild<QPushButton*>("brpDryContactTest");
-    require(wiring && dry && dry->count() == 4 && dryTest && !dryTest->isEnabled(),
-            "dry-contact checks must load four channels and require a prepared stand");
+    require(wiring && dry && dry->count() == 6 && dryTest && !dryTest->isEnabled()
+            && dry->findText(QStringLiteral("Контроль стирания")) >= 0
+            && dry->findText(QStringLiteral("Исправность")) >= 0,
+             "manual dry-contact routes must include both service channels and require a live stream");
     wiring->click();
     const auto tables = real.findChildren<QTableWidget*>();
     require(std::any_of(tables.cbegin(), tables.cend(), [](const auto* table) {

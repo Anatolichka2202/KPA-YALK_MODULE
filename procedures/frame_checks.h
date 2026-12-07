@@ -115,6 +115,7 @@ struct DryPointIo {
     std::function<void()> confirmOff;
 };
 void executeDryPoint(const DryPointIo& io, unsigned expected, const std::atomic_bool& cancelled);
+unsigned standDryRelay(unsigned nominal, bool swapServiceContacts) noexcept;
 
 // Вызывающий код отвечает за соединение с прибором и подтверждение OFF.
 // Отмена возвращает false. Таймаут или потеря выхода прерывают операцию до захвата.
