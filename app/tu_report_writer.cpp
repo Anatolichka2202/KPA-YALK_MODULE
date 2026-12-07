@@ -13,12 +13,11 @@
 #include <QLocale>
 #include <QRegularExpression>
 #include <QSaveFile>
-#include <QStringConverter>
 #include <QStringList>
-#include <QTextStream>
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <stdexcept>
 
 namespace {
@@ -55,12 +54,6 @@ QString protocolVerdict(tu::RunVerdict value)
     case tu::RunVerdict::NotRun: return QStringLiteral("НЕ ВЫПОЛНЕНО");
     }
     return QStringLiteral("НЕ ВЫПОЛНЕНО");
-}
-
-QString csvCell(QString value)
-{
-    value.replace(QLatin1Char('"'), QStringLiteral("\"\""));
-    return QStringLiteral("\"") + value + QStringLiteral("\"");
 }
 
 QString safeFilePart(QString value)
@@ -115,12 +108,6 @@ void section(QString& output, const QString& title, const QString& tu)
         .arg(tu.contains(QLatin1Char(',')) ? QStringLiteral("ы") : QString{}, tu);
 }
 
-void sectionResult(QString& output, const QString& title, tu::RunVerdict verdict)
-{
-    output += QStringLiteral("\n%1    %2\n").arg(title, protocolVerdict(verdict));
-}
-
-
 QString stepVerdict(const tu::StepRunResult& step)
 {
     if (step.forcedOk) return QStringLiteral("НОРМА · ПРИНУДИТЕЛЬНЫЙ ОК");
@@ -129,28 +116,169 @@ QString stepVerdict(const tu::StepRunResult& step)
     return step.operatorSkipped ? QStringLiteral("ПРОПУЩЕНО") : protocolVerdict(step.verdict);
 }
 
-void writeProtocolSteps(QString& output, const std::vector<tu::StepRunResult>& steps)
+QString reportNumber(double value, int precision = 3)
 {
-    for (const auto& step : steps) {
-        if (step.nodeId == "isd_off") continue;
-        const QString title = text(step.title).toUpper();
-        section(output, title, text(step.tuRequirement));
-        if (!step.message.empty()) output += text(step.message) + QLatin1Char('\n');
-        if (step.children.empty()) {
-            for (const auto& measurement : step.measurements)
-                output += QStringLiteral("  %1 · %2 · %3 %4 · %5\n")
-                    .arg(text(measurement.parameterKey), text(measurement.title), number(measurement.measured),
-                         text(measurement.unit), protocolVerdict(measurement.verdict));
-        } else {
-            writeProtocolSteps(output, step.children);
+    auto formatted = number(value, precision);
+    return formatted.replace(QLatin1Char('.'), QLatin1Char(','));
+}
+
+QString reportAttribute(const tu::MeasurementResult& value, const char* key)
+{
+    const auto found = value.attributes.find(key);
+    return found == value.attributes.end() ? QString{} : text(found->second);
+}
+
+QString displayedAttribute(const tu::MeasurementResult& value, const char* key)
+{
+    auto result = reportAttribute(value, key);
+    return result.isEmpty() ? QStringLiteral("—")
+        : result.replace(QLatin1Char('.'), QLatin1Char(','));
+}
+
+QString cleanReportMessage(const std::string& message)
+{
+    auto result = text(message).trimmed();
+    // Путь к диагностической выборке остаётся в JSON, а не в печатном протоколе.
+    result.remove(QRegularExpression(QStringLiteral(" Выборка: .*?\\.csv\\.")));
+    return result;
+}
+
+bool recorded(const tu::StepRunResult& step)
+{
+    return step.verdict != tu::RunVerdict::NotRun || !step.measurements.empty()
+        || !step.children.empty() || step.operatorSkipped || step.forcedOk;
+}
+
+QString channelTitle(const tu::StepRunResult& step)
+{
+    return text(step.title).section(QStringLiteral(" · "), 0, 0).trimmed();
+}
+
+void writeMeasurement(QString& output, const tu::MeasurementResult& value)
+{
+    const bool evaluated = value.verdict == tu::RunVerdict::Ok || value.verdict == tu::RunVerdict::Fail;
+    const auto status = value.verdict == tu::RunVerdict::Ok
+        && reportAttribute(value, "tolerance_band") == QStringLiteral("working_only")
+        ? QStringLiteral("ПРОЙДЕНО · 1,5 %") : protocolVerdict(value.verdict);
+
+    if (!reportAttribute(value, "yagr_min_v").isEmpty()
+        && !reportAttribute(value, "v7_before_v").isEmpty()) {
+        const auto error = evaluated ? reportNumber(value.measured, 6) : QStringLiteral("—");
+        output += QStringLiteral("    Уставка: %1 В    В7 до/после: %2 / %3 В    БРП: %4–%5 В    Макс. расхождение: %6 В    %7\n")
+            .arg(displayedAttribute(value, "nominal_target_v"),
+                 displayedAttribute(value, "v7_before_v"), displayedAttribute(value, "v7_after_v"),
+                 displayedAttribute(value, "yagr_min_v"), displayedAttribute(value, "yagr_max_v"),
+                 error, status);
+    } else if (!reportAttribute(value, "min").isEmpty()
+               && !reportAttribute(value, "max").isEmpty() && value.unit == "бит") {
+        output += QStringLiteral("    Ожидание: %1    Получено: %2–%3")
+            .arg(reportNumber(value.reference, 0), displayedAttribute(value, "min"),
+                 displayedAttribute(value, "max"));
+        if (!reportAttribute(value, "v7_before_v").isEmpty())
+            output += QStringLiteral("    В7 до/после: %1 / %2 В")
+                .arg(displayedAttribute(value, "v7_before_v"), displayedAttribute(value, "v7_after_v"));
+        output += QStringLiteral("    %1\n").arg(status);
+    } else {
+        output += QStringLiteral("    %1: %2 %3    %4\n")
+            .arg(text(value.title), evaluated ? reportNumber(value.measured, 3) : QStringLiteral("—"),
+                 text(value.unit), status);
+    }
+    if (!evaluated && !value.message.empty())
+        output += QStringLiteral("    %1\n").arg(cleanReportMessage(value.message));
+}
+
+QString summaryVerdict(tu::RunVerdict verdict, bool workingOnly, bool forced)
+{
+    QString label = verdict == tu::RunVerdict::Ok && workingOnly
+        ? QStringLiteral("ПРОЙДЕНО · 1,5 %") : protocolVerdict(verdict);
+    if (forced) label += QStringLiteral(" · ПРИНУДИТЕЛЬНЫЙ ОК");
+    return label;
+}
+
+void writeProtocolSteps(QString& output, const tu::ScenarioRunResult& run)
+{
+    struct Group {
+        QString requirement;
+        QStringList channels;
+        std::vector<const tu::StepRunResult*> steps;
+    };
+    std::vector<Group> groups;
+    for (const auto& step : run.steps) {
+        // Успешная служебная подготовка не является разделом ТУ.
+        if (step.nodeId == "isd_off" && (!recorded(step) || step.verdict == tu::RunVerdict::Ok))
+            continue;
+        const auto requirement = text(step.tuRequirement);
+        auto group = std::find_if(groups.begin(), groups.end(), [&](const Group& g) {
+            return !requirement.isEmpty() && g.requirement == requirement;
+        });
+        if (group == groups.end()) {
+            groups.push_back({requirement, {}, {}});
+            group = std::prev(groups.end());
         }
-        output += QStringLiteral("\n%1    %2\n").arg(title, stepVerdict(step));
+        const auto channel = channelTitle(step);
+        if (!group->channels.contains(channel)) group->channels.append(channel);
+        group->steps.push_back(&step);
+    }
+
+    const bool finished = run.finishedAt != std::chrono::system_clock::time_point{};
+    for (const auto& group : groups) {
+        if (std::none_of(group.steps.begin(), group.steps.end(),
+                        [](const auto* step) { return recorded(*step); })) continue;
+
+        const auto title = QStringLiteral("ПРОВЕРКА %1").arg(group.channels.join(QStringLiteral(", ")).toUpper());
+        section(output, title, group.requirement);
+        auto groupVerdict = tu::RunVerdict::NotRun;
+        bool groupWorking = false, groupForced = false, waiting = false;
+
+        for (const auto& channel : group.channels) {
+            auto channelVerdict = tu::RunVerdict::NotRun;
+            bool channelWorking = false, channelForced = false, channelWaiting = false, any = false;
+            for (const auto* step : group.steps) {
+                if (channelTitle(*step) != channel) continue;
+                if (!recorded(*step)) {
+                    channelWaiting = waiting = true;
+                    continue;
+                }
+                if (!any) {
+                    output += QStringLiteral("\nПроверка %1\n").arg(channel);
+                    any = true;
+                }
+                output += QStringLiteral("  %1    %2\n").arg(text(step->title), stepVerdict(*step));
+                // Родитель содержит последний фактический результат. Все попытки
+                // остаются в JSON; не повторяем их дерево в операторском TXT.
+                for (const auto& measurement : step->measurements)
+                    writeMeasurement(output, measurement);
+                if (!step->message.empty() && (step->measurements.empty()
+                    || step->verdict == tu::RunVerdict::Error
+                    || step->verdict == tu::RunVerdict::Incomplete
+                    || step->verdict == tu::RunVerdict::Aborted))
+                    output += QStringLiteral("    %1\n").arg(cleanReportMessage(step->message));
+                channelVerdict = tu::combineVerdicts(channelVerdict, step->verdict);
+                channelWorking |= tu::usedWorkingTolerance(*step);
+                channelForced |= step->forcedOk;
+            }
+            if (!any) continue;
+            if (channelWaiting && channelVerdict == tu::RunVerdict::Ok)
+                channelVerdict = tu::RunVerdict::Incomplete;
+            const auto label = channelWaiting && !finished && channelVerdict == tu::RunVerdict::Incomplete
+                ? QStringLiteral("ВЫПОЛНЯЕТСЯ") : summaryVerdict(channelVerdict, channelWorking, channelForced);
+            output += QStringLiteral("Проверка %1    %2\n").arg(channel, label);
+            groupVerdict = tu::combineVerdicts(groupVerdict, channelVerdict);
+            groupWorking |= channelWorking;
+            groupForced |= channelForced;
+        }
+
+        if (waiting && groupVerdict == tu::RunVerdict::Ok)
+            groupVerdict = tu::RunVerdict::Incomplete;
+        const auto label = waiting && !finished && groupVerdict == tu::RunVerdict::Incomplete
+            ? QStringLiteral("ВЫПОЛНЯЕТСЯ") : summaryVerdict(groupVerdict, groupWorking, groupForced);
+        output += QStringLiteral("\nРЕЗУЛЬТАТ ПРОВЕРКИ    %1\n").arg(label);
     }
 }
 
 QString makeProtocolText(const tu::ScenarioRunResult& result, const QString& operatorName)
 {
-    const QString title = QStringLiteral("РЕЗУЛЬТАТЫ КАДРОВЫХ ПРОВЕРОК БРП №%1")
+    const QString title = QStringLiteral("РЕЗУЛЬТАТЫ ПРОВЕРКИ БРП №%1")
         .arg(text(result.objectSerial));
     const auto date = result.finishedAt == std::chrono::system_clock::time_point{}
         ? result.startedAt : result.finishedAt;
@@ -160,67 +288,27 @@ QString makeProtocolText(const tu::ScenarioRunResult& result, const QString& ope
             operatorName.trimmed().isEmpty() ? QStringLiteral("не указан") : operatorName.trimmed(),
             text(result.scenarioTitle));
 
-    output += QStringLiteral("\nСБОРКА И КОНФИГУРАЦИЯ\n");
-    for (const auto& [key, value] : provenance(result))
-        output += QStringLiteral("%1 = %2\n").arg(text(key), text(value));
-
-    writeProtocolSteps(output, result.steps);
-    if (!result.events.empty()) {
-        divider(output);
-        output += QStringLiteral("ЖУРНАЛ ПРОГОНА\n");
-        for (const auto& event : result.events) {
-            const auto at = std::chrono::duration_cast<std::chrono::milliseconds>(event.timestamp.time_since_epoch());
-            output += QStringLiteral("%1 [%2] %3\n")
-                .arg(QDateTime::fromMSecsSinceEpoch(at.count()).toString(QStringLiteral("HH:mm:ss.zzz")),
-                    text(event.stage), text(event.message));
-        }
+    writeProtocolSteps(output, result);
+    // Не теряем причину реального отказа стенда, но не печатаем полный журнал.
+    for (const auto& event : result.events) {
+        if (event.verdict == tu::RunVerdict::Error
+            && (event.stage == "POWER_ON" || event.stage == "POWER_OFF"))
+            output += QStringLiteral("\nОшибка стенда: %1\n").arg(cleanReportMessage(event.message));
     }
     divider(output);
-    if (result.verdict == tu::RunVerdict::Ok && tu::usedWorkingTolerance(result))
-        output += QStringLiteral("\nИТОГ    ПРОЙДЕНО · 1,5 %\n");
-    else
-        sectionResult(output, QStringLiteral("РЕЗУЛЬТАТЫ ВЫПОЛНЕННЫХ КАДРОВЫХ ПРОВЕРОК БРП"), result.verdict);
+    const bool forced = std::any_of(result.steps.begin(), result.steps.end(),
+        [](const auto& step) { return step.forcedOk; });
+    const auto label = result.verdict == tu::RunVerdict::NotRun
+            && result.finishedAt == std::chrono::system_clock::time_point{}
+        ? QStringLiteral("ВЫПОЛНЯЕТСЯ")
+        : summaryVerdict(result.verdict, tu::usedWorkingTolerance(result), forced);
+    output += QStringLiteral("РЕЗУЛЬТАТЫ ВЫПОЛНЕННЫХ ПРОВЕРОК БРП    %1\n").arg(label);
     return output;
-}
-
-QString attributes(const tu::MeasurementResult& measurement)
-{
-    QStringList parts;
-    for (const auto& [key, value] : measurement.attributes)
-        parts << QStringLiteral("%1=%2").arg(text(key), text(value));
-    return parts.join(QStringLiteral("; "));
-}
-
-void writeCsvSteps(QTextStream& csv, const std::vector<tu::StepRunResult>& steps)
-{
-    for (const auto& step : steps) {
-        if (step.nodeId == "isd_off") continue;
-        // Пустой параметр обозначает итог пункта или попытки. Это сохраняет
-        // отказ без измерения и принудительный итог рядом с исходными данными.
-        csv << csvCell(text(step.nodeId)) << QStringLiteral(";;") << csvCell(text(step.title))
-            << QStringLiteral(";;;;;") << csvCell(stepVerdict(step)) << QLatin1Char(';')
-            << csvCell(text(step.message)) << QLatin1Char('\n');
-        if (!step.children.empty()) {
-            writeCsvSteps(csv, step.children);
-            continue;
-        }
-        for (const auto& measurement : step.measurements) {
-            csv << csvCell(text(step.nodeId)) << QLatin1Char(';')
-                << csvCell(text(measurement.parameterKey)) << QLatin1Char(';')
-                << csvCell(text(measurement.title)) << QLatin1Char(';')
-                << number(measurement.measured) << QLatin1Char(';')
-                << csvCell(text(measurement.unit)) << QLatin1Char(';')
-                << number(measurement.lowerLimit) << QLatin1Char(';') << number(measurement.upperLimit) << QLatin1Char(';')
-                << csvCell(protocolVerdict(measurement.verdict)) << QLatin1Char(';')
-                << csvCell(attributes(measurement)) << QLatin1Char('\n');
-        }
-    }
 }
 
 } // namespace
 
 namespace {
-#if BRP_ENABLE_MANUAL_TESTS
 QJsonObject measurementJson(const tu::MeasurementResult& m)
 {
     QJsonObject attrs;
@@ -259,7 +347,6 @@ qint64 timeMs(std::chrono::system_clock::time_point at)
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
 }
-#endif
 
 QString protocolPath(const tu::ScenarioRunResult& result, const QString& extension)
 {
@@ -277,15 +364,17 @@ void saveProtocolText(const QString& path, const QString& protocol)
 }
 } // namespace
 
-void writeTuProgress(const tu::ScenarioRunResult& result)
+namespace {
+void saveRunJson(const tu::ScenarioRunResult& result, const QString& operatorName)
 {
-    if (result.runId.empty()) throw std::invalid_argument("Пустой идентификатор прогона БРП");
-    saveProtocolText(protocolPath(result, QStringLiteral("txt")), makeProtocolText(result, {}));
 #if BRP_ENABLE_MANUAL_TESTS
     const QString folder = QDir(reportDirectory()).filePath(QStringLiteral("runs"));
     if (!QDir().mkpath(folder))
         throw std::runtime_error("Не удалось создать каталог истории прогонов БРП");
     const QString path = QDir(folder).filePath(safeFilePart(text(result.runId)) + QStringLiteral(".json"));
+#else
+    const QString path = protocolPath(result, QStringLiteral("json"));
+#endif
     QJsonArray steps;
     for (const auto& step : result.steps) steps.append(stepJson(step));
     QJsonArray events;
@@ -306,6 +395,7 @@ void writeTuProgress(const tu::ScenarioRunResult& result)
                             {QStringLiteral("scenario"), text(result.scenarioId)},
                             {QStringLiteral("scenario_title"), text(result.scenarioTitle)},
                             {QStringLiteral("serial"), text(result.objectSerial)},
+                            {QStringLiteral("operator"), operatorName.trimmed()},
                             {QStringLiteral("simulation"), result.scenarioId.rfind("brp.m16.sim", 0) == 0},
                             {QStringLiteral("started_ms"), timeMs(result.startedAt)},
                             {QStringLiteral("finished_ms"), result.finishedAt == std::chrono::system_clock::time_point{}
@@ -318,7 +408,14 @@ void writeTuProgress(const tu::ScenarioRunResult& result)
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
         throw std::runtime_error(QStringLiteral("Не удалось сохранить прогон: %1").arg(path).toUtf8().toStdString());
-#endif
+}
+} // namespace
+
+void writeTuProgress(const tu::ScenarioRunResult& result)
+{
+    if (result.runId.empty()) throw std::invalid_argument("Пустой идентификатор прогона БРП");
+    saveProtocolText(protocolPath(result, QStringLiteral("txt")), makeProtocolText(result, {}));
+    saveRunJson(result, {});
 }
 
 namespace {
@@ -490,41 +587,9 @@ QJsonObject readTuCheckpoint(const QString& path)
 
 QString writeTuReport(const tu::ScenarioRunResult& result, const QString& operatorName)
 {
-    const QString htmlPath = protocolPath(result, QStringLiteral("html"));
-    const QString csvPath = protocolPath(result, QStringLiteral("csv"));
-
-    const QString protocol = makeProtocolText(result, operatorName);
-
-    saveProtocolText(protocolPath(result, QStringLiteral("txt")), protocol);
-
-    QSaveFile htmlFile(htmlPath);
-    if (!htmlFile.open(QIODevice::WriteOnly | QIODevice::Text))
-        throw std::runtime_error(QStringLiteral("Не удалось открыть отчёт: %1").arg(htmlPath).toUtf8().toStdString());
-    QTextStream out(&htmlFile);
-    out.setEncoding(QStringConverter::Utf8);
-    out << QStringLiteral("<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><title>")
-        << QStringLiteral("Результаты кадровых проверок БРП").toHtmlEscaped()
-        << QStringLiteral("</title><style>@page{size:A4;margin:16mm}body{margin:0;color:#111;font-family:'Courier New',monospace;font-size:10pt;line-height:1.35}pre{margin:0;white-space:pre-wrap;word-break:normal}@media print{body{font-size:9pt}}</style></head><body><pre>")
-        << QString(protocol.toHtmlEscaped()).replace(QStringLiteral("ПРОЙДЕНО · 1,5 %"),
-            QStringLiteral("<strong style='color:#a84d00'>ПРОЙДЕНО · 1,5 %</strong>"))
-        << QStringLiteral("</pre></body></html>");
-    out.flush();
-    if (out.status() != QTextStream::Ok || !htmlFile.commit())
-        throw std::runtime_error(QStringLiteral("Не удалось сохранить отчёт: %1").arg(htmlPath).toUtf8().toStdString());
-
-    QSaveFile csvFile(csvPath);
-    if (!csvFile.open(QIODevice::WriteOnly | QIODevice::Text))
-        throw std::runtime_error(QStringLiteral("Не удалось открыть CSV: %1").arg(csvPath).toUtf8().toStdString());
-    QTextStream csv(&csvFile);
-    csv.setEncoding(QStringConverter::Utf8);
-    csv << QStringLiteral("Этап;Параметр;Наименование;Измерено;Единица;Нижняя граница;Верхняя граница;Результат;Атрибуты\n");
-    writeCsvSteps(csv, result.steps);
-    csv << csvCell(text(result.runId)) << QStringLiteral(";;") << csvCell(QStringLiteral("Итог прогона"))
-        << QStringLiteral(";;;;;") << csvCell(result.verdict == tu::RunVerdict::Ok && tu::usedWorkingTolerance(result)
-            ? QStringLiteral("ПРОЙДЕНО · 1,5 %") : protocolVerdict(result.verdict)) << QStringLiteral(";\n");
-    csv.flush();
-    if (csv.status() != QTextStream::Ok || !csvFile.commit())
-        throw std::runtime_error(QStringLiteral("Не удалось сохранить CSV: %1").arg(csvPath).toUtf8().toStdString());
-
-    return htmlPath;
+    if (result.runId.empty()) throw std::invalid_argument("Пустой идентификатор прогона БРП");
+    const auto path = protocolPath(result, QStringLiteral("txt"));
+    saveProtocolText(path, makeProtocolText(result, operatorName));
+    saveRunJson(result, operatorName);
+    return path;
 }

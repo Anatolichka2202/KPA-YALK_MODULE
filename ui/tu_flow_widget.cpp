@@ -494,7 +494,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     reportPaths_->setStyleSheet(QStringLiteral("color:#5c6974;"));
     reportLayout->addWidget(reportPaths_);
     auto* reportActions = new QHBoxLayout;
-    openReport_ = new QPushButton(QStringLiteral("Печать"), reportCard);
+    openReport_ = new QPushButton(QStringLiteral("Открыть TXT"), reportCard);
     auto* newCheck = new QPushButton(QStringLiteral("Новая проверка"), reportCard);
     auto* reportHome = new QPushButton(QStringLiteral("Вернуться"), reportCard);
     openReport_->setStyleSheet(QStringLiteral("color:#17212a;background:#eef2f5;border:1px solid #b9c4cd;"));

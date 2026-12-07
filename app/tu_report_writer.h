@@ -9,7 +9,7 @@
 #include <optional>
 #include <vector>
 
-// Текстовый протокол обновляется в ходе ТУ. JSON для просмотра истории ведётся в инженерной сборке.
+// TXT и JSON обновляются в ходе ТУ; инженерная сборка хранит JSON в каталоге истории.
 void writeTuProgress(const tu::ScenarioRunResult& result);
 #if BRP_ENABLE_MANUAL_TESTS
 QFileInfoList listTuCheckpoints();

@@ -790,9 +790,12 @@ void testScenarioAndReport()
     require(stop->isVisible() && graph->isVisible() && !manual->isVisible() && !measure->isVisible(),
         "runtime did not show the interface graph and lock unattended measurements");
     require(waitUntil([&] { return measure->isVisible(); }), "scenario did not reach operator confirmation");
-    require(readText(readLatestTranscript()).contains(QStringLiteral("ЖУРНАЛ ПРОГОНА"))
-        && readText(readLatestTranscript()).contains(QStringLiteral("Сброс ИСД")),
-        "TXT did not capture completed stages during the live run");
+    const auto liveText = readText(readLatestTranscript());
+    require(liveText.contains(QStringLiteral("ВЫПОЛНЯЕТСЯ"))
+        && liveText.contains(QStringLiteral("M16"))
+        && !liveText.contains(QStringLiteral("ЖУРНАЛ ПРОГОНА"))
+        && !liveText.contains(QStringLiteral("Сброс ИСД")),
+        "live TXT did not separate completed checks from engineering events");
     auto* bbPrRuntime = window.findChild<QPushButton*>("brpIssueBbPrRuntime");
     require(bbPrRuntime && bbPrRuntime->isVisible() && bbPrRuntime->isEnabled(),
             "BB PR output action missing from main TU runner");
@@ -817,12 +820,15 @@ void testScenarioAndReport()
             "measurement must not be restarted while Ctrl+Shift+Q remains available");
     require(waitUntil([&] { return measure->isVisible(); }), "scenario did not advance after first V7 comparison");
     const auto firstVoltageTxt = readText(readLatestTranscript());
-    require(firstVoltageTxt.contains(QStringLiteral("512 отсч."))
-        && firstVoltageTxt.contains(QStringLiteral("Макс. |Δ| мгнов."))
-        && firstVoltageTxt.contains(QStringLiteral("Макс. |Δ| по 16"))
-        && firstVoltageTxt.contains(QStringLiteral("32 окон"))
-        && firstVoltageTxt.contains(QStringLiteral("Метод допуска: среднее по 16")),
-        "TU transcript lost its sample size, both errors or the default evaluation method");
+    const auto firstVoltageJson = readText(listTuCheckpoints().first().absoluteFilePath());
+    require(firstVoltageTxt.contains(QStringLiteral("В7 до/после"))
+        && firstVoltageTxt.contains(QStringLiteral("Макс. расхождение"))
+        && !firstVoltageTxt.contains(QStringLiteral("Выборка:"))
+        && firstVoltageJson.contains(QStringLiteral("max_error_raw_v"))
+        && firstVoltageJson.contains(QStringLiteral("max_error_avg16_v"))
+        && firstVoltageJson.contains(QStringLiteral("average_window_count"))
+        && firstVoltageJson.contains(QStringLiteral("average16")),
+        "operator TXT or machine-readable measurement diagnostics are missing");
     // Имитатор по умолчанию выдаёт 0 В для точки +3,3 В.
     // Ожидаем статус «НЕПОЛНАЯ» без принудительного ОК.
     measure->click();
@@ -903,9 +909,11 @@ void testScenarioAndReport()
     const auto powerOff = checkpoint.indexOf(QStringLiteral("POWER_OFF"));
     require(powerOn >= 0 && powerOff > powerOn, "completed run lost its power lifecycle");
     const auto txt = readText(completeTxt);
-    require(txt.contains(QStringLiteral("РЕЗУЛЬТАТЫ КАДРОВЫХ ПРОВЕРОК БРП №BRP-01"))
+    require(txt.contains(QStringLiteral("РЕЗУЛЬТАТЫ ПРОВЕРКИ БРП №BRP-01"))
         && txt.contains(QStringLiteral("Имитация")) && txt.contains(QStringLiteral("ПРИНУДИТЕЛЬНЫЙ ОК"))
-        && txt.contains(QStringLiteral("M16P1A10B60C31T01"))
+        && txt.contains(QStringLiteral("Ептм"))
+        && !txt.contains(QStringLiteral("ЖУРНАЛ ПРОГОНА"))
+        && !txt.contains(QStringLiteral("build_revision = "))
         && QDir(reports.path()).entryList({QStringLiteral("TU_*.html"), QStringLiteral("TU_*.csv")},
                                           QDir::Files).isEmpty(),
         "failed run lost measurements in TXT or generated an official report");
@@ -989,12 +997,18 @@ void testOperatorBuild()
     const auto protocols = output.entryInfoList({QStringLiteral("TU_*.txt")}, QDir::Files);
     require(protocols.size() == 1, "operator build did not save its TXT");
     const auto protocol = readText(protocols.front().absoluteFilePath());
+    const auto jsonFiles = output.entryInfoList({QStringLiteral("TU_*.json")}, QDir::Files);
+    require(jsonFiles.size() == 1, "operator build did not save exactly one JSON");
+    const auto json = readText(jsonFiles.front().absoluteFilePath());
     require(protocol.contains(QStringLiteral("Ептм"))
-        && protocol.contains(QStringLiteral("Передача счётчика прекращена, приём M16 продолжается"))
-        && protocol.contains(QStringLiteral("build_revision = "))
-        && protocol.contains(QStringLiteral("frame_checks_sha256 = "))
+        && protocol.contains(QStringLiteral("ОСТАНОВЛЕНО"))
+        && !protocol.contains(QStringLiteral("build_revision = "))
+        && !protocol.contains(QStringLiteral("ЖУРНАЛ ПРОГОНА"))
+        && json.contains(QStringLiteral("build_revision"))
+        && json.contains(QStringLiteral("frame_checks_sha256"))
+        && output.entryList({QStringLiteral("TU_*.html"), QStringLiteral("TU_*.csv")}, QDir::Files).isEmpty()
         && !output.exists(QStringLiteral("runs")) && !output.exists(QStringLiteral("diagnostics")),
-        "operator protocol lacks provenance or wrote engineering history");
+        "operator output did not separate TXT and JSON or created additional exports");
     if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
     else qputenv("TU_REPORT_DIR", previous);
 }
