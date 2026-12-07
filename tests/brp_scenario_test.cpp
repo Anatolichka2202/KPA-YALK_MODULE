@@ -18,6 +18,7 @@
 #include <QDir>
 #include <QListWidget>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QProcess>
 #include "app/tu_report_writer.h"
 #include <QHostAddress>
@@ -733,6 +734,89 @@ QPushButton* action(BrpTuWindow& window, const char* property)
     throw std::runtime_error(property);
 }
 
+void testProtocolPresentation()
+{
+    const QTemporaryDir reports;
+    require(reports.isValid(), "protocol fixture directory could not be created");
+    const auto previous = qgetenv("TU_REPORT_DIR");
+    qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
+
+    tu::ScenarioRunResult run;
+    run.runId = "report-format-fixture";
+    run.objectSerial = "DEMO";
+    run.scenarioTitle = "Имитация · формат протокола";
+    run.startedAt = std::chrono::system_clock::now();
+    run.steps = {{"point1", "Канал А · точка 1", "TEST.1"},
+                 {"point2", "Канал А · точка 2", "TEST.1"},
+                 {"absent", "МЕТОДИКА_НЕ_НАЧАТА", "TEST.2"}};
+    auto& first = run.steps[0];
+    first.verdict = tu::RunVerdict::Ok;
+    tu::MeasurementResult measurement;
+    measurement.parameterKey = "internal_key";
+    measurement.title = "Измерено";
+    measurement.measured = 1.25;
+    measurement.unit = "В";
+    measurement.verdict = tu::RunVerdict::Ok;
+    first.measurements.push_back(measurement);
+    tu::StepRunResult attempt{"attempt_1", "Попытка 1", "TEST.1"};
+    attempt.verdict = tu::RunVerdict::Fail;
+    first.children.push_back(attempt);
+    attempt.nodeId = "attempt_2";
+    attempt.title = "Попытка 2";
+    attempt.verdict = tu::RunVerdict::Ok;
+    attempt.measurements = first.measurements;
+    first.children.push_back(attempt);
+    run.configuration["test_provenance"] = "fixture";
+
+    const QDir output(reports.path());
+    const auto txtPath = output.filePath(QStringLiteral("TU_report-format-fixture.txt"));
+#if BRP_ENABLE_MANUAL_TESTS
+    const auto jsonPath = output.filePath(QStringLiteral("runs/report-format-fixture.json"));
+#else
+    const auto jsonPath = output.filePath(QStringLiteral("TU_report-format-fixture.json"));
+#endif
+    writeTuProgress(run);
+    auto txt = readText(txtPath);
+    require(txt.contains(QStringLiteral("TEST.1"))
+        && txt.contains(QStringLiteral("1,250 В"))
+        && txt.contains(QStringLiteral("ВЫПОЛНЯЕТСЯ"))
+        && !txt.contains(QStringLiteral("TEST.2"))
+        && !txt.contains(QStringLiteral("МЕТОДИКА_НЕ_НАЧАТА"))
+        && !txt.contains(QStringLiteral("точка 2"))
+        && !txt.contains(QStringLiteral("Попытка 1"))
+        && !txt.contains(QStringLiteral("internal_key"))
+        && !txt.contains(QStringLiteral("test_provenance")),
+        "live TXT exposes unstarted steps, internal fields or superseded attempts");
+
+    // Реальная незавершённая попытка не должна превращаться в ожидание
+    // или в НОРМА даже при наличии других ещё не начатых точек.
+    run.steps[1].verdict = tu::RunVerdict::Incomplete;
+    run.steps[1].message = "Недостаточно данных";
+    run.verdict = tu::RunVerdict::Incomplete;
+    run.finishedAt = std::chrono::system_clock::now();
+    require(writeTuReport(run, QStringLiteral("Испытатель")) == txtPath,
+        "report action did not return the TXT path");
+    txt = readText(txtPath);
+    require(txt.contains(QStringLiteral("Недостаточно данных"))
+        && txt.contains(QStringLiteral("РЕЗУЛЬТАТ ПРОВЕРКИ    НЕ ЗАВЕРШЕНО"))
+        && !txt.contains(QStringLiteral("TEST.2")),
+        "TXT hid a recorded incomplete attempt or showed an absent method");
+
+    const auto document = QJsonDocument::fromJson(readText(jsonPath).toUtf8());
+    const auto data = document.object();
+    const auto steps = data.value(QStringLiteral("steps")).toArray();
+    require(!document.isNull() && steps.size() == 3
+        && steps.at(0).toObject().value(QStringLiteral("attempts")).toArray().size() == 2
+        && data.value(QStringLiteral("operator")).toString() == QStringLiteral("Испытатель")
+        && data.value(QStringLiteral("provenance")).toObject()
+            .value(QStringLiteral("test_provenance")).toString() == QStringLiteral("fixture"),
+        "machine-readable result lost attempts, operator or provenance");
+    require(output.entryList({QStringLiteral("TU_*.html"), QStringLiteral("TU_*.csv")}, QDir::Files).isEmpty(),
+        "obsolete report exports were created");
+    if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
+    else qputenv("TU_REPORT_DIR", previous);
+}
+
 #if BRP_ENABLE_MANUAL_TESTS
 void testScenarioAndReport()
 {
@@ -1275,6 +1359,7 @@ int main(int argc, char** argv)
         testHistoryAfterCrash();
         testPosVoltageSweep();
 #endif
+        testProtocolPresentation();
         testPreviousVoltageRemainsVisible();
         testStageSections();
 #ifdef Q_OS_LINUX

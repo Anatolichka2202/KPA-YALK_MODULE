@@ -258,20 +258,20 @@ void writeProtocolSteps(QString& output, const tu::ScenarioRunResult& run)
                 channelForced |= step->forcedOk;
             }
             if (!any) continue;
-            if (channelWaiting && channelVerdict == tu::RunVerdict::Ok)
-                channelVerdict = tu::RunVerdict::Incomplete;
-            const auto label = channelWaiting && !finished && channelVerdict == tu::RunVerdict::Incomplete
-                ? QStringLiteral("ВЫПОЛНЯЕТСЯ") : summaryVerdict(channelVerdict, channelWorking, channelForced);
+            const bool channelPendingOnly = channelWaiting && channelVerdict == tu::RunVerdict::Ok;
+            const auto displayVerdict = channelPendingOnly ? tu::RunVerdict::Incomplete : channelVerdict;
+            const auto label = channelPendingOnly && !finished
+                ? QStringLiteral("ВЫПОЛНЯЕТСЯ") : summaryVerdict(displayVerdict, channelWorking, channelForced);
             output += QStringLiteral("Проверка %1    %2\n").arg(channel, label);
             groupVerdict = tu::combineVerdicts(groupVerdict, channelVerdict);
             groupWorking |= channelWorking;
             groupForced |= channelForced;
         }
 
-        if (waiting && groupVerdict == tu::RunVerdict::Ok)
-            groupVerdict = tu::RunVerdict::Incomplete;
-        const auto label = waiting && !finished && groupVerdict == tu::RunVerdict::Incomplete
-            ? QStringLiteral("ВЫПОЛНЯЕТСЯ") : summaryVerdict(groupVerdict, groupWorking, groupForced);
+        const bool groupPendingOnly = waiting && groupVerdict == tu::RunVerdict::Ok;
+        const auto displayVerdict = groupPendingOnly ? tu::RunVerdict::Incomplete : groupVerdict;
+        const auto label = groupPendingOnly && !finished
+            ? QStringLiteral("ВЫПОЛНЯЕТСЯ") : summaryVerdict(displayVerdict, groupWorking, groupForced);
         output += QStringLiteral("\nРЕЗУЛЬТАТ ПРОВЕРКИ    %1\n").arg(label);
     }
 }
