@@ -2,6 +2,7 @@
 #include "app/tu_report_writer.h"
 
 #include "history_plot.h"
+#include "coverage_presentation.h"
 #include "address_set_model.h"
 #include "test_page.h"
 #include "tu_flow_widget.h"
@@ -4804,7 +4805,9 @@ struct BrpTuWindow::Impl {
                     const bool ok = coverageWindow.healthy() && fresh && !coverage.empty()
                         && static_cast<std::size_t>(present) == coverage.size();
                     summary += ok ? QStringLiteral(" · <b style='color:#65dba1'>НОРМА: все адреса присутствуют</b>")
-                        : QStringLiteral(" · <b style='color:#ef7474'>Контроль не подтверждён</b>");
+                        : QStringLiteral(" · <b style='color:#ef7474'>%1</b>").arg(
+                            brp::ui::coverageMessage(fresh, coverageWindow.healthy(),
+                                !coverage.empty() && static_cast<std::size_t>(present) == coverage.size()).toHtmlEscaped());
                 }
             }
             for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
@@ -5100,6 +5103,7 @@ struct BrpTuWindow::Impl {
         if (currentStage == 2 && coverageActive) {
             bool finished = false;
             bool sufficient = false;
+            bool fresh = false, windowHealthy = false;
             int missing = 0, received = 0, interruptions = 0;
             std::vector<CoveragePoint> captured;
             {
@@ -5109,9 +5113,10 @@ struct BrpTuWindow::Impl {
                 // Критерий двух окон не изменяется, за дополнительное время следим за свежестью.
                 finished = (coverageWindow.complete() && (simulation || coverageClock.elapsed() >= 4000))
                     || coverageClock.elapsed() >= 5500;
-                sufficient = coverageWindow.healthy() && (simulation ||
-                    (commonLastGroup != std::chrono::steady_clock::time_point{}
-                    && std::chrono::steady_clock::now() - commonLastGroup < std::chrono::seconds(1)));
+                windowHealthy = coverageWindow.healthy();
+                fresh = simulation || (commonLastGroup != std::chrono::steady_clock::time_point{}
+                    && std::chrono::steady_clock::now() - commonLastGroup < std::chrono::seconds(1));
+                sufficient = windowHealthy && fresh;
                 missing = coverageWindow.missing();
                 interruptions = coverageWindow.interruptions();
                 if (finished) {
@@ -5122,6 +5127,7 @@ struct BrpTuWindow::Impl {
             if (finished) {
                 std::vector<tu::MeasurementResult> measurements;
                 bool allPresent = sufficient && !captured.empty();
+                bool allAddressesHaveData = !captured.empty();
                 const auto boardSeconds = decoder->getBoardTimeSeconds();
                 for (const auto& item : captured) {
                     const auto& check = checks[item.check];
@@ -5136,18 +5142,17 @@ struct BrpTuWindow::Impl {
                         {"second_cycle_samples", std::to_string(item.samples[1].count)},
                         {"second_cycle_fill", std::to_string(item.samples[1].fillCount)}
                     };
-                    m.verdict = sufficient && presentInBothWindows(item.samples)
+                    const bool addressHasData = presentInBothWindows(item.samples);
+                    m.verdict = sufficient && addressHasData
                         ? RunVerdict::Ok : RunVerdict::Fail;
-                    m.message = !sufficient ? "Не подтверждена свежесть потока M16"
-                        : m.verdict == RunVerdict::Ok ? "Данные приняты в обоих окнах"
-                                                      : "Нет данных или только заполнение в одном из окон";
+                    m.message = brp::ui::coverageMessage(fresh, windowHealthy, addressHasData, true).toStdString();
+                    allAddressesHaveData = allAddressesHaveData && addressHasData;
                     allPresent = allPresent && m.verdict == RunVerdict::Ok;
                     measurements.push_back(std::move(m));
                 }
                 auto detail = QStringLiteral("M16: адресов %1, групп %2, пропусков %3, разрывов %4. %5.")
                     .arg(measurements.size()).arg(received).arg(missing).arg(interruptions)
-                    .arg(allPresent ? QStringLiteral("Все адреса присутствуют")
-                                    : QStringLiteral("Недостаточно свежих кадров"));
+                    .arg(brp::ui::coverageMessage(fresh, windowHealthy, allAddressesHaveData));
                 if (boardSeconds && decoder->isBoardTimeFresh(std::chrono::seconds(2)))
                     detail += QStringLiteral(" Бортовое время %1 с.").arg(*boardSeconds);
                 completeStage(allPresent ? RunVerdict::Ok : RunVerdict::Fail, detail, std::move(measurements));

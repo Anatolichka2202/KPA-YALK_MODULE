@@ -1,4 +1,5 @@
 #include "brp_tu_window.h"
+#include "coverage_presentation.h"
 #include "ui/test_page.h"
 #include "hardware/isd_router.h"
 #include "hardware/akip1160.h"
@@ -55,6 +56,26 @@ namespace {
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
+}
+
+void testCoveragePresentation()
+{
+    using brp::ui::coverageMessage;
+    require(coverageMessage(true, true, true) == QStringLiteral("Все адреса присутствуют"),
+        "successful coverage message changed");
+    require(coverageMessage(true, true, false) == QStringLiteral("Не подтверждено наличие всех адресов"),
+        "missing address data was mislabeled as stale");
+    require(coverageMessage(false, true, true) == QStringLiteral("Не подтверждена свежесть потока M16"),
+        "stale stream reason lost");
+    require(coverageMessage(true, false, true) == QStringLiteral("Не выполнен критерий окна M16"),
+        "incomplete window was mislabeled as stale");
+    require(coverageMessage(false, false, false) ==
+        QStringLiteral("Не подтверждена свежесть потока M16; Не выполнен критерий окна M16; Не подтверждено наличие всех адресов"),
+        "combined coverage reasons were lost");
+    require(coverageMessage(true, true, true, true) == QStringLiteral("Данные приняты в обоих окнах")
+        && coverageMessage(false, true, false, true) ==
+        QStringLiteral("Не подтверждена свежесть потока M16; Нет данных или только заполнение в одном из окон"),
+        "per-address coverage presentation lost a reason");
 }
 
 void testPreviousVoltageRemainsVisible()
@@ -1363,6 +1384,7 @@ int main(int argc, char** argv)
         testPosVoltageSweep();
 #endif
         testProtocolPresentation();
+        testCoveragePresentation();
         testPreviousVoltageRemainsVisible();
         testStageSections();
 #ifdef Q_OS_LINUX
