@@ -14,7 +14,6 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
-#include <QFileDialog>
 #include <QDialog>
 #include <QDir>
 #include <QListWidget>
@@ -367,65 +366,6 @@ void testIsdPreparation()
         && paths == expected.sliced(1), "ISD resume did not continue from the failed OFF");
 }
 
-template <typename Action>
-void useFileDialog(QPushButton& button, Action action)
-{
-    // Таймер живёт столько же, сколько локальные параметры теста.
-    bool handled = false;
-    QTimer timer;
-    QObject::connect(&timer, &QTimer::timeout, &timer, [&] {
-        auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
-        if (!dialog) return;
-        handled = true;
-        action(*dialog);
-        if (dialog->isVisible()) dialog->reject();
-        timer.stop();
-    });
-    timer.start(10);
-    button.click();
-    require(handled, "test did not reach the file dialog");
-}
-
-void chooseYasmFile(BrpTuWindow& window, const QString& path)
-{
-    auto* button = window.findChild<QPushButton*>("brpOpenYasmFixture");
-    require(button && button->isVisible(), "YASM import is not available");
-    useFileDialog(*button, [&](QFileDialog& dialog) {
-        if (auto* fileName = dialog.findChild<QLineEdit*>("fileNameEdit")) fileName->setText(path);
-        QMetaObject::invokeMethod(&dialog, "accept", Qt::DirectConnection);
-    });
-}
-
-QString writeYasmFixture(const QTemporaryDir& directory, const QString& name, const QByteArray& data)
-{
-    require(directory.isValid(), "YASM fixture directory not created");
-    QFile file(directory.filePath(name));
-    require(file.open(QIODevice::WriteOnly) && file.write(data) == data.size(), "YASM fixture not saved");
-    return file.fileName();
-}
-
-void testMissingPurumk()
-{
-    BrpTuWindow window(false);
-    window.show();
-    window.findChild<QPushButton*>("brpManualOpen")->click();
-    auto* mode = window.findChild<QComboBox*>("brpInterfaceMode");
-    auto* start = window.findChild<QPushButton*>("brpInterfaceStart");
-    auto* button = window.findChild<QPushButton*>("brpLaunchPurumk");
-    auto* log = window.findChild<QPlainTextEdit*>("brpLog");
-    require(mode && start && button && log, "PURUMK controls missing");
-    if (QFileInfo::exists(QDir(QCoreApplication::applicationDirPath()).filePath("PURUMK.exe"))) {
-        std::cerr << "Skipping missing-PURUMK scenario: a real executable is deployed next to CTest\n";
-        return;
-    }
-    mode->setCurrentIndex(1);
-    useFileDialog(*button, [](QFileDialog& dialog) { dialog.reject(); });
-    require(log->toPlainText().contains(QStringLiteral("PURUMK не запущена")),
-            "missing external executable was not reported");
-    mode->setCurrentIndex(0);
-    require(start->isVisible() && start->isEnabled(), "missing PURUMK blocked the RS485 controls");
-}
-
 void testManualIsdConfiguration()
 {
     // Тест проверяет только интерфейс и карту маршрутов.
@@ -523,8 +463,10 @@ void testWindow()
     require(mode && list && start && stop && capture && log && status && manual, "BRP controls are missing");
     manual->click();
     auto* bbPr = window.findChild<QPushButton*>("brpIssueBbPr");
-    auto* purumk = window.findChild<QPushButton*>("brpLaunchPurumk");
-    require(bbPr && purumk, "BB PR signal action or PURUMK launcher missing");
+    require(bbPr, "BB PR signal action missing");
+    require(!window.findChild<QPushButton*>("brpLaunchPurumk")
+        && !window.findChild<QPushButton*>("brpOpenYasmFixture"),
+        "obsolete external application controls remain in DEV");
     bbPr->click();
     require(log->toPlainText().contains(QStringLiteral("ИМИТАЦИЯ запроса выдачи")),
             "BB PR simulator incorrectly claimed physical output");
@@ -545,16 +487,7 @@ void testWindow()
     require(waitUntil([&] { return start->isEnabled(); }, 20000),
             "live RS485 counter did not release stream on operator stop");
     mode->setCurrentIndex(1);
-    const QTemporaryDir yasmFiles;
-    chooseYasmFile(window, writeYasmFixture(yasmFiles, "matched.bcfrm",
-        "<FRAME TYPE='BC'><data><sequence>B212 675C</sequence></data></FRAME>"));
-    require(log->toPlainText().contains(QStringLiteral("ЯСМ: загружено 2 слов")),
-            "valid XML fixture was not imported");
-    chooseYasmFile(window, writeYasmFixture(yasmFiles, "malformed.bcfrm",
-        "<FRAME TYPE='BC'><data><sequence>ZZZZ</sequence>"));
-    require(log->toPlainText().contains(QStringLiteral("Файл ЯСМ:"))
-        && log->toPlainText().contains(QStringLiteral("Действующий эталон ЯСМ: matched.bcfrm")),
-            "malformed fixture replaced the active reference or did not report an error");
+    require(window.findChild<QLineEdit*>("brpYasmCodes"), "independent manual input is missing");
     start->click();
     require(waitUntil([&] { return log->toPlainText().contains(QStringLiteral("ЯСМ: ожидаемая последовательность")); }),
             "YASM mode did not validate the external pattern");
@@ -1051,9 +984,8 @@ void testScenarioAndReport()
     newCheck();
     manual->click();
     mode->setCurrentIndex(1);
-    const QTemporaryDir yasmFiles;
-    chooseYasmFile(window, writeYasmFixture(yasmFiles, "different.bcfrm",
-        "<FRAME TYPE='BC'><data><sequence>2211 4433</sequence></data></FRAME>"));
+    // Независимый синтетический отрицательный сценарий ручного ввода.
+    yasmCodes->setText(QStringLiteral("3FF 3FF 3FF 3FF"));
     back->click();
     check->click();
     start->click();
@@ -1080,7 +1012,8 @@ void testOperatorBuild()
     require(!stand.findChild<QComboBox*>("brpTestScope") && !stand.findChild<QComboBox*>("brpVoltageMethod"),
             "engineering scope or evaluation method leaked into production");
     rs485Port->setCurrentIndex(-1);
-    for (const auto* name : {"brpManualOpen", "brpHistoryOpen", "brpYagrWiring", "brpIssueBbPrRuntime"})
+    for (const auto* name : {"brpManualOpen", "brpHistoryOpen", "brpYagrWiring", "brpIssueBbPrRuntime",
+                             "brpLaunchPurumk", "brpOpenYasmFixture"})
         require(!stand.findChild<QPushButton*>(name), "engineering controls leaked into production");
     auto* serial = stand.findChild<QLineEdit*>("tuManualSerial");
     serial->setText(QStringLiteral("BRP-01"));
@@ -1392,7 +1325,6 @@ int main(int argc, char** argv)
 #endif
         testIsdPreparation();
 #if BRP_ENABLE_MANUAL_TESTS
-        testMissingPurumk();
         testManualIsdConfiguration();
         testWindow();
         testScenarioAndReport();

@@ -55,14 +55,12 @@
 #include <QLineEdit>
 #include <QLockFile>
 #include <QPlainTextEdit>
-#include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QSerialPortInfo>
 #include <QTimer>
 #include <QUuid>
-#include <QXmlStreamReader>
 #include <QtConcurrentRun>
 #include <yaml-cpp/yaml.h>
 
@@ -908,38 +906,6 @@ ManualIsdResult executeManualIsdRoute(QString host, YagrRelayRoute route, bool p
     }
 }
 
-std::vector<uint16_t> readYasmFixture(const QString& path)
-{
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) throw std::runtime_error("Файл теста ЯСМ не открыт");
-    QXmlStreamReader xml(&file);
-    if (!xml.readNextStartElement() || xml.name() != QStringLiteral("FRAME")
-        || xml.attributes().value(QStringLiteral("TYPE")) != QStringLiteral("BC"))
-        throw std::runtime_error("Ожидается файл .bcfrm с кадром контроллера МКО");
-
-    std::vector<uint16_t> words;
-    while (!xml.atEnd()) {
-        xml.readNext();
-        if (!xml.isStartElement() || xml.name() != QStringLiteral("data")) continue;
-        while (xml.readNextStartElement()) {
-            if (xml.name() != QStringLiteral("sequence")) {
-                xml.skipCurrentElement();
-                continue;
-            }
-            for (const auto& token : xml.readElementText().split(
-                     QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts)) {
-                bool ok = false;
-                const auto word = token.toUInt(&ok, 16);
-                if (!ok || word > 0xFFFF || words.size() == groupWords / 2)
-                    throw std::runtime_error("Некорректные слова данных в файле .bcfrm");
-                words.push_back(static_cast<uint16_t>(word));
-            }
-        }
-    }
-    if (xml.hasError() || words.empty()) throw std::runtime_error("В файле .bcfrm отсутствует корректная последовательность данных");
-    return words;
-}
-
 struct Readiness {
     std::array<QString, 4> errors;
     YAML::Node profile;
@@ -1392,48 +1358,12 @@ struct BrpTuWindow::Impl {
         yasmCodes->setObjectName(QStringLiteral("brpYasmCodes"));
         yasmCodes->setPlaceholderText(QStringLiteral("Коды M16 из внешнего теста ЯСМ, HEX через пробел"));
         yasmCodes->setVisible(false);
-        yasmFile = new QPushButton(QStringLiteral("Открыть тест .bcfrm"), interfaceBox);
-        yasmFile->setObjectName(QStringLiteral("brpOpenYasmFixture"));
-        yasmFile->setVisible(false);
         if (simulation) {
             QStringList example;
             for (auto code : simulatedYasmPattern) example.append(QString::number(code, 16));
             yasmCodes->setText(example.join(QLatin1Char(' ')));
         }
-        auto* yasmControls = new QHBoxLayout;
-        yasmControls->addWidget(yasmCodes, 1);
-        yasmControls->addWidget(yasmFile);
-        purumk = new QPushButton(QStringLiteral("Запустить PURUMK…"), interfaceBox);
-        purumk->setObjectName(QStringLiteral("brpLaunchPurumk"));
-        purumk->setToolTip(QStringLiteral("Внешняя программа формирует сигнал; БРП отдельно проверяет приём в M16."));
-        purumk->setVisible(false);
-        purumk->setEnabled(!simulation);
-        yasmControls->addWidget(purumk);
-        interfaceLayout->addLayout(yasmControls);
-        QObject::connect(purumk, &QPushButton::clicked, &window, [this] {
-            QString program = purumkProgram;
-            if (program.isEmpty()) {
-                const auto bundled = root.filePath(QStringLiteral("PURUMK.exe"));
-                if (QFileInfo::exists(bundled)) program = bundled;
-                else program = QFileDialog::getOpenFileName(&this->window,
-                    QStringLiteral("Выберите исполняемый файл PURUMK"), root.path(),
-                    QStringLiteral("Приложение PURUMK (*.exe);;Все файлы (*)"));
-            }
-            if (program.isEmpty()) {
-                appendLog(QStringLiteral("PURUMK не запущена: исполняемый файл не выбран. Остальные проверки доступны."));
-                return;
-            }
-            if (!QFileInfo::exists(program)) {
-                appendLog(QStringLiteral("PURUMK: исполняемый файл не найден: %1").arg(program));
-                return;
-            }
-            if (QProcess::startDetached(program, {})) {
-                purumkProgram = program;
-                appendLog(QStringLiteral("PURUMK запущена. Сигнал и его наличие ещё НЕ подтверждены."));
-            } else {
-                appendLog(QStringLiteral("Не удалось запустить PURUMK: %1").arg(program));
-            }
-        });
+        interfaceLayout->addWidget(yasmCodes);
         m8Addresses = new QLineEdit(interfaceBox);
         m8Addresses->setObjectName(QStringLiteral("brpM8Addresses"));
         m8Addresses->setPlaceholderText(QStringLiteral("Адреса M08… через пробел"));
@@ -1580,24 +1510,6 @@ struct BrpTuWindow::Impl {
             if (plotView) plotView->setVisible(selectedMode() >= 2 && checked);
             updateTrendVisibility();
         });
-        QObject::connect(yasmCodes, &QLineEdit::textEdited, &window, [this] { yasmFixture.clear(); });
-        QObject::connect(yasmFile, &QPushButton::clicked, &window, [this] {
-            const auto path = QFileDialog::getOpenFileName(&this->window, QStringLiteral("Тест ЯСМ"),
-                {}, QStringLiteral("Кадр контроллера МКО (*.bcfrm)"));
-            if (path.isEmpty()) return;
-            try {
-                auto words = readYasmFixture(path);
-                (void)YasmCheck::fromBusWords(words);
-                yasmFixture = std::move(words);
-                yasmCodes->setText(QFileInfo(path).fileName());
-                appendLog(QStringLiteral("ЯСМ: загружено %1 слов эталонных данных.").arg(yasmFixture.size()));
-            } catch (const std::exception& error) {
-                appendLog(QStringLiteral("Файл ЯСМ: %1").arg(QString::fromUtf8(error.what())));
-                if (!yasmFixture.empty())
-                    appendLog(QStringLiteral("Действующий эталон ЯСМ: %1.").arg(yasmCodes->text()));
-            }
-        });
-
         status = new QLabel(simulation
             ? QStringLiteral("Синтетические кадры M16. COM-порт и стендовые приборы отключены.")
             : QStringLiteral("Подготовьте питание и подключите RS-485 и вход декодера Орбита."), interfaceBox);
@@ -1650,9 +1562,7 @@ struct BrpTuWindow::Impl {
             port->setVisible(!this->simulation && (index == 0
                 || (index == 3 && counterToCom->isChecked())));
             counterToCom->setVisible(index == 3 && !this->simulation);
-            if (purumk) purumk->setVisible(index == 1 && !this->simulation);
             yasmCodes->setVisible(index == 1);
-            yasmFile->setVisible(index == 1);
             graph->setVisible(index == 0);
             columns->setAlignment(interfaceBox, index == 0 ? Qt::Alignment{} : Qt::AlignTop);
             m8Addresses->setVisible(index >= 2);
@@ -2455,8 +2365,8 @@ struct BrpTuWindow::Impl {
         const int mode = formalInterfaceMode();
         if (!simulation && mode == 0 && page->flow()->rs485Port().isEmpty())
             error = QStringLiteral("Выберите COM-порт RS-485 на стартовом экране.");
-        else if (mode == 1 && yasmFixture.empty() && yasmCodes->text().trimmed().isEmpty())
-            error = QStringLiteral("Загрузите тест ЯСМ или укажите ожидаемые коды.");
+        else if (mode == 1 && yasmCodes->text().trimmed().isEmpty())
+            error = QStringLiteral("Укажите ожидаемые коды ЯСМ.");
         else if (bridge || stoppingStream || powerWatcher || powerTelemetryWatcher
                  || preparingIsd || manualIsdBusy || bbPrBusy || checkingRecovery || probing || meterBusy)
             error = QStringLiteral("Дождитесь завершения обращения к оборудованию.");
@@ -4374,9 +4284,7 @@ struct BrpTuWindow::Impl {
             if (stoppingStream) throw std::runtime_error("Орбита завершает предыдущий сеанс. Повторный запуск пока заблокирован.");
             if (probing) throw std::runtime_error("Дождитесь проверки приборов.");
             double sampleRate = 10'000'000;
-            if (yasmMode && !yasmFixture.empty()) {
-                yasm.emplace(YasmCheck::fromBusWords(yasmFixture));
-            } else if (yasmMode) {
+            if (yasmMode) {
                 std::vector<unsigned> expected;
                 for (const auto& item : yasmCodes->text().split(QRegularExpression(QStringLiteral("\\s+")),
                                                               Qt::SkipEmptyParts)) {
@@ -4394,15 +4302,6 @@ struct BrpTuWindow::Impl {
                 if (m8Mode) {
                     source = miltech::integration::createOrbitaM8SampleSimulator([](std::size_t word) {
                         return static_cast<uint16_t>(((word / 1024 + word % 1024) & 1023) << 1);
-                    });
-                } else if (yasmMode && !yasmFixture.empty()) {
-                    source = miltech::integration::createOrbitaSampleSimulator([](std::size_t word) {
-                        if (word % 4 != 2) return simulatedWord(word);
-                        // Независимый от загруженного эталона поток байтов МКО.
-                        // При импорте .bcfrm ЯСМ сравнивает биты данных 9:2,
-                        // а simulatedWord() выдаёт эталон ручного ввода 10-битных кодов.
-                        constexpr std::array<unsigned, 4> busBytes{0x12, 0xB2, 0x5C, 0x67};
-                        return static_cast<uint16_t>(busBytes[word / 4 % busBytes.size()] << 3);
                     });
                 } else {
                     source = miltech::integration::createOrbitaSampleSimulator(simulatedWord);
@@ -4557,7 +4456,6 @@ struct BrpTuWindow::Impl {
             if (counterToCom) counterToCom->setEnabled(false);
             if (interfaceMode) interfaceMode->setEnabled(false);
             if (yasmCodes) yasmCodes->setEnabled(false);
-            if (yasmFile) yasmFile->setEnabled(false);
             if (m8Addresses) m8Addresses->setEnabled(false);
             if (profileBar) profileBar->setEnabled(false);
             if (m8Invert) m8Invert->setEnabled(false);
@@ -5852,7 +5750,6 @@ struct BrpTuWindow::Impl {
         if (counterToCom) counterToCom->setEnabled(true);
         if (interfaceMode) interfaceMode->setEnabled(true);
         if (yasmCodes) yasmCodes->setEnabled(true);
-        if (yasmFile) yasmFile->setEnabled(true);
         if (m8Addresses) m8Addresses->setEnabled(true);
         if (profileBar) profileBar->setEnabled(true);
         if (m8Invert) m8Invert->setEnabled(true);
@@ -5978,9 +5875,7 @@ struct BrpTuWindow::Impl {
     std::atomic_bool cancelAnalog{false};
     QFutureWatcherBase* analogWatcher = nullptr;
     std::optional<DeferredStop> analogStop;
-    QPushButton *start = nullptr, *stop = nullptr, *capture = nullptr, *prepare = nullptr,
-                *yasmFile = nullptr, *purumk = nullptr;
-    QString purumkProgram;
+    QPushButton *start = nullptr, *stop = nullptr, *capture = nullptr, *prepare = nullptr;
     QLabel *status = nullptr, *details = nullptr, *manualBoardTime = nullptr;
     QFormLayout* checkForm = nullptr;
     QPlainTextEdit* log = nullptr;
@@ -6027,7 +5922,6 @@ struct BrpTuWindow::Impl {
     double rawTrendGroupStart = 0.0;
     CounterCheck counter;
     std::optional<YasmCheck> yasm;
-    std::vector<uint16_t> yasmFixture;
     bool observeCounter = false;
     bool monitorCounterActive = false;
     QPushButton* noiseButton = nullptr;
