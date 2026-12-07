@@ -225,7 +225,16 @@ void writeProtocolSteps(QString& output, const tu::ScenarioRunResult& run)
         if (std::none_of(group.steps.begin(), group.steps.end(),
                         [](const auto* step) { return recorded(*step); })) continue;
 
-        const auto title = QStringLiteral("ПРОВЕРКА %1").arg(group.channels.join(QStringLiteral(", ")).toUpper());
+        // Заголовок содержит только каналы с фактически записанными результатами.
+        // Полный перечень остаётся в группе для честной оценки незавершённого прогона.
+        QStringList recordedChannels;
+        for (const auto* step : group.steps) {
+            if (!recorded(*step)) continue;
+            const auto channel = channelTitle(*step);
+            if (!recordedChannels.contains(channel)) recordedChannels.append(channel);
+        }
+        const auto title = QStringLiteral("ПРОВЕРКА %1")
+            .arg(recordedChannels.join(QStringLiteral(", ")).toUpper());
         section(output, title, group.requirement);
         auto groupVerdict = tu::RunVerdict::NotRun;
         bool groupWorking = false, groupForced = false, waiting = false;

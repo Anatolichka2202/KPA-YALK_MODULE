@@ -748,7 +748,8 @@ void testProtocolPresentation()
     run.startedAt = std::chrono::system_clock::now();
     run.steps = {{"point1", "Канал А · точка 1", "TEST.1"},
                  {"point2", "Канал А · точка 2", "TEST.1"},
-                 {"absent", "МЕТОДИКА_НЕ_НАЧАТА", "TEST.2"}};
+                 {"absent", "МЕТОДИКА_НЕ_НАЧАТА", "TEST.2"},
+                 {"absent_same_group", "НЕ_НАЧАТЫЙ_КАНАЛ · точка 1", "TEST.1"}};
     auto& first = run.steps[0];
     first.verdict = tu::RunVerdict::Ok;
     tu::MeasurementResult measurement;
@@ -782,6 +783,7 @@ void testProtocolPresentation()
         && txt.contains(QStringLiteral("ВЫПОЛНЯЕТСЯ"))
         && !txt.contains(QStringLiteral("TEST.2"))
         && !txt.contains(QStringLiteral("МЕТОДИКА_НЕ_НАЧАТА"))
+        && !txt.contains(QStringLiteral("НЕ_НАЧАТЫЙ_КАНАЛ"))
         && !txt.contains(QStringLiteral("точка 2"))
         && !txt.contains(QStringLiteral("Попытка 1"))
         && !txt.contains(QStringLiteral("internal_key"))
@@ -799,13 +801,14 @@ void testProtocolPresentation()
     txt = readText(txtPath);
     require(txt.contains(QStringLiteral("Недостаточно данных"))
         && txt.contains(QStringLiteral("РЕЗУЛЬТАТ ПРОВЕРКИ    НЕ ЗАВЕРШЕНО"))
-        && !txt.contains(QStringLiteral("TEST.2")),
+        && !txt.contains(QStringLiteral("TEST.2"))
+        && !txt.contains(QStringLiteral("НЕ_НАЧАТЫЙ_КАНАЛ")),
         "TXT hid a recorded incomplete attempt or showed an absent method");
 
     const auto document = QJsonDocument::fromJson(readText(jsonPath).toUtf8());
     const auto data = document.object();
     const auto steps = data.value(QStringLiteral("steps")).toArray();
-    require(!document.isNull() && steps.size() == 3
+    require(!document.isNull() && steps.size() == 4
         && steps.at(0).toObject().value(QStringLiteral("attempts")).toArray().size() == 2
         && data.value(QStringLiteral("operator")).toString() == QStringLiteral("Испытатель")
         && data.value(QStringLiteral("provenance")).toObject()
