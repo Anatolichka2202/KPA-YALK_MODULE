@@ -178,7 +178,8 @@ struct TestPage::Impl {
         layout->addWidget(header);
 
         runtimeContextStrip = new QFrame(runtimePageWidget);
-        runtimeContextStrip->setFixedHeight(78);
+        runtimeContextStrip->setMinimumHeight(78);
+        runtimeContextStrip->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
         runtimeContextStrip->setProperty("panel", true);
         auto* contextLayout = new QHBoxLayout(runtimeContextStrip);
         contextLayout->setContentsMargins(16, 10, 16, 10);
@@ -290,6 +291,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         stagePageLayout->setSpacing(10);
         stageHeading = heading({}, 18, stagePage);
         stageHeading->setObjectName(QStringLiteral("brpStageHeading"));
+        stageHeading->setWordWrap(true);
         stagePageLayout->addWidget(stageHeading);
         previousVoltage = muted({}, stagePage);
         previousVoltage->setObjectName(QStringLiteral("brpPreviousVoltage"));
@@ -745,6 +747,8 @@ void TestPage::setTelemetryProfile(const QVector<TelemetryChannelDefinition>& ch
         label->setAlignment(Qt::AlignCenter);
         label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         if (channel.discrete) {
+            label->setWordWrap(true);
+            label->setMinimumHeight(34);
             impl_->telemetryGrid->addWidget(label, discrete / 4, discrete % 4);
             ++discrete;
         } else {
@@ -772,7 +776,10 @@ void TestPage::setTelemetrySnapshot(const QString& summary, const QVector<Teleme
         auto display = QStringLiteral("%1 · %2").arg(channel.name, value);
         if (reading.presenceWindows)
             display += QStringLiteral(" · %1/2 окон").arg(*reading.presenceWindows);
-        if (label->text() != display) label->setText(display);
+        if (label->text() != display) {
+            label->setText(display);
+            label->setToolTip(display + QLatin1Char('\n') + channel.address);
+        }
         label->setProperty("telemetryAvailable", available);
         label->setProperty("telemetryMinimum", available ? QVariant(*reading.minimum) : QVariant());
         label->setProperty("telemetryMaximum", available ? QVariant(*reading.maximum) : QVariant());

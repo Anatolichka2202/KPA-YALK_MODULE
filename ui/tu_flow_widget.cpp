@@ -190,6 +190,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     setStyleSheet(QStringLiteral(
         "#tuFlowWidget{background:#08131d;color:#eaf4fb;font-family:'Segoe UI';font-size:13px;}"
         "QFrame[panel='true']{background:#102333;border:1px solid #264257;border-radius:8px;}"
+        "QLabel{color:#eaf4fb;}"
         "QLabel[muted='true']{color:#8ea6b7;}"
         "QPushButton{background:#132a3d;color:#eaf4fb;border:1px solid #264257;border-radius:7px;padding:9px 14px;}"
         "QPushButton:hover{border-color:#58a5ff;background:#17334a;}"

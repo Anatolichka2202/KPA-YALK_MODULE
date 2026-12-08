@@ -129,6 +129,10 @@ void testTelemetryProfilePresentation()
         && !histogram->bars().front().valid, "operator histogram omitted missing analog channel");
     require(cells.size() == 2 && cells[1]->isVisible() && !cells[0]->isVisible(),
             "discrete indicator missing or redundant analog label visible");
+    require(cells[1]->wordWrap() && cells[1]->toolTip().contains(QStringLiteral("B · —")),
+            "discrete label must wrap and expose its complete text");
+    require(page.findChild<QLabel*>("brpStageHeading")->wordWrap(),
+            "long stage heading must wrap");
     QVector<TelemetryChannelReading> values(2);
     values[0].minimum = values[0].maximum = 0;
     page.setTelemetrySnapshot(QStringLiteral("test"), values);
@@ -1058,6 +1062,7 @@ void testScenarioAndReport()
             return continueStage->isVisible() || measure->isVisible() || completionBack->isVisible();
         }, 12000), "discrete input check did not settle");
         if (continueStage->isVisible() && !retriedFailure) {
+            saveHmiScreenshot(window, QStringLiteral("05_discrete_result_simulation"));
             retryStage->click();
             require(waitUntil([&] { return measure->isVisible(); }, 12000),
                     "retry did not restart only the failed discrete point");
@@ -1204,6 +1209,7 @@ void testOperatorBuild()
     require(waitUntil([&] {
         return simulation.findChild<QPushButton*>("brpCompletionBack")->isVisible();
     }, 20000), "report entry is missing after asynchronous stop");
+    saveHmiScreenshot(simulation, QStringLiteral("05_stopped_simulation"));
     const QDir output(reports.path());
     const auto protocols = output.entryInfoList({QStringLiteral("TU_*.txt")}, QDir::Files);
     require(protocols.size() == 1, "operator build did not save its TXT");
@@ -1232,7 +1238,11 @@ void testOperatorBuild()
     fixture.verdict = tu::RunVerdict::Ok;
     fixture.startedAt = std::chrono::system_clock::now();
     fixture.finishedAt = fixture.startedAt;
+    fixture.steps = {{"first", "Тестовый этап 1", "", tu::RunVerdict::Ok},
+                     {"second", "Тестовый этап 2", "", tu::RunVerdict::Ok}};
     completion.completeRun(fixture);
+    require(completion.findChild<QLabel*>("brpCompletionCause")->text().contains(QStringLiteral("2 из 2")),
+            "completion fixture did not show the actual step count");
     auto* entry = completion.findChild<QLineEdit*>("tuCompletionOperator");
     auto* confirmOperator = completion.findChild<QPushButton*>("brpConfirmOperator");
     require(entry && confirmOperator && entry->isVisible() && !confirmOperator->isEnabled(),
