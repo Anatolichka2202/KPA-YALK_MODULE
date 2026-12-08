@@ -1295,8 +1295,6 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
         config.portName = candidate.port.toStdString();
         config.expectedSerial = candidate.serial.toStdString();
         config.overvoltageLimitV = activeNode["ovp_v"].as<double>();
-        config.maximumVoltageV = 40.0;
-        config.maximumCurrentA = activeNode["ocp_a"].as<double>();
         tu::hardware::Akip1160 supply(config, true);
         supply.probe();
         if (supply.outputEnabled())
