@@ -9,6 +9,7 @@
 #include <QJsonArray>
 #include <QListWidget>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QSplitter>
 #include <QComboBox>
 #include <QSerialPortInfo>
@@ -346,6 +347,21 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     readinessState_ = title(QStringLiteral("ПРОВЕРКА СТЕНДА…"), 27, readyCard);
     readinessState_->setObjectName(QStringLiteral("tuReadyState"));
     readyLayout->addWidget(readinessState_);
+    readinessProgressDetail_ = muted(QString(), readyCard);
+    readinessProgressDetail_->setObjectName(QStringLiteral("tuReadyProgressDetail"));
+    readinessProgressDetail_->setTextFormat(Qt::PlainText);
+    readyLayout->addWidget(readinessProgressDetail_);
+    readinessProgress_ = new QProgressBar(readyCard);
+    readinessProgress_->setObjectName(QStringLiteral("tuReadyProgress"));
+    readinessProgress_->setTextVisible(false);
+    readinessProgress_->setFixedHeight(8);
+    readinessProgress_->setRange(0, 1);
+    readinessProgress_->setValue(0);
+    readinessProgress_->setAccessibleName(QStringLiteral("Подтверждённая готовность"));
+    readinessProgress_->setStyleSheet(QStringLiteral(
+        "QProgressBar { background:#294053; border:0; border-radius:4px; }"
+        "QProgressBar::chunk { background:#58a5ff; border-radius:4px; }"));
+    readyLayout->addWidget(readinessProgress_);
     failureDetail_ = muted(QString(), readyCard);
     failureDetail_->setObjectName(QStringLiteral("tuReadyDetail"));
     failureDetail_->setTextFormat(Qt::PlainText);
@@ -673,11 +689,22 @@ void TuFlowWidget::updateReadiness()
 {
     bool pending = false;
     bool failed = false;
+    int confirmed = 0;
+    int completed = 0;
     for (const auto& code : requiredEquipment_) {
         const int state = equipmentState_.value(code, -1);
         pending |= state < 0;
         failed |= state == 0;
+        if (state >= 0) ++completed;
+        if (state == 1) ++confirmed;
     }
+    const int total = static_cast<int>(requiredEquipment_.size());
+    // Count only results actually received; never estimate elapsed work.
+    readinessProgress_->setRange(0, qMax(1, total));
+    readinessProgress_->setValue(confirmed);
+    readinessProgressDetail_->setText(QStringLiteral("Подтверждено %1 из %2 · Получено результатов: %3")
+        .arg(confirmed).arg(total).arg(completed));
+    readinessProgress_->setAccessibleDescription(readinessProgressDetail_->text());
 
     // Always retain all observed statuses, even when another device failed.
     // Unknown is not a failure and is never presented as ready.

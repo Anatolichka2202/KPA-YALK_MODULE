@@ -11,6 +11,7 @@ class QLabel;
 class QComboBox;
 class QLineEdit;
 class QPlainTextEdit;
+class QProgressBar;
 class QPushButton;
 class QStackedWidget;
 class QTableWidget;
@@ -79,6 +80,8 @@ private:
     QLabel* scenarioState_ = nullptr;
     QLabel* serialTitle_ = nullptr;
     QLabel* readinessState_ = nullptr;
+    QProgressBar* readinessProgress_ = nullptr;
+    QLabel* readinessProgressDetail_ = nullptr;
     QLabel* failureDetail_ = nullptr;
     QPushButton* start_ = nullptr;
     QPushButton* retry_ = nullptr;

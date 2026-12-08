@@ -35,6 +35,7 @@
 #include <QInputDialog>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QTcpServer>
@@ -162,16 +163,25 @@ void testReadinessPresentation()
     const QString c = QStringLiteral("Прибор C");
     auto* detail = flow.findChild<QLabel*>("tuReadyDetail");
     auto* state = flow.findChild<QLabel*>("tuReadyState");
+    auto* progress = flow.findChild<QProgressBar*>("tuReadyProgress");
+    auto* progressDetail = flow.findChild<QLabel*>("tuReadyProgressDetail");
     QPushButton* start = nullptr;
     for (auto* button : flow.findChildren<QPushButton*>())
         if (button->property("tuStartAction").toBool()) start = button;
-    require(detail && state && start, "readiness widgets missing");
+    require(detail && state && start && progress && progressDetail, "readiness widgets missing");
 
-    flow.beginStandCheck(QStringLiteral("TEST"), {a, b, c});
+    flow.beginStandCheck(QStringLiteral("TEST"), {a, b, c, a});
+    require(progress->maximum() == 3 && progress->value() == 0,
+        "readiness progress must count unique pending items");
     require(!start->isVisible() && detail->text().contains(a + QStringLiteral(" · ожидание")),
         "unknown equipment incorrectly presented as ready");
     flow.setEquipmentStatus(a, true, QStringLiteral("идентификатор A"));
+    require(progress->value() == 1, "confirmed result did not advance progress");
+    flow.setEquipmentStatus(a, true, QStringLiteral("идентификатор A"));
+    require(progress->value() == 1, "duplicate result advanced progress twice");
     flow.setEquipmentStatus(b, false, QStringLiteral("не совпал идентификатор"));
+    require(progress->value() == 1 && progressDetail->text().contains(QStringLiteral("Получено результатов: 2")),
+        "failed result counted as confirmed");
     require(state->text() == QStringLiteral("СТЕНД НЕ ГОТОВ") && !start->isVisible()
         && detail->text().contains(a + QStringLiteral(" · готово"))
         && detail->text().contains(b + QStringLiteral(" · ошибка"))
@@ -179,12 +189,15 @@ void testReadinessPresentation()
         && detail->text().contains(QStringLiteral("не совпал идентификатор")),
         "one error obscured other device states");
     flow.setEquipmentStatus(b, true);
+    require(progress->value() == 2, "corrected result did not advance confirmed progress");
     require(!start->isVisible() && state->text() == QStringLiteral("ОБНАРУЖЕНИЕ ОБОРУДОВАНИЯ…"),
         "corrected error left stale terminal status");
     flow.setEquipmentStatus(c, true);
+    require(progress->value() == progress->maximum(), "all confirmed results did not complete progress");
     require(start->isVisible() && state->text() == QStringLiteral("СТЕНД ГОТОВ"),
         "confirmed equipment not presented as ready");
     flow.beginStandCheck(QStringLiteral("TEST"), {a, b, c});
+    require(progress->value() == 0, "repeat retained previous progress");
     require(!start->isVisible() && !detail->text().contains(QStringLiteral("идентификатор A"))
         && !detail->text().contains(QStringLiteral(" · готово")),
         "previous equipment result leaked into repeat");
