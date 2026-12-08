@@ -1303,6 +1303,11 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
             throw std::runtime_error("Нет подтверждённого ограничения тока идентификации 5 мА.");
         supply.configureProtectionOff(activeNode["ovp_v"].as<double>(),
                                       activeNode["ocp_a"].as<double>());
+        // Prepare a single clean VISA session while the stimulus is OFF.
+        auto meter = loadV7(root);
+        meter.visa.timeoutMilliseconds = std::min(meter.visa.timeoutMilliseconds, 3000u);
+        tu::hardware::VisaInstrument meterSession(meter.visa);
+        tu::hardware::prepareV7Session(meterSession);
         rememberPendingPowerOff(config);
         try {
             supply.setCurrentLimit(currentLimit);
@@ -1316,10 +1321,8 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
                 throw std::runtime_error("Недопустимые параметры стабилизации В7.");
             std::atomic_bool cancelled{false};
             const bool matched = waitForStableVoltage([&] {
-                const auto reading = readMeter(root);
-                if (!reading.error.isEmpty())
-                    throw std::runtime_error(reading.error.toStdString());
-                return std::isfinite(reading.volts) && std::abs(reading.volts - 1.0) <= 0.1;
+                const double volts = tu::hardware::readV7Voltage(meterSession, meter.dcVoltageCommand);
+                return std::isfinite(volts) && std::abs(volts - 1.0) <= 0.1;
             }, cancelled, timeout, poll, stable);
             checkedOff(supply, config);
             return matched;
