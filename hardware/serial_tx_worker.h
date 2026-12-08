@@ -18,7 +18,8 @@ public:
     using PacketFactory = std::function<QByteArray()>;
 
     SerialTxWorker(QString portName, int baudRate, int intervalMs,
-                   std::atomic_bool& stopRequested, PacketFactory nextPacket);
+                   std::atomic_bool& stopRequested, PacketFactory nextPacket,
+                   int maxRunMs = 0);
     ~SerialTxWorker() override;
 
     QString lastError() const;
@@ -32,6 +33,7 @@ private:
     QString portName_;
     int baudRate_;
     int intervalMs_;
+    int maxRunMs_;
     std::atomic_bool& stopRequested_;
     PacketFactory nextPacket_;
     mutable std::mutex errorMutex_;

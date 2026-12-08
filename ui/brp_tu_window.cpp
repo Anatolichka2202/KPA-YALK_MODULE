@@ -5015,7 +5015,7 @@ struct BrpTuWindow::Impl {
                         const auto bytes = counterBytes(next, 128);
                         return QByteArray(reinterpret_cast<const char*>(bytes.data()),
                                           static_cast<qsizetype>(bytes.size()));
-                    });
+                    }, counterTimeoutMs + 2000);
                 counterTxWorker->start();
             }
             updateScenario();
@@ -5604,15 +5604,17 @@ struct BrpTuWindow::Impl {
                 .arg(latest ? QString::number(*latest) : QStringLiteral("нет принятого кода"))
                 .arg(groups).arg(marked).arg(pairs).arg(breaks).arg(consecutive)
                 .arg(passed ? QStringLiteral("ДВА ПЕРИОДА ПОДТВЕРЖДЕНЫ")
-                            : QStringLiteral("проверка продолжается")));
+                    : counterTimeoutLogged ? QStringLiteral("ТАЙМАУТ · ПЕРЕДАЧА ОСТАНОВЛЕНА")
+                                           : QStringLiteral("проверка продолжается")));
             if (passed && !counterResultLogged && counterTransmissionStopped()) {
                 stopCounterTransmission();
                 counterResultLogged = true;
                 appendLog(QStringLiteral("RS-485: два периода 0–1023 подтверждены. Передача счётчика прекращена, приём M16 продолжается."));
             } else if (!passed && !counterTimeoutLogged && gateClock.elapsed() >= counterTimeoutMs) {
                 counterTimeoutLogged = true;
-                appendLog(QStringLiteral("RS-485: за первые 5 с критерий двух периодов не выполнен. "
-                    "Мониторинг продолжается; смотрите число групп M16 и принятых кодов."));
+                stopCounterTransmission();
+                appendLog(QStringLiteral("RS-485: за 5 с критерий двух периодов не выполнен. "
+                    "Передача счётчика остановлена, пассивный приём M16 продолжается."));
             }
             return;
         }

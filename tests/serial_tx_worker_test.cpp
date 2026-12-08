@@ -83,6 +83,23 @@ int main(int argc, char** argv)
         const auto completed = packets.load();
         QThread::msleep(30);
         require(packets.load() == completed, "packets generated after worker completion");
+
+        // An unresponsive UI or missing decoded reply must never leave TX endless.
+        stop.store(false);
+        std::atomic_int limitedPackets{0};
+        SerialTxWorker limited(QString::fromLocal8Bit(slave), 500000, 10, stop, [&] {
+            ++limitedPackets;
+            return QByteArray("abc");
+        }, 120);
+        limited.start();
+        require(limited.wait(3000), "TX safety deadline did not stop the worker");
+        require(!stop.load() && limitedPackets.load() > 0,
+                "deadline test did not exercise autonomous active transmission");
+        require(limited.lastError().contains(QStringLiteral("превышен предел времени")),
+                "TX safety deadline reason was lost");
+        const auto expiredCount = limitedPackets.load();
+        QThread::msleep(30);
+        require(limitedPackets.load() == expiredCount, "packets continued after deadline");
 #endif
         return 0;
     } catch (const std::exception& e) {

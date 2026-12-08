@@ -1,5 +1,6 @@
 #include "serial_tx_worker.h"
 
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QSerialPort>
 #include <QTimer>
@@ -10,9 +11,10 @@
 namespace tu::hardware {
 
 SerialTxWorker::SerialTxWorker(QString portName, int baudRate, int intervalMs,
-                               std::atomic_bool& stopRequested, PacketFactory nextPacket)
+                               std::atomic_bool& stopRequested, PacketFactory nextPacket,
+                               int maxRunMs)
     : portName_(std::move(portName)), baudRate_(baudRate), intervalMs_(intervalMs),
-      stopRequested_(stopRequested), nextPacket_(std::move(nextPacket))
+      maxRunMs_(maxRunMs), stopRequested_(stopRequested), nextPacket_(std::move(nextPacket))
 {
     setObjectName(QStringLiteral("RS485 TX"));
 }
@@ -50,10 +52,18 @@ void SerialTxWorker::run()
         }
 
         QEventLoop loop;
+        QElapsedTimer duration;
+        duration.start();
         QTimer timer;
         timer.setTimerType(Qt::PreciseTimer);
         QObject::connect(&timer, &QTimer::timeout, &loop, [&] {
             if (stopRequested_.load()) {
+                loop.quit();
+                return;
+            }
+            // Safety limit belongs to the TX thread, not the GUI refresh loop.
+            if (maxRunMs_ > 0 && duration.elapsed() >= maxRunMs_) {
+                setError(QStringLiteral("RS-485: превышен предел времени передачи (%1 мс)").arg(maxRunMs_));
                 loop.quit();
                 return;
             }
