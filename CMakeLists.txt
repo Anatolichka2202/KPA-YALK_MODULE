@@ -179,7 +179,7 @@ if(BUILD_TESTING)
 
     qt_add_executable(brp_scenario_test tests/brp_scenario_test.cpp)
     target_link_libraries(brp_scenario_test PRIVATE
-        brp_ui tu_hardware Qt6::Network Qt6::Concurrent)
+        brp_ui orbita tu_hardware Qt6::Network Qt6::Concurrent)
     add_dependencies(brp_scenario_test brp_runtime_data)
     add_test(NAME brp.scenario COMMAND brp_scenario_test -platform offscreen)
     set_tests_properties(brp.scenario PROPERTIES TIMEOUT 120)
