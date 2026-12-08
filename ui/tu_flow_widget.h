@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QStringList>
 #include <QWidget>
+#include <QVector>
 
 #include "model/run_types.h"
 
@@ -13,6 +14,14 @@ class QPlainTextEdit;
 class QPushButton;
 class QStackedWidget;
 class QTableWidget;
+
+#if BRP_ENABLE_MANUAL_TESTS
+struct EngineeringTestChoice {
+    QString address;
+    QString name;
+    int group = 0;
+};
+#endif
 
 class TuFlowWidget final : public QWidget
 {
@@ -29,7 +38,11 @@ public:
     void setRs485Selection(bool visible, const QString& defaultPort = {});
     QString rs485Port() const;
     bool voltageAverageEnabled() const;
-    int testScope() const; // 0: весь БРП, 3/4: инженерный прогон ячейки.
+    int testScope() const; // 0: весь БРП, 3/4: ячейка, -1: выбранные проверки.
+    QStringList selectedTestAddresses() const;
+#if BRP_ENABLE_MANUAL_TESTS
+    void setEngineeringTestChoices(const QVector<EngineeringTestChoice>& choices);
+#endif
 
 signals:
     void manualRequested();
@@ -55,6 +68,10 @@ private:
 #if BRP_ENABLE_MANUAL_TESTS
     QComboBox* voltageMethod_ = nullptr;
     QComboBox* testScope_ = nullptr;
+    QPushButton* editTestScope_ = nullptr;
+    QVector<EngineeringTestChoice> engineeringChoices_;
+    QStringList selectedAddresses_;
+    void editEngineeringTestSelection();
 #endif
     QLabel* rs485Label_ = nullptr;
     QLineEdit* manualSerial_ = nullptr;

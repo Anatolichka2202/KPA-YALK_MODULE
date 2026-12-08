@@ -24,6 +24,7 @@
 #include <QStackedWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -270,7 +271,15 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     testScope_->addItem(QStringLiteral("ЯГР-4 + общие проверки"), 4);
     scopeLabel->setBuddy(testScope_);
     serialLayout->addWidget(scopeLabel);
-    serialLayout->addWidget(testScope_);
+    auto* scopeRow = new QHBoxLayout;
+    scopeRow->addWidget(testScope_, 1);
+    editTestScope_ = new QPushButton(QStringLiteral("Выбрать проверки…"), serialCard);
+    editTestScope_->setObjectName(QStringLiteral("brpEditTestScope"));
+    editTestScope_->setEnabled(false);
+    scopeRow->addWidget(editTestScope_);
+    serialLayout->addLayout(scopeRow);
+    connect(editTestScope_, &QPushButton::clicked, this, &TuFlowWidget::editEngineeringTestSelection);
+    connect(testScope_, &QComboBox::currentIndexChanged, this, [this] { updateSelectionAvailability(); });
 #endif
     serialCard->setStyleSheet(QStringLiteral(
         "#tuSerialEntry QPushButton#primary:disabled{background:#0e1e2c;color:#8ea6b7;border-color:#264257;}"
@@ -655,7 +664,8 @@ QString TuFlowWidget::selectedSerial() const
 
 void TuFlowWidget::updateSelectionAvailability()
 {
-    check_->setEnabled(scenarioAvailable_ && !selectedSerial().isEmpty());
+    check_->setEnabled(scenarioAvailable_ && !selectedSerial().isEmpty()
+        && (testScope() != -1 || !selectedTestAddresses().isEmpty()));
 }
 
 void TuFlowWidget::updateReadiness()
@@ -754,6 +764,7 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
     const auto scenario = QString::fromStdString(result.scenarioId);
     if (scenario.endsWith(QStringLiteral(".yagr3"))) summary.append(QStringLiteral("Объём проверки — ЯГР-3"));
     if (scenario.endsWith(QStringLiteral(".yagr4"))) summary.append(QStringLiteral("Объём проверки — ЯГР-4"));
+    if (scenario.endsWith(QStringLiteral(".selected"))) summary.append(QStringLiteral("Выборочный инженерный прогон"));
     summary.append(QStringLiteral("Пройдено этапов %1 из %2.").arg(passed).arg(result.steps.size()));
     if (warnings) summary.append(QStringLiteral("Выше ориентира 1 %, в допуске 1,5 % — %1.").arg(warnings));
     // На итоговом экране достаточно одной причины. Полный текст доступен по кнопке.
@@ -791,7 +802,8 @@ void TuFlowWidget::showReport()
     auto serial = result_.scenarioId.rfind("brp.m16.sim", 0) == 0
         ? QStringLiteral("БРП: SN %1 · имитация").arg(activeSerial_)
         : QStringLiteral("БРП: SN %1").arg(activeSerial_);
-    if (result_.scenarioId.find(".yagr") != std::string::npos)
+    if (result_.scenarioId.find(".yagr") != std::string::npos
+        || result_.scenarioId.find(".selected") != std::string::npos)
         serial += QStringLiteral(" · ") + QString::fromStdString(result_.scenarioTitle);
     reportSerial_->setText(serial);
     reportOperator_->setText(QStringLiteral("Оператор: %1").arg(activeOperator_));
@@ -878,6 +890,111 @@ int TuFlowWidget::testScope() const
     return 0;
 #endif
 }
+
+QStringList TuFlowWidget::selectedTestAddresses() const
+{
+#if BRP_ENABLE_MANUAL_TESTS
+    return testScope() == -1 ? selectedAddresses_ : QStringList{};
+#else
+    return {};
+#endif
+}
+
+#if BRP_ENABLE_MANUAL_TESTS
+void TuFlowWidget::setEngineeringTestChoices(const QVector<EngineeringTestChoice>& choices)
+{
+    engineeringChoices_ = choices;
+    selectedAddresses_.clear();
+    const auto custom = testScope_->findData(-1);
+    if (custom >= 0) testScope_->removeItem(custom);
+    testScope_->setCurrentIndex(testScope_->findData(0));
+    editTestScope_->setEnabled(!engineeringChoices_.isEmpty());
+}
+
+void TuFlowWidget::editEngineeringTestSelection()
+{
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("brpTestSelectionDialog"));
+    dialog.setWindowTitle(QStringLiteral("Выбор автоматических проверок"));
+    dialog.resize(510, 560);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* note = muted(QStringLiteral("Общие проверки и подготовка стенда выполняются всегда. Выберите измерительные проверки."), &dialog);
+    layout->addWidget(note);
+    auto* tools = new QHBoxLayout;
+    auto* all = new QPushButton(QStringLiteral("Все"), &dialog);
+    auto* none = new QPushButton(QStringLiteral("Снять выбор"), &dialog);
+    tools->addWidget(all);
+    tools->addWidget(none);
+    tools->addStretch();
+    layout->addLayout(tools);
+    auto* tree = new QTreeWidget(&dialog);
+    tree->setObjectName(QStringLiteral("brpTestSelectionTree"));
+    tree->setHeaderHidden(true);
+    tree->setRootIsDecorated(true);
+    tree->setSelectionMode(QAbstractItemView::NoSelection);
+    tree->setStyleSheet(QStringLiteral("QTreeWidget{background:#102333;color:#eaf4fb;border:1px solid #264257;border-radius:6px;}"
+        "QTreeWidget::item{min-height:26px;}"));
+    layout->addWidget(tree, 1);
+    QHash<int, QTreeWidgetItem*> groups;
+    QVector<QTreeWidgetItem*> leaves;
+    const auto scope = testScope();
+    for (const auto& choice : engineeringChoices_) {
+        if (!groups.contains(choice.group)) {
+            const auto groupName = choice.group == 3 || choice.group == 4
+                ? QStringLiteral("ЯГР-%1").arg(choice.group) : QStringLiteral("Другие проверки");
+            auto* group = new QTreeWidgetItem(tree, {groupName});
+            group->setFlags(group->flags() | Qt::ItemIsUserCheckable | Qt::ItemIsAutoTristate);
+            groups.insert(choice.group, group);
+        }
+        auto* item = new QTreeWidgetItem(groups.value(choice.group), {choice.name});
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        item->setData(0, Qt::UserRole, choice.address);
+        item->setToolTip(0, choice.address);
+        item->setCheckState(0, (scope == 0 || scope == choice.group
+            || (scope == -1 && selectedAddresses_.contains(choice.address))) ? Qt::Checked : Qt::Unchecked);
+        leaves.append(item);
+    }
+    tree->expandAll();
+    auto* count = muted({}, &dialog);
+    layout->addWidget(count);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("Применить"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("Отмена"));
+    layout->addWidget(buttons);
+    const auto refreshCount = [&] {
+        int selected = 0;
+        for (const auto* item : leaves) if (item->checkState(0) == Qt::Checked) ++selected;
+        count->setText(QStringLiteral("Выбрано: %1 из %2").arg(selected).arg(leaves.size()));
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(selected > 0);
+    };
+    connect(tree, &QTreeWidget::itemChanged, &dialog, [&](QTreeWidgetItem*, int) { refreshCount(); });
+    connect(all, &QPushButton::clicked, &dialog, [&] {
+        for (auto* item : leaves) item->setCheckState(0, Qt::Checked);
+    });
+    connect(none, &QPushButton::clicked, &dialog, [&] {
+        for (auto* item : leaves) item->setCheckState(0, Qt::Unchecked);
+    });
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    refreshCount();
+    if (dialog.exec() != QDialog::Accepted) return;
+    QStringList selected;
+    for (const auto* item : leaves) if (item->checkState(0) == Qt::Checked)
+        selected.append(item->data(0, Qt::UserRole).toString());
+    if (selected.isEmpty()) return;
+    selectedAddresses_ = selected;
+    const auto label = QStringLiteral("Выбранные проверки (%1)").arg(selected.size());
+    auto index = testScope_->findData(-1);
+    if (index < 0) {
+        testScope_->addItem(label, -1);
+        index = testScope_->findData(-1);
+    } else {
+        testScope_->setItemText(index, label);
+    }
+    testScope_->setCurrentIndex(index);
+    updateSelectionAvailability();
+}
+#endif
 
 QString TuFlowWidget::rs485Port() const
 {

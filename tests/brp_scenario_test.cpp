@@ -18,6 +18,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QDialog>
+#include <QDialogButtonBox>
+#include <QTreeWidget>
 #include <QDir>
 #include <QListWidget>
 #include <QJsonArray>
@@ -1173,7 +1175,8 @@ void testOperatorBuild()
     stand.show();
     auto* rs485Port = stand.findChild<QComboBox*>("brpRs485Port");
     require(rs485Port && rs485Port->isVisible(), "RS-485 port is missing");
-    require(!stand.findChild<QComboBox*>("brpTestScope") && !stand.findChild<QComboBox*>("brpVoltageMethod"),
+    require(!stand.findChild<QComboBox*>("brpTestScope") && !stand.findChild<QComboBox*>("brpVoltageMethod")
+        && !stand.findChild<QPushButton*>("brpEditTestScope"),
             "engineering scope or evaluation method leaked into production");
     require(!stand.findChild<QWidget*>("tuReportPage") && !stand.findChild<QTableWidget*>("tuReportTable"),
             "separate reporting tool leaked into operator build");
@@ -1268,6 +1271,105 @@ void startHistoryRun(BrpTuWindow& window, const QString& serial)
     window.findChild<QLineEdit*>("tuManualSerial")->setText(serial);
     action(window, "tuStandAction")->click();
     action(window, "tuStartAction")->click();
+}
+
+void testEngineeringSelection()
+{
+    // Test the selector with neutral fixture entries, independently of equipment.
+    TuFlowWidget flow;
+    flow.setEngineeringTestChoices({{QStringLiteral("a"), QStringLiteral("Test A"), 3},
+                                    {QStringLiteral("b"), QStringLiteral("Test B"), 3},
+                                    {QStringLiteral("c"), QStringLiteral("Test C"), 4}});
+    flow.show();
+    auto* scope = flow.findChild<QComboBox*>("brpTestScope");
+    auto* edit = flow.findChild<QPushButton*>("brpEditTestScope");
+    require(scope && edit && edit->isEnabled() && flow.testScope() == 0, "selection not initialized");
+    bool inspected = false;
+    QTimer::singleShot(0, &flow, [&] {
+        auto* dialog = flow.findChild<QDialog*>("brpTestSelectionDialog");
+        if (!dialog) return;
+        auto* tree = dialog->findChild<QTreeWidget*>("brpTestSelectionTree");
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        if (!tree || !buttons || tree->topLevelItemCount() != 2) { dialog->reject(); return; }
+        for (int i = 0; i < tree->topLevelItemCount(); ++i)
+            for (int j = 0; j < tree->topLevelItem(i)->childCount(); ++j)
+                tree->topLevelItem(i)->child(j)->setCheckState(0, Qt::Unchecked);
+        const bool emptyRejected = !buttons->button(QDialogButtonBox::Ok)->isEnabled();
+        tree->topLevelItem(0)->child(1)->setCheckState(0, Qt::Checked);
+        tree->topLevelItem(1)->child(0)->setCheckState(0, Qt::Checked);
+        inspected = emptyRejected && buttons->button(QDialogButtonBox::Ok)->isEnabled();
+        dialog->accept();
+    });
+    edit->click();
+    require(inspected && flow.testScope() == -1
+        && flow.selectedTestAddresses() == QStringList({QStringLiteral("b"), QStringLiteral("c")}),
+        "custom selection lost identity or accepted an empty scope");
+    QTimer::singleShot(0, &flow, [&] {
+        if (auto* dialog = flow.findChild<QDialog*>("brpTestSelectionDialog")) dialog->reject();
+    });
+    edit->click();
+    require(flow.selectedTestAddresses().size() == 2, "cancel changed selection");
+    scope->setCurrentIndex(scope->findData(0));
+    require(flow.testScope() == 0 && flow.selectedTestAddresses().isEmpty(), "full scope retained custom filter");
+    scope->setCurrentIndex(scope->findData(3));
+    require(flow.testScope() == 3 && flow.selectedTestAddresses().isEmpty(), "group scope retained custom filter");
+}
+
+void testSelectedScenarioComposition()
+{
+    const QTemporaryDir reports;
+    require(reports.isValid(), "selected scenario fixture directory missing");
+    const auto previous = qgetenv("TU_REPORT_DIR");
+    qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
+    BrpTuWindow window(true);
+    window.show();
+    auto* edit = window.findChild<QPushButton*>("brpEditTestScope");
+    require(edit && edit->isEnabled(), "validated profile did not populate selector");
+    QStringList names;
+    QStringList addresses;
+    QTimer::singleShot(0, &window, [&] {
+        auto* dialog = window.findChild<QDialog*>("brpTestSelectionDialog");
+        if (!dialog) return;
+        auto* tree = dialog->findChild<QTreeWidget*>("brpTestSelectionTree");
+        if (!tree) { dialog->reject(); return; }
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+            auto* group = tree->topLevelItem(i);
+            for (int j = 0; j < group->childCount(); ++j) {
+                auto* item = group->child(j);
+                const bool selected = item->text(0) == QStringLiteral("ПОС3")
+                    || item->text(0) == QStringLiteral("Uск2");
+                item->setCheckState(0, selected ? Qt::Checked : Qt::Unchecked);
+                if (selected) {
+                    names.append(item->text(0));
+                    addresses.append(item->data(0, Qt::UserRole).toString());
+                }
+            }
+        }
+        dialog->accept();
+    });
+    edit->click();
+    require(names.size() == 2 && addresses.size() == 2, "selector omitted existing checks");
+    startHistoryRun(window, QStringLiteral("BRP-SELECTED-SIM"));
+    const auto files = listTuCheckpoints();
+    require(files.size() == 1, "selected scenario checkpoint missing");
+    const auto run = readTuCheckpoint(files.first().absoluteFilePath());
+    require(run.value("scenario").toString() == QStringLiteral("brp.m16.sim.selected"),
+        "selected scenario misidentified");
+    require(run.value("provenance").toObject().value("engineering_test_selection").toString()
+        == addresses.join(QLatin1Char(';')), "selected scenario provenance missing");
+    const auto steps = run.value("steps").toArray();
+    require(steps.size() == 7, "selected scope must retain common steps and selected measurement points");
+    for (int i = 3; i < 7; ++i) {
+        const auto title = steps.at(i).toObject().value("title").toString();
+        require(title.startsWith(i < 5 ? names.at(0) : names.at(1)),
+            "unselected measurement leaked into selected scenario");
+    }
+    action(window, "tuStopAction")->click();
+    require(waitUntil([&] {
+        return window.findChild<QPushButton*>("brpCompletionBack")->isVisible();
+    }, 20000), "selected simulated scenario did not stop");
+    if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
+    else qputenv("TU_REPORT_DIR", previous);
 }
 
 void testPosVoltageSweep()
@@ -1520,6 +1622,8 @@ int main(int argc, char** argv)
             return application.exec();
         }
         testHistoryAfterCrash();
+        testEngineeringSelection();
+        testSelectedScenarioComposition();
         testPosVoltageSweep();
 #endif
         testProtocolPresentation();

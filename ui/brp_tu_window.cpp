@@ -2118,6 +2118,18 @@ struct BrpTuWindow::Impl {
                 QString::fromStdString(spec.name), checks[checkIndex].bits == 1});
         }
         page->setTelemetryProfile(telemetryProfile);
+#if BRP_ENABLE_MANUAL_TESTS
+        QVector<EngineeringTestChoice> choices;
+        for (std::size_t i = 0; i < channels.size(); ++i) {
+            const auto [checkIndex, channel] = channels[i];
+            const auto& check = checks[checkIndex];
+            if (check.voltagePointRequirement.empty() && check.bits != 1) continue;
+            const auto& spec = addresses[i];
+            const int group = check.cell == "ЯГР1" ? 3 : check.cell == "ЯГР2" ? 4 : 0;
+            choices.append({QString::fromStdString(spec.address), QString::fromStdString(spec.name), group});
+        }
+        page->flow()->setEngineeringTestChoices(choices);
+#endif
         tuAddressChannels = std::move(channels);
         addressGroupDigest = sha256(contents);
     }
@@ -2564,6 +2576,9 @@ struct BrpTuWindow::Impl {
         if (tuAddressChannels.empty() || currentStage >= 0 || bridge || stoppingStream || powerWatcher || unconfirmedPowerDevice
             || powerTelemetryWatcher || preparingIsd || manualIsdBusy || bbPrBusy
             || checkingRecovery || probing || meterBusy) return;
+        const int scope = page->flow()->testScope();
+        const auto selectedAddresses = page->flow()->selectedTestAddresses();
+        if (scope == -1 && selectedAddresses.isEmpty()) return;
         if (!simulation) {
             try {
                 if (!discoveredStand.IsMap())
@@ -2626,8 +2641,11 @@ struct BrpTuWindow::Impl {
         run.objectSerial = serialNumber.toStdString();
         run.scenarioId = simulation ? "brp.m16.sim" : "brp.m16";
         run.scenarioTitle = simulation ? "Имитация · кадровые проверки" : "Кадровые проверки";
-        const int scope = page->flow()->testScope();
-        if (scope != 0) {
+        if (scope == -1) {
+            run.scenarioId += ".selected";
+            run.scenarioTitle += " · Выборочный инженерный прогон (не весь БРП)";
+            run.configuration.emplace("engineering_test_selection", selectedAddresses.join(QLatin1Char(';')).toStdString());
+        } else if (scope != 0) {
             run.scenarioId += ".yagr" + std::to_string(scope);
             run.scenarioTitle += " · ЯГР-" + std::to_string(scope) + " (частичный инженерный прогон, не полный ТУ)";
         }
@@ -2651,8 +2669,11 @@ struct BrpTuWindow::Impl {
             return check.cell;
         };
         const auto inScope = [&](const FrameCheck& check) {
-            return scope == 0 || (scope == 3 && check.cell == "ЯГР1")
+            return scope == 0 || scope == -1 || (scope == 3 && check.cell == "ЯГР1")
                 || (scope == 4 && check.cell == "ЯГР2");
+        };
+        const auto includesChannel = [&](const FrameCheck& check, std::size_t channel) {
+            return scope != -1 || selectedAddresses.contains(QString::fromStdString(check.addresses.at(channel)));
         };
         std::vector<std::size_t> voltageOrder;
         for (std::size_t index = 0; index < checks.size(); ++index) {
@@ -2673,6 +2694,7 @@ struct BrpTuWindow::Impl {
             const auto& targets = !simulation && !check.hardwarePointTargets.empty()
                 ? check.hardwarePointTargets : check.pointTargets;
             for (std::size_t channel = 0; channel < check.addresses.size(); ++channel) {
+                if (!includesChannel(check, channel)) continue;
                 const auto& name = check.channelNames.empty() ? check.title : check.channelNames[channel];
                 const std::size_t passes = targets.empty() ? 1 : targets.size();
                 for (std::size_t point = 0; point < passes; ++point) {
@@ -2700,6 +2722,7 @@ struct BrpTuWindow::Impl {
             const auto& check = checks[index];
             if (check.bits != 1 || !inScope(check)) continue;
             for (std::size_t channel = 0; channel < check.addresses.size(); ++channel) {
+                if (!includesChannel(check, channel)) continue;
                 const auto& name = check.channelNames.empty() ? check.title : check.channelNames[channel];
                 for (int state = 0; state <= 1; ++state) {
                     run.steps.push_back({
