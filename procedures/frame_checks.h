@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <deque>
 #include <optional>
 #include <string>
@@ -179,12 +180,25 @@ struct CodeStatistics {
     double standardDeviation; // СКО всех кодов окна относительно их среднего.
 };
 
+// Optional acquisition evidence is separate from the samples actually evaluated.
+// The measurement procedure does not interpret source-specific missing markers.
+struct AcquisitionEvidence {
+    enum class Use { Pending, Accepted, Missing, IncompleteWindow };
+    struct Observation { RawAnalogSample sample; uint16_t rawWord; Use use; };
+    std::string profile, reason;
+    std::size_t required = 0, accepted = 0, missing = 0, longestMissingRun = 0,
+        currentMissingRun = 0, recoveredRuns = 0, incompleteWindowSamples = 0, windowSize = 0;
+    bool complete = false;
+    std::vector<Observation> observations;
+};
+
 struct CodeRange {
     unsigned count = 0;
     unsigned minimum = 0;
     unsigned maximum = 0;
     bool collectRaw = false;
     std::vector<RawAnalogSample> raw;
+    std::shared_ptr<const AcquisitionEvidence> acquisition;
     void consume(const std::vector<uint16_t>& words, const FrameCheck& check, std::size_t channel,
                  int group = 0, int cycle = 0, std::int64_t elapsedNanoseconds = 0);
     std::optional<CodeStatistics> statistics() const;

@@ -256,17 +256,22 @@ miltech::yafk::Profile diagnosticYafkProfile(const YAML::Node& stand) noexcept
 }
 
 void writeYafkDiagnosticMetadata(QTextStream& out, const std::vector<RawAnalogSample>& samples,
-                                 miltech::yafk::Profile profile)
+                                 miltech::yafk::Profile profile, const AcquisitionEvidence* evidence = nullptr)
 {
     const miltech::yafk::DataProcessor processor(profile);
     miltech::yafk::DiagnosticComparison comparison;
-    for (const auto& sample : samples)
-        comparison.add(processor.observe(sample.payload), sample.code);
+    if (evidence) {
+        for (const auto& record : evidence->observations)
+            comparison.add(processor.observe(record.rawWord), record.sample.code);
+    } else {
+        for (const auto& sample : samples)
+            comparison.add(processor.observe(sample.payload), sample.code);
+    }
     out << "# yafk_profile=" << QString::fromLatin1(miltech::yafk::profileId(profile))
         << "\n# yafk_observation_schema=" << miltech::yafk::observationSchemaVersion
         << "\n# yafk_payload_0x2aa_matches=" << static_cast<qulonglong>(comparison.matches)
         << "\n# yafk_ambiguous_samples=" << static_cast<qulonglong>(comparison.ambiguous)
-        << "\n# yafk_evaluation_policy=observation_only\n"
+        << "\n# yafk_evaluation_policy=" << (evidence ? "experimental_adaptive_dev" : "observation_only") << '\n'
         << "# yafk_comparison_scope=numeric_subset_not_validity_or_verdict\n"
         << "# yafk_comparison_total=" << static_cast<qulonglong>(comparison.all.count)
         << "\n# yafk_comparison_outside_pattern=" << static_cast<qulonglong>(comparison.outsidePattern.count) << '\n';
@@ -275,6 +280,73 @@ void writeYafkDiagnosticMetadata(QTextStream& out, const std::vector<RawAnalogSa
             << "\n# yafk_outside_pattern_max_code=" << comparison.outsidePattern.maximum
             << "\n# yafk_outside_pattern_mean_code="
             << QString::number(static_cast<double>(comparison.outsidePattern.sum) / comparison.outsidePattern.count, 'g', 12) << '\n';
+}
+
+QString acquisitionDetail(const CodeRange& codes)
+{
+    if (!codes.acquisition) return {};
+    const auto& e = *codes.acquisition;
+    return QStringLiteral(" DEV ЯФК: накоплено %1/%2; пропусков данных %3, максимальная серия %4, восстановлений %5, отсчётов в неполных окнах %6. %7")
+        .arg(static_cast<qulonglong>(e.accepted)).arg(static_cast<qulonglong>(e.required))
+        .arg(static_cast<qulonglong>(e.missing)).arg(static_cast<qulonglong>(e.longestMissingRun))
+        .arg(static_cast<qulonglong>(e.recoveredRuns)).arg(static_cast<qulonglong>(e.incompleteWindowSamples))
+        .arg(QString::fromStdString(e.reason));
+}
+
+void addAcquisitionAttributes(std::map<std::string, std::string>& attributes, const CodeRange& codes)
+{
+    if (!codes.acquisition) return;
+    const auto& e = *codes.acquisition;
+    attributes["acquisition_policy"] = "experimental_adaptive_dev";
+    attributes["acquisition_profile"] = e.profile;
+    attributes["acquisition_required"] = std::to_string(e.required);
+    attributes["acquisition_accepted"] = std::to_string(e.accepted);
+    attributes["acquisition_received"] = std::to_string(e.observations.size());
+    attributes["acquisition_missing"] = std::to_string(e.missing);
+    attributes["acquisition_longest_missing_run"] = std::to_string(e.longestMissingRun);
+    attributes["acquisition_current_missing_run"] = std::to_string(e.currentMissingRun);
+    attributes["acquisition_recovered_runs"] = std::to_string(e.recoveredRuns);
+    attributes["acquisition_incomplete_window_samples"] = std::to_string(e.incompleteWindowSamples);
+    attributes["acquisition_window_size"] = std::to_string(e.windowSize);
+    attributes["acquisition_complete"] = e.complete ? "yes" : "no";
+    attributes["acquisition_reason"] = e.reason;
+}
+
+void writeAcquisitionEvidence(QTextStream& out, const QString& primaryPath, const CodeRange& codes)
+{
+    if (!codes.acquisition) return;
+    const auto& e = *codes.acquisition;
+    const auto path = primaryPath.chopped(4) + QStringLiteral("_acquisition.csv");
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+        throw std::runtime_error("Не удалось открыть исходную выборку захвата.");
+    QTextStream raw(&file);
+    std::map<std::string, std::string> attrs;
+    addAcquisitionAttributes(attrs, codes);
+    for (const auto& [key, value] : attrs) {
+        const auto line = QString::fromStdString(value).replace('\r', ' ').replace('\n', ' ');
+        raw << "# " << QString::fromStdString(key) << '=' << line << '\n';
+        out << "# " << QString::fromStdString(key) << '=' << line << '\n';
+    }
+    raw << "index,group,cycle,word_index,group_elapsed_ns,raw_word,payload,code,disposition\n";
+    std::size_t index = 0;
+    for (const auto& record : e.observations) {
+        const char* use = "pending";
+        switch (record.use) {
+        case AcquisitionEvidence::Use::Accepted: use = "accepted"; break;
+        case AcquisitionEvidence::Use::Missing: use = "missing"; break;
+        case AcquisitionEvidence::Use::IncompleteWindow: use = "incomplete_window"; break;
+        case AcquisitionEvidence::Use::Pending: break;
+        }
+        const auto& s = record.sample;
+        raw << static_cast<qulonglong>(index++) << ',' << s.group << ',' << s.cycle
+            << ',' << s.wordIndex << ',' << static_cast<qlonglong>(s.elapsedNanoseconds)
+            << ',' << record.rawWord << ',' << s.payload << ',' << s.code << ',' << use << '\n';
+    }
+    raw.flush();
+    if (raw.status() != QTextStream::Ok || !file.commit())
+        throw std::runtime_error("Не удалось сохранить исходную выборку захвата.");
+    out << "# acquisition_csv=" << path << '\n';
 }
 
 QString saveServiceContactDiagnostic(const ServiceContactTrace& trace, const CodeRange& codes,
@@ -315,7 +387,8 @@ QString saveServiceContactDiagnostic(const ServiceContactTrace& trace, const Cod
 
     // ЯФК сдвигает байт сигналов на три разряда. P07 и P08 принадлежат одному слову M16.
     const auto& samples = codes.raw.empty() ? trace.partialRaw : codes.raw;
-    writeYafkDiagnosticMetadata(out, samples, yafkProfile);
+    writeYafkDiagnosticMetadata(out, samples, yafkProfile, codes.acquisition.get());
+    writeAcquisitionEvidence(out, path, codes);
     out << "index,group,cycle,word_index,group_elapsed_ns,payload,p07,p08\n";
     std::size_t index = 0;
     for (const auto& raw : samples) {
@@ -3168,8 +3241,16 @@ struct BrpTuWindow::Impl {
                 }
                 if (!result.error.isEmpty() || !result.cleanupConfirmed
                     || !result.before || !result.after || !result.codes.count) {
+                    QString acquisition;
+#if BRP_ENABLE_MANUAL_TESTS
+                    acquisition = acquisitionDetail(result.codes);
+                    const auto path = saveAnalogDiagnostic(result.codes, checks.at(activeCheck), activeChannel,
+                        result.before, result.after, result.stimulus, spec.target(expected), result.cleanupConfirmed,
+                        QStringLiteral("discrete_voltage_incomplete"));
+                    if (!path.isEmpty()) acquisition += QStringLiteral(" Выборка: %1.").arg(path);
+#endif
                     finishPoint(pointName() + QStringLiteral(" %1: измерение не завершено. %2").arg(signalName, result.error)
-                        + receivedVoltages(result), RunVerdict::Error);
+                        + receivedVoltages(result) + acquisition, RunVerdict::Error);
                     return;
                 }
                 const bool voltageOk = spec.voltageMatches(expected, *result.before)
@@ -3189,6 +3270,7 @@ struct BrpTuWindow::Impl {
                     {"verification_scope", "functional"}, {"input_current_verified", "no"},
                     {"stimulus_on_confirmed", "yes"}, {"route_off_confirmed", "yes"}};
 #if BRP_ENABLE_MANUAL_TESTS
+                addAcquisitionAttributes(value.attributes, result.codes);
                 const auto diagnosticPath = saveAnalogDiagnostic(result.codes, checks.at(activeCheck), activeChannel,
                     result.before, result.after, result.stimulus, spec.target(expected), result.cleanupConfirmed,
                     QStringLiteral("discrete_voltage"));
@@ -3203,7 +3285,11 @@ struct BrpTuWindow::Impl {
                         .arg(*result.before, 0, 'f', 3).arg(*result.after, 0, 'f', 3)
                         .arg(voltageOk ? (bitOk ? QStringLiteral("Бит совпал") : QStringLiteral("Бит не совпал"))
                             : QStringLiteral("Напряжение вне диапазона"));
-                finishPoint(detail, verdict, {std::move(value)});
+                finishPoint(detail
+#if BRP_ENABLE_MANUAL_TESTS
+                    + acquisitionDetail(result.codes)
+#endif
+                    , verdict, {std::move(value)});
             });
         auto previousPoll = powerTelemetryWatcher ? powerTelemetryWatcher->future() : QFuture<PowerTelemetry>{};
         watcher->setFuture(QtConcurrent::run([this, profile = discoveredStand, host = scenarioIsdHost,
@@ -3214,10 +3300,9 @@ struct BrpTuWindow::Impl {
                 for (;;) {
                     {
                         std::lock_guard<std::mutex> lock(dataMutex);
-                        if (cancelAnalog.load() || groupGap || captureTimedOut() || groupCount == captureGroupTarget) {
+                        if (cancelAnalog.load() || groupGap || captureTimedOut() || captureComplete()) {
                             reading = false;
-                            return !cancelAnalog.load() && !groupGap && groupCount == captureGroupTarget
-                                ? std::move(codes) : CodeRange{};
+                            return captureResult(!cancelAnalog.load() && !groupGap && captureComplete());
                         }
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -3279,7 +3364,17 @@ struct BrpTuWindow::Impl {
                 return;
             }
             if (!result.error.isEmpty() || !result.cleanupConfirmed || !result.codes.count) {
-                finishPoint(pointName() + QStringLiteral(" Сухой контакт: выборка не оценена. %1").arg(result.error), RunVerdict::Error);
+                QString acquisition;
+#if BRP_ENABLE_MANUAL_TESTS
+                acquisition = acquisitionDetail(result.codes);
+                if (result.dryDiagnosticPath.isEmpty()) {
+                    const auto path = saveAnalogDiagnostic(result.codes, checks.at(activeCheck), activeChannel,
+                        {}, {}, {}, {}, result.cleanupConfirmed, QStringLiteral("dry_contact_incomplete"));
+                    if (!path.isEmpty()) acquisition += QStringLiteral(" Выборка: %1.").arg(path);
+                }
+#endif
+                finishPoint(pointName() + QStringLiteral(" Сухой контакт: выборка не оценена. %1").arg(result.error)
+                    + acquisition, RunVerdict::Error);
                 return;
             }
             const bool matched = result.codes.matches(expected, expected);
@@ -3294,6 +3389,7 @@ struct BrpTuWindow::Impl {
                 {"samples", std::to_string(result.codes.count)}, {"route_off_confirmed", "yes"},
                 {"isd_relay", std::to_string(relay)}};
 #if BRP_ENABLE_MANUAL_TESTS
+            addAcquisitionAttributes(value.attributes, result.codes);
             if (!result.dryDiagnosticPath.isEmpty())
                 value.attributes["diagnostic_csv"] = result.dryDiagnosticPath.toStdString();
             else {
@@ -3304,8 +3400,11 @@ struct BrpTuWindow::Impl {
 #endif
             const auto verdict = value.verdict;
             finishPoint(pointName() + QStringLiteral(" %1 отсч., состояния %2–%3, ожидалось %4. ИСД подтвердил OFF после захвата.")
-                .arg(result.codes.count).arg(result.codes.minimum).arg(result.codes.maximum).arg(expected),
-                verdict, {std::move(value)});
+                .arg(result.codes.count).arg(result.codes.minimum).arg(result.codes.maximum).arg(expected)
+#if BRP_ENABLE_MANUAL_TESTS
+                + acquisitionDetail(result.codes)
+#endif
+                , verdict, {std::move(value)});
         });
         watcher->setFuture(QtConcurrent::run([this, host = scenarioIsdHost, relay, expected
 #if BRP_ENABLE_MANUAL_TESTS
@@ -3345,13 +3444,13 @@ struct BrpTuWindow::Impl {
                         for (;;) {
                             {
                                 std::lock_guard<std::mutex> lock(dataMutex);
-                                if (cancelAnalog.load() || groupGap || captureTimedOut() || groupCount == captureGroupTarget) {
+                                if (cancelAnalog.load() || groupGap || captureTimedOut() || captureComplete()) {
                                     reading = false;
-                                    const bool complete = !cancelAnalog.load() && !groupGap && groupCount == captureGroupTarget;
+                                    const bool complete = !cancelAnalog.load() && !groupGap && captureComplete();
 #if BRP_ENABLE_MANUAL_TESTS
                                     if (captureService) recordServiceContactCapture(trace, complete);
 #endif
-                                    if (complete) result.codes = std::move(codes);
+                                    result.codes = captureResult(complete);
                                     break;
                                 }
                             }
@@ -3384,6 +3483,9 @@ struct BrpTuWindow::Impl {
         data["point_id"] = std::to_string(pointId);
         data["attempt"] = std::to_string(step.children.size() + 1);
         data["m16_samples"] = std::to_string(result.codes.count);
+#if BRP_ENABLE_MANUAL_TESTS
+        addAcquisitionAttributes(data, result.codes);
+#endif
         if (!diagnosticPath.isEmpty()) data["diagnostic_csv"] = diagnosticPath.toStdString();
         data["isd_connector"] = "X" + std::to_string(route.connector);
         data["isd_type2_signal"] = std::to_string(route.signalRelay);
@@ -3441,7 +3543,7 @@ struct BrpTuWindow::Impl {
             QString diagnosticPath;
 #if BRP_ENABLE_MANUAL_TESTS
             // Сохраняем исходную выборку до выхода из обработчика ошибки или повтора В7.
-            if (!result.codes.raw.empty() && (stopRequest || result.cleanupPending
+            if ((!result.codes.raw.empty() || result.codes.acquisition) && (stopRequest || result.cleanupPending
                 || !result.error.isEmpty() || !result.before || !result.after)) {
                 diagnosticPath = saveAnalogDiagnostic(result.codes, checks[check], channel,
                     result.before, result.after, result.stimulus, target, result.cleanupConfirmed,
@@ -3500,7 +3602,11 @@ struct BrpTuWindow::Impl {
                         .arg(groupCount).arg(captureGroupTarget).arg(captureDiagnosticReason());
                 }
                 finishPoint(pointName() + QStringLiteral(" Нет полного набора свежих отсчётов M16. Воздействие снято.")
-                    + freshness + receivedVoltages(result), RunVerdict::Error);
+                    + freshness + receivedVoltages(result)
+#if BRP_ENABLE_MANUAL_TESTS
+                    + acquisitionDetail(result.codes)
+#endif
+                    , RunVerdict::Error);
             } else {
                 {
                     std::lock_guard<std::mutex> lock(dataMutex);
@@ -3523,9 +3629,9 @@ struct BrpTuWindow::Impl {
                     {
                         std::lock_guard<std::mutex> lock(dataMutex);
                         if (cancelAnalog.load() || groupGap || captureTimedOut()
-                            || groupCount == captureGroupTarget) {
+                            || captureComplete()) {
                             reading = false;
-                            return groupCount == captureGroupTarget && !groupGap ? std::move(codes) : CodeRange{};
+                            return captureResult(!cancelAnalog.load() && captureComplete() && !groupGap);
                         }
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -3739,10 +3845,10 @@ struct BrpTuWindow::Impl {
             CodeRange sample;
             {
                 const std::lock_guard<std::mutex> lock(dataMutex);
-                if (!streamLost && !groupGap && groupCount < captureGroupTarget
+                if (!streamLost && !groupGap && !captureComplete()
                     && !captureTimedOut()) return;
                 reading = false;
-                if (!streamLost && !groupGap && groupCount == captureGroupTarget)
+                if (!streamLost && !groupGap && captureComplete())
                     sample = std::move(codes);
             }
             timer.stop();
@@ -3944,11 +4050,11 @@ struct BrpTuWindow::Impl {
                     for (;;) {
                         {
                             const std::lock_guard<std::mutex> guard(dataMutex);
-                            if (cancelAnalog.load() || groupCount == captureGroupTarget || groupGap || captureTimedOut()) {
+                            if (cancelAnalog.load() || captureComplete() || groupGap || captureTimedOut()) {
                                 reading = false;
-                                const bool complete = !cancelAnalog.load() && groupCount == captureGroupTarget && !groupGap;
+                                const bool complete = !cancelAnalog.load() && captureComplete() && !groupGap;
                                 if (service) recordServiceContactCapture(trace, complete);
-                                return complete ? std::move(codes) : CodeRange{};
+                                return captureResult(complete);
                             }
                         }
                         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -4174,9 +4280,9 @@ struct BrpTuWindow::Impl {
                             {
                                 std::lock_guard<std::mutex> lock(dataMutex);
                                 if (cancelManualHold.load() || groupGap || captureTimedOut()
-                                    || groupCount == captureGroupTarget) {
+                                    || captureComplete()) {
                                     reading = false;
-                                    return groupCount == captureGroupTarget && !groupGap ? std::move(codes) : CodeRange{};
+                                    return captureResult(!cancelManualHold.load() && captureComplete() && !groupGap);
                                 }
                             }
                             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -4413,6 +4519,7 @@ struct BrpTuWindow::Impl {
             // запуском shutdown ждёт завершения потока, который изменяет эти поля.
 #if BRP_ENABLE_MANUAL_TESTS
             yafkSessionProcessor = miltech::yafk::DataProcessor(sessionProfile);
+            yafkCapture.reset();
             appendLog(QStringLiteral("DEV: профиль наблюдения ЯФК %1; исходные слова без изменений.")
                 .arg(QString::fromLatin1(miltech::yafk::profileId(sessionProfile))));
 #endif
@@ -4699,7 +4806,7 @@ struct BrpTuWindow::Impl {
                     point.samples[*window].consume(words, checks[point.check], point.channel);
             }
         }
-        if (!reading || groupCount == captureGroupTarget || groupGap || captureTimedOut()) return;
+        if (!reading || captureComplete() || groupGap || captureTimedOut()) return;
         // Время callback не является временем захвата. Не смешиваем старые группы.
         if (!simulation && (!captureFreshFence || !origin || *origin < *captureFreshFence)) {
             ++captureRejectedGroups;
@@ -4740,6 +4847,28 @@ struct BrpTuWindow::Impl {
         CodeRange groupCodes;
         groupCodes.collectRaw = codes.collectRaw;
         const auto elapsedNs = captureClock.nsecsElapsed();
+#if BRP_ENABLE_MANUAL_TESTS
+        if (yafkCapture) {
+            const auto layout = check.layouts.at(activeChannel);
+            const auto mask = (1u << check.bits) - 1u;
+            const auto shift = check.shifts.at(activeChannel);
+            const auto start = yafkCapture->accepted().size();
+            for (auto slot = layout.firstWord; slot < words.size() && !yafkCapture->complete(); slot += layout.stride) {
+                const auto word = yafkGroup.observeAt(slot);
+                const auto value = (word.payload >> shift) & mask;
+                yafkCapture->append({word.rawWord, value, static_cast<unsigned>(slot), group, cycle, elapsedNs});
+            }
+            const auto& accepted = yafkCapture->accepted();
+            for (auto i = start; i < accepted.size(); ++i) {
+                const auto& s = accepted[i];
+                groupCodes.minimum = groupCodes.count ? std::min(groupCodes.minimum, s.code) : s.code;
+                groupCodes.maximum = groupCodes.count ? std::max(groupCodes.maximum, s.code) : s.code;
+                ++groupCodes.count;
+                groupCodes.raw.push_back({static_cast<uint16_t>(s.rawWord & 0x7ffu), s.code,
+                    s.wordIndex, s.group, s.cycle, s.elapsedNanoseconds});
+            }
+        } else
+#endif
         if (simulatedVoltagePoint) {
             // Меняются только полезные биты выбранного канала в уже принятой группе.
             // Проверка номеров, полноты и сбор экстремумов идут обычным путём.
@@ -4933,17 +5062,28 @@ struct BrpTuWindow::Impl {
         if (analogWatcher) {
             QVector<double> minimum, maximum;
             int groups, targetGroups;
+            QString adaptiveProgress;
             {
                 std::lock_guard<std::mutex> lock(dataMutex);
-                if (!reading || minimumTrace.isEmpty()) return;
+                if (!reading) return;
                 minimum = minimumTrace;
                 maximum = maximumTrace;
                 groups = groupCount;
                 targetGroups = captureGroupTarget;
+#if BRP_ENABLE_MANUAL_TESTS
+                if (yafkCapture)
+                    adaptiveProgress = QStringLiteral("DEV: накопление %1/%2 отсч. · пропуски %3 · текущая серия %4")
+                        .arg(static_cast<qulonglong>(yafkCapture->accepted().size()))
+                        .arg(static_cast<qulonglong>(yafkCapture->target()))
+                        .arg(static_cast<qulonglong>(yafkCapture->missing()))
+                        .arg(static_cast<qulonglong>(yafkCapture->currentMissingRun()));
+#endif
             }
-            page->setSeries(minimum, maximum);
+            if (!minimum.isEmpty()) page->setSeries(minimum, maximum);
             if (!analogStop)
-                setProgress(QStringLiteral("Захват M16: %1 из %2 групп.").arg(groups).arg(targetGroups));
+                setProgress(adaptiveProgress.isEmpty()
+                    ? QStringLiteral("Захват M16: %1 из %2 групп.").arg(groups).arg(targetGroups)
+                    : adaptiveProgress);
             return;
         }
 
@@ -5249,9 +5389,12 @@ struct BrpTuWindow::Impl {
             if (!reading) return;
             groups = groupCount;
             targetGroups = captureGroupTarget;
-            finished = groupCount >= targetGroups || groupGap || captureTimedOut();
+            finished = captureComplete() || groupGap || captureTimedOut();
             if (finished) reading = false;
-            complete = !groupGap && groupCount == targetGroups && codes.count;
+            complete = !groupGap && captureComplete() && codes.count;
+#if BRP_ENABLE_MANUAL_TESTS
+            if (finished && yafkCapture) codes = captureResult(complete);
+#endif
             if (currentStage >= 2) {
                 minimum = minimumTrace;
                 maximum = maximumTrace;
@@ -5265,6 +5408,16 @@ struct BrpTuWindow::Impl {
         if (!finished) return;
         const auto& check = checks.at(activeCheck);
         if (!complete) {
+#if BRP_ENABLE_MANUAL_TESTS
+            if (codes.acquisition) {
+                const auto path = saveAnalogDiagnostic(codes, check, activeChannel, {}, {}, {}, {}, false,
+                    QStringLiteral("incomplete_capture"));
+                auto detail = pointName() + acquisitionDetail(codes);
+                if (!path.isEmpty()) detail += QStringLiteral(" Выборка: %1.").arg(path);
+                finishPoint(detail, RunVerdict::Error);
+                return;
+            }
+#endif
             finishPoint(pointName() + QStringLiteral(" Полный набор последовательных групп не получен."));
             return;
         }
@@ -5285,10 +5438,21 @@ struct BrpTuWindow::Impl {
             value.attributes = {{ "min", std::to_string(codes.minimum) },
                                 { "max", std::to_string(codes.maximum) },
                                 { "samples", std::to_string(codes.count) }};
+#if BRP_ENABLE_MANUAL_TESTS
+            addAcquisitionAttributes(value.attributes, codes);
+            if (codes.acquisition) {
+                const auto path = saveAnalogDiagnostic(codes, check, activeChannel, {}, {}, {}, {}, false,
+                    QStringLiteral("discrete_capture"));
+                if (!path.isEmpty()) value.attributes["diagnostic_csv"] = path.toStdString();
+            }
+#endif
             finishPoint(pointName() + QStringLiteral(" %1 отсч., состояния %2–%3, ожидалось %4. %5.")
                 .arg(codes.count).arg(codes.minimum).arg(codes.maximum).arg(state)
-                .arg(matched ? QStringLiteral("Совпало") : QStringLiteral("Расхождение")),
-                value.verdict, {std::move(value)});
+                .arg(matched ? QStringLiteral("Совпало") : QStringLiteral("Расхождение"))
+#if BRP_ENABLE_MANUAL_TESTS
+                + acquisitionDetail(codes)
+#endif
+                , value.verdict, {std::move(value)});
         } else {
             finishPoint(pointName() + QStringLiteral(" %1 отсч., коды %2–%3. Шкала пересчёта в вольты не задана.")
                 .arg(codes.count).arg(codes.minimum).arg(codes.maximum));
@@ -5354,12 +5518,67 @@ struct BrpTuWindow::Impl {
         setProgress(QStringLiteral("Собираются свежие адресные отсчёты M16 за несколько циклов."));
     }
 
-    // Call with dataMutex held. Diagnostics do not alter capture acceptance.
+    // Call only while holding dataMutex.
+    bool captureComplete() const
+    {
+#if BRP_ENABLE_MANUAL_TESTS
+        if (yafkCapture) return yafkCapture->complete();
+#endif
+        return groupCount == captureGroupTarget;
+    }
+
+    CodeRange captureResult(bool complete)
+    {
+        CodeRange result;
+        if (complete) result = std::move(codes);
+#if BRP_ENABLE_MANUAL_TESTS
+        if (yafkCapture) {
+            const auto& c = *yafkCapture;
+            auto evidence = std::make_shared<AcquisitionEvidence>();
+            evidence->profile = miltech::yafk::profileId(yafkSessionProcessor.profile());
+            evidence->reason = complete ? "DEV: выборка накоплена" : captureDiagnosticReason().toStdString();
+            evidence->required = c.target();
+            evidence->accepted = c.accepted().size();
+            evidence->missing = c.missing();
+            evidence->longestMissingRun = c.longestMissingRun();
+            evidence->currentMissingRun = c.currentMissingRun();
+            evidence->recoveredRuns = c.recoveredRuns();
+            evidence->incompleteWindowSamples = c.incompleteWindowSamples();
+            evidence->windowSize = c.windowSize();
+            evidence->complete = complete;
+            evidence->observations.reserve(c.records().size());
+            for (const auto& record : c.records()) {
+                auto use = AcquisitionEvidence::Use::Pending;
+                switch (record.use) {
+                case miltech::yafk::CaptureUse::Accepted: use = AcquisitionEvidence::Use::Accepted; break;
+                case miltech::yafk::CaptureUse::Missing: use = AcquisitionEvidence::Use::Missing; break;
+                case miltech::yafk::CaptureUse::IncompleteWindow: use = AcquisitionEvidence::Use::IncompleteWindow; break;
+                case miltech::yafk::CaptureUse::Pending: break;
+                }
+                const auto& sample = record.sample;
+                evidence->observations.push_back({
+                    {static_cast<uint16_t>(sample.rawWord & 0x7ffu), sample.code, sample.wordIndex,
+                     sample.group, sample.cycle, sample.elapsedNanoseconds}, sample.rawWord, use});
+            }
+            result.acquisition = std::move(evidence);
+        }
+#endif
+        return result;
+    }
+
     QString captureDiagnosticReason() const
     {
         if (groupGap) return captureGapReason;
         if (!captureFreshFence && !simulation) return QStringLiteral("барьер не установлен");
-        if (groupCount < captureGroupTarget) {
+#if BRP_ENABLE_MANUAL_TESTS
+        if (yafkCapture && !yafkCapture->complete() && captureTimedOut()
+            && groupCount >= captureGroupTarget && yafkCapture->missing())
+            return QStringLiteral("DEV: отказ связи по недостатку данных ЯФК за время захвата (%1/%2, максимальная серия пропусков %3)")
+                .arg(static_cast<qulonglong>(yafkCapture->accepted().size()))
+                .arg(static_cast<qulonglong>(yafkCapture->target()))
+                .arg(static_cast<qulonglong>(yafkCapture->longestMissingRun()));
+#endif
+        if (!captureComplete()) {
             if (captureTimedOut())
                 return freshCaptureClock.isValid() ? QStringLiteral("таймаут накопления выборки")
                                                    : QStringLiteral("таймаут ожидания первой свежей группы");
@@ -5395,6 +5614,18 @@ struct BrpTuWindow::Impl {
             captureGroupTarget = static_cast<int>(voltageCaptureSamples / perGroup);
             codes.raw.reserve(voltageCaptureSamples);
         }
+#if BRP_ENABLE_MANUAL_TESTS
+        yafkCapture.reset();
+        if (!simulation && currentStage >= 3 && miltech::yafk::adaptiveDev(yafkSessionProcessor.profile())
+            && (check.scale || check.bits == 1)) {
+            const auto layout = check.layouts.at(activeChannel);
+            const auto perGroup = (groupWords - 1 - layout.firstWord) / layout.stride + 1;
+            const auto required = check.scale ? voltageCaptureSamples
+                : static_cast<std::size_t>(captureGroupTarget) * perGroup;
+            yafkCapture.emplace(yafkSessionProcessor.profile(), required, check.scale ? voltageAverageSamples : 1);
+            codes.collectRaw = true;
+        }
+#endif
         captureStartedUtc = QDateTime::currentDateTimeUtc();
         captureFreshFence = !simulation && source ? source->freshSampleFence() : std::nullopt;
         captureFirstOrigin.reset();
@@ -5470,7 +5701,7 @@ struct BrpTuWindow::Impl {
         bool cleanupConfirmed, const QString& mode, std::optional<YagrRelayRoute> route = std::nullopt,
         const QString& meterLocation = {}, const DrivenAnalogResult* driven = nullptr)
     {
-        if (sample.raw.empty()) return {};
+        if (sample.raw.empty() && !sample.acquisition) return {};
         try {
             const auto folder = QFileInfo(brpPowerLockPath()).dir().filePath(QStringLiteral("diagnostics"));
             if (!QDir().mkpath(folder)) throw std::runtime_error("Не удалось создать каталог диагностики.");
@@ -5485,7 +5716,7 @@ struct BrpTuWindow::Impl {
             const auto val = [](const std::optional<double>& value) {
                 return value ? QString::number(*value, 'g', 12) : QString{};
             };
-            const auto compared = check.scale && before && after
+            const auto compared = check.scale && sample.count && before && after
                 ? std::optional(compareVoltage(*check.scale, sample, *before, *after)) : std::nullopt;
             const auto averages = compared ? compared->averagedVolts
                 : check.scale ? averageVoltageWindows(*check.scale, sample) : std::vector<double>{};
@@ -5525,7 +5756,8 @@ struct BrpTuWindow::Impl {
                     << "\n# p95=" << stats->p95 << "\n# p99=" << stats->p99
                     << "\n# stddev_codes=" << stats->standardDeviation;
             out << '\n';
-            writeYafkDiagnosticMetadata(out, sample.raw, yafkSessionProcessor.profile());
+            writeYafkDiagnosticMetadata(out, sample.raw, yafkSessionProcessor.profile(), sample.acquisition.get());
+            writeAcquisitionEvidence(out, path, sample);
             out << "index,group,cycle,word_index,group_elapsed_ns,payload,code,"
                    "voltage_v,window_index,window_average_v,raw_error_v,window_error_v,raw_out_of_tolerance\n";
             std::size_t index = 0;
@@ -5635,8 +5867,9 @@ struct BrpTuWindow::Impl {
         const auto stimulus = driven ? driven->stimulus : std::nullopt;
         if (stimulus) detail += stimulusDetail(*stimulus);
 #if BRP_ENABLE_MANUAL_TESTS
+        detail += acquisitionDetail(codes);
         if (const auto stats = codes.statistics()) {
-            detail += QStringLiteral(" Сырые коды: среднее %1, медиана %2, P95 %3, P99 %4.")
+            detail += QStringLiteral(" Коды расчётной выборки: среднее %1, медиана %2, P95 %3, P99 %4.")
                 .arg(format(stats->mean), format(stats->median)).arg(stats->p95).arg(stats->p99);
         }
         const auto route = driven ? std::optional(check.relayRoutes.at(activeChannel)) : std::nullopt;
@@ -5717,6 +5950,7 @@ struct BrpTuWindow::Impl {
             }
 #if BRP_ENABLE_MANUAL_TESTS
             if (!diagnosticPath.isEmpty()) value.attributes["diagnostic_csv"] = diagnosticPath.toStdString();
+            addAcquisitionAttributes(value.attributes, codes);
 #endif
             if (const auto stats = codes.statistics()) {
                 value.attributes["code_mean"] = format(stats->mean).toStdString();
@@ -5960,6 +6194,7 @@ struct BrpTuWindow::Impl {
 #if BRP_ENABLE_MANUAL_TESTS
     MetadataService metadata;
     miltech::yafk::DataProcessor yafkSessionProcessor{miltech::yafk::Profile::Unverified};
+    std::optional<miltech::yafk::AdaptiveCapture> yafkCapture;
 #endif
     QHash<QString, QString> monitorNames, activeMonitorNames;
     AddressSetModel profiles;

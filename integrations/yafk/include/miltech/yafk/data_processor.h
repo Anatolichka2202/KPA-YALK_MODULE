@@ -11,8 +11,9 @@ namespace miltech::yafk {
 inline constexpr unsigned observationSchemaVersion = 1;
 
 // Interpretation profiles are not firmware version identifiers.
-// Select a non-default profile only after verifying the installed firmware.
-enum class Profile { Unverified, AstraInitObservationV1 };
+// Adaptive DEV is an explicit provisional interpretation; not a verified firmware ID.
+enum class Profile { Unverified, AstraInitObservationV1, AstraAdaptiveDevV1 };
+constexpr bool adaptiveDev(Profile profile) noexcept { return profile == Profile::AstraAdaptiveDevV1; }
 enum class Quality { UnverifiedProfile, NoKnownAmbiguity, Ambiguous };
 
 struct WordObservation {
@@ -71,6 +72,40 @@ public:
 
 private:
     Profile profile_;
+};
+
+// The caller owns the deadline and continuity/freshness checks. No voltage,
+// expected value, tolerance, loss percentage or fixed outage threshold enters here.
+enum class CaptureUse { Pending, Accepted, Missing, IncompleteWindow };
+struct CaptureSample {
+    std::uint16_t rawWord;
+    unsigned code, wordIndex;
+    int group, cycle;
+    std::int64_t elapsedNanoseconds;
+};
+struct CaptureRecord { CaptureSample sample; CaptureUse use; };
+
+class AdaptiveCapture {
+public:
+    AdaptiveCapture(Profile profile, std::size_t target, std::size_t window);
+    void append(const CaptureSample& sample);
+    bool complete() const noexcept { return accepted_.size() == target_; }
+    std::size_t target() const noexcept { return target_; }
+    std::size_t windowSize() const noexcept { return window_; }
+    std::size_t missing() const noexcept { return missing_; }
+    std::size_t longestMissingRun() const noexcept { return longestRun_; }
+    std::size_t currentMissingRun() const noexcept { return run_; }
+    std::size_t recoveredRuns() const noexcept { return recovered_; }
+    std::size_t incompleteWindowSamples() const noexcept { return incomplete_; }
+    const std::vector<CaptureSample>& accepted() const noexcept { return accepted_; }
+    const std::vector<CaptureRecord>& records() const noexcept { return records_; }
+private:
+    DataProcessor processor_;
+    std::size_t target_, window_;
+    std::size_t missing_ = 0, run_ = 0, longestRun_ = 0, recovered_ = 0, incomplete_ = 0;
+    bool windowMissing_ = false;
+    std::vector<CaptureRecord> records_;
+    std::vector<CaptureSample> accepted_;
 };
 
 } // namespace miltech::yafk

@@ -42,5 +42,32 @@ int main()
     DiagnosticComparison onlyPattern;
     onlyPattern.add(candidate.observe(0x2aa), 341);
     if (onlyPattern.outsidePattern.count != 0 || onlyPattern.all.count != 1) return 5;
+    const auto adaptive = Profile::AstraAdaptiveDevV1;
+    if (!adaptiveDev(adaptive) || adaptiveDev(candidate.profile()) ||
+        parseProfile(profileId(adaptive)) != adaptive) return 6;
+    const auto add = [](AdaptiveCapture& c, std::uint16_t word, unsigned index) {
+        c.append({word, unsigned((word & 0x7ffu) >> 1), index, 1, 1, index});
+    };
+    AdaptiveCapture discrete(adaptive, 1024, 1);
+    for (unsigned i = 0; i < 1024; ++i) add(discrete, i == 17 ? 0x2aa : 0x002, i);
+    if (discrete.complete() || discrete.accepted().size() != 1023 ||
+        discrete.missing() != 1 || discrete.recoveredRuns() != 1) return 7;
+    add(discrete, 0x002, 1024);
+    if (!discrete.complete() || discrete.records().size() != 1025) return 8;
+    AdaptiveCapture analog(adaptive, 32, 16);
+    for (unsigned i = 0; i < 48; ++i) add(analog, i == 2 ? 0x2aa : 0x2ab, i);
+    if (!analog.complete() || analog.missing() != 1 ||
+        analog.incompleteWindowSamples() != 15 || analog.accepted().front().wordIndex != 16 ||
+        analog.accepted().front().code != 341 || analog.records().size() != 48 ||
+        analog.records()[2].use != CaptureUse::Missing ||
+        analog.records()[0].use != CaptureUse::IncompleteWindow) return 9;
+    AdaptiveCapture lost(adaptive, 32, 16);
+    for (unsigned i = 0; i < 63; ++i) add(lost, 0x2aa, i);
+    if (lost.complete() || !lost.accepted().empty() ||
+        lost.longestMissingRun() != 63 || lost.currentMissingRun() != 63 ||
+        lost.recoveredRuns()) return 10;
+    add(lost, 0x002, 63);
+    if (lost.currentMissingRun() || lost.recoveredRuns() != 1 ||
+        lost.incompleteWindowSamples() != 1 || lost.complete()) return 11;
     return 0;
 }
