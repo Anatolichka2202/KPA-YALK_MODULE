@@ -1071,9 +1071,11 @@ ManualIsdResult executeManualIsdRoute(QString host, YagrRelayRoute route, bool p
 }
 
 struct Readiness {
-    std::array<QString, 4> errors;
+    std::array<QString, 5> errors;
     YAML::Node profile;
     QString supplyDetail;
+    QString stimulusDetail;
+    bool stimulusChecked = false;
 };
 
 struct BrpPowerProfile {
@@ -1307,15 +1309,22 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
             }
             clearPendingPowerOff(*previousDevice);
         }
-        verifyStimulusSupplyOff(result.profile, rs485);
+        // Active and main supplies have independent readiness outcomes.
+        // A failed stimulus check must not be attributed to the main supply.
+        result.stimulusChecked = true;
+        try {
+            verifyStimulusSupplyOff(result.profile, rs485);
+        } catch (const std::exception& error) {
+            result.errors[4] = QString::fromUtf8(error.what());
+        }
         if (power.external) requireExternalPower(power.device, supply.readOutput());
         // Основной управляемый источник включается только после запуска прогона,
         // не при открытии экрана готовности.
         result.supplyDetail = QStringLiteral("АКИП основной · %1").arg(QString::fromStdString(power.device.portName));
         const YAML::Node stimulus = result.profile["stimulus_akip"];
-        if (stimulus && stimulus["enabled"].as<bool>(true))
-            result.supplyDetail += QStringLiteral("\nАКИП активный · %1")
-                .arg(QString::fromStdString(stimulus["port"].as<std::string>()));
+        result.stimulusDetail = stimulus && stimulus["enabled"].as<bool>(true)
+            ? QStringLiteral("АКИП активный · %1").arg(QString::fromStdString(stimulus["port"].as<std::string>()))
+            : QStringLiteral("Активный АКИП отключён в профиле");
     } catch (const std::exception& exception) {
         result.errors[2] = QString::fromUtf8(exception.what());
         if (!powerDiscoveryDiagnostic.isEmpty()) result.errors[2] += QLatin1Char('\n') + powerDiscoveryDiagnostic;
@@ -2561,10 +2570,11 @@ struct BrpTuWindow::Impl {
         const auto connection = QStringLiteral("Подключение");
         const auto isd = QStringLiteral("ИСД");
         const auto meter = QStringLiteral("В7");
-        const auto supply = QStringLiteral("АКИП");
+        const auto supply = QStringLiteral("АКИП основной");
+        const auto stimulus = QStringLiteral("АКИП активный");
         const auto adc = QStringLiteral("Е20-10");
         const auto config = QStringLiteral("Конфигурация");
-        flow->beginStandCheck(serialNumber, {connection, isd, meter, supply, adc, config});
+        flow->beginStandCheck(serialNumber, {connection, isd, meter, supply, stimulus, adc, config});
         QString error;
         const int mode = formalInterfaceMode();
         if (!simulation && mode == 0 && page->flow()->rs485Port().isEmpty())
@@ -2583,6 +2593,7 @@ struct BrpTuWindow::Impl {
             flow->setEquipmentStatus(isd, true);
             flow->setEquipmentStatus(meter, true);
             flow->setEquipmentStatus(supply, true);
+            flow->setEquipmentStatus(stimulus, true);
             flow->setEquipmentStatus(adc, true);
             flow->setEquipmentStatus(config, true, QStringLiteral("Имитация: профиль не изменяется"));
             return;
@@ -2607,7 +2618,7 @@ struct BrpTuWindow::Impl {
         updateCaptureControls();
         auto* watcher = new QFutureWatcher<Readiness>(&window);
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
-                         [this, watcher, isd, meter, supply, adc, config, standDigest] {
+                         [this, watcher, isd, meter, supply, stimulus, adc, config, standDigest] {
             const auto result = watcher->result();
             watcher->deleteLater();
             probing = false;
@@ -2617,6 +2628,11 @@ struct BrpTuWindow::Impl {
             for (std::size_t i = 0; i < codes.size(); ++i)
                 page->flow()->setEquipmentStatus(codes[i], result.errors[i].isEmpty(),
                     i == 2 && result.errors[i].isEmpty() ? result.supplyDetail : result.errors[i]);
+            // If the common discovery failed, the second supply is unverified,
+            // not silently marked ready or misreported as the main supply.
+            if (result.stimulusChecked)
+                page->flow()->setEquipmentStatus(stimulus, result.errors[4].isEmpty(),
+                    result.errors[4].isEmpty() ? result.stimulusDetail : result.errors[4]);
             if (std::all_of(result.errors.cbegin(), result.errors.cend(),
                             [](const QString& error) { return error.isEmpty(); })) {
                 try {
