@@ -152,6 +152,10 @@ void testProfileStorage()
     catch (const std::exception&) { rejected = true; }
     require(rejected && readProfileRevision(path, newDigest) == updated,
             "stale profile overwrote newer data");
+    QByteArray serial = "serial: \"100\" # keep\r\n";
+    require(replaceProfileScalar(serial, 0, 8, QStringLiteral("100"), QStringLiteral("300"))
+        && serial == QByteArray("serial: 300 # keep\r\n"),
+        "confirmed serial replacement damaged the existing YAML line");
 }
 
 void testReadinessPresentation()
