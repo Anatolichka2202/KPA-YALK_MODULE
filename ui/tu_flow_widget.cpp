@@ -348,6 +348,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     readyLayout->addWidget(readinessState_);
     failureDetail_ = muted(QString(), readyCard);
     failureDetail_->setObjectName(QStringLiteral("tuReadyDetail"));
+    failureDetail_->setTextFormat(Qt::PlainText);
     failureDetail_->hide();
     readyLayout->addWidget(failureDetail_);
     auto* actions = new QHBoxLayout;
@@ -671,29 +672,45 @@ void TuFlowWidget::updateSelectionAvailability()
 void TuFlowWidget::updateReadiness()
 {
     bool pending = false;
-    QStringList failures;
+    bool failed = false;
+    for (const auto& code : requiredEquipment_) {
+        const int state = equipmentState_.value(code, -1);
+        pending |= state < 0;
+        failed |= state == 0;
+    }
+
+    // Always retain all observed statuses, even when another device failed.
+    // Unknown is not a failure and is never presented as ready.
     QStringList status;
     for (const auto& code : requiredEquipment_) {
         const int state = equipmentState_.value(code, -1);
-        if (state < 0) pending = true;
-        else if (state == 0) {
-            const QString detail = equipmentDetail_.value(code).trimmed();
-            failures << (detail.isEmpty() ? code : QStringLiteral("%1: %2").arg(code, detail));
-        }
-        if (state == 1) {
-            const auto details = equipmentDetail_.value(code).trimmed();
-            status << (details.isEmpty() ? QStringLiteral("%1 · готово").arg(code) : details);
-        } else if (state < 0) {
-            status << QStringLiteral("%1 · ожидание").arg(code);
-        }
+        const auto detail = equipmentDetail_.value(code).trimmed();
+        QString line = QStringLiteral("%1 · %2").arg(code,
+            state == 1 ? QStringLiteral("готово")
+            : state == 0 ? QStringLiteral("ошибка")
+            : failed ? QStringLiteral("не проверено") : QStringLiteral("ожидание"));
+        if (!detail.isEmpty()) line += QStringLiteral("\n    ") + detail;
+        status.append(line);
     }
-    if (!failures.isEmpty()) {
-        showNotReady(failures.join(QLatin1Char('\n')));
+    const auto summary = status.join(QLatin1Char('\n'));
+    if (failed) {
+        showNotReady(summary);
         return;
     }
-    failureDetail_->setText(status.join(QLatin1Char('\n')));
+    failureDetail_->setText(summary);
     failureDetail_->setVisible(!status.isEmpty());
-    if (!pending) showReady();
+    if (!pending) {
+        showReady();
+    } else {
+        // A previous error can be corrected while other checks remain pending.
+        // Do not retain the old terminal banner or allow starting early.
+        isReady_ = isNotReady_ = false;
+        readinessState_->setText(QStringLiteral("ОБНАРУЖЕНИЕ ОБОРУДОВАНИЯ…"));
+        readinessState_->setStyleSheet(QStringLiteral("color:#58a5ff;"));
+        start_->hide();
+        retry_->hide();
+        back_->hide();
+    }
 }
 
 void TuFlowWidget::showReady()

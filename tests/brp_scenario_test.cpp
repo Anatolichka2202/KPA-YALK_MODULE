@@ -104,6 +104,43 @@ void testPreparationPresentation()
         "confirmed preparation lost progress");
 }
 
+void testReadinessPresentation()
+{
+    TuFlowWidget flow;
+    flow.show();
+    const QString a = QStringLiteral("Прибор A");
+    const QString b = QStringLiteral("Прибор B");
+    const QString c = QStringLiteral("Прибор C");
+    auto* detail = flow.findChild<QLabel*>("tuReadyDetail");
+    auto* state = flow.findChild<QLabel*>("tuReadyState");
+    QPushButton* start = nullptr;
+    for (auto* button : flow.findChildren<QPushButton*>())
+        if (button->property("tuStartAction").toBool()) start = button;
+    require(detail && state && start, "readiness widgets missing");
+
+    flow.beginStandCheck(QStringLiteral("TEST"), {a, b, c});
+    require(!start->isVisible() && detail->text().contains(a + QStringLiteral(" · ожидание")),
+        "unknown equipment incorrectly presented as ready");
+    flow.setEquipmentStatus(a, true, QStringLiteral("идентификатор A"));
+    flow.setEquipmentStatus(b, false, QStringLiteral("не совпал идентификатор"));
+    require(state->text() == QStringLiteral("СТЕНД НЕ ГОТОВ") && !start->isVisible()
+        && detail->text().contains(a + QStringLiteral(" · готово"))
+        && detail->text().contains(b + QStringLiteral(" · ошибка"))
+        && detail->text().contains(c + QStringLiteral(" · не проверено"))
+        && detail->text().contains(QStringLiteral("не совпал идентификатор")),
+        "one error obscured other device states");
+    flow.setEquipmentStatus(b, true);
+    require(!start->isVisible() && state->text() == QStringLiteral("ОБНАРУЖЕНИЕ ОБОРУДОВАНИЯ…"),
+        "corrected error left stale terminal status");
+    flow.setEquipmentStatus(c, true);
+    require(start->isVisible() && state->text() == QStringLiteral("СТЕНД ГОТОВ"),
+        "confirmed equipment not presented as ready");
+    flow.beginStandCheck(QStringLiteral("TEST"), {a, b, c});
+    require(!start->isVisible() && !detail->text().contains(QStringLiteral("идентификатор A"))
+        && !detail->text().contains(QStringLiteral(" · готово")),
+        "previous equipment result leaked into repeat");
+}
+
 void testTelemetryProfilePresentation()
 {
     // Use the same shipped profile as the application, not a duplicate address list.
@@ -1649,6 +1686,7 @@ int main(int argc, char** argv)
         testProtocolPresentation();
         testCoveragePresentation();
         testPreparationPresentation();
+        testReadinessPresentation();
         testTelemetryProfilePresentation();
         testInstrumentPanel();
         testPreviousVoltageRemainsVisible();
