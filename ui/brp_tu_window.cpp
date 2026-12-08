@@ -2822,8 +2822,10 @@ struct BrpTuWindow::Impl {
             if (result.stimulusChecked)
                 page->flow()->setEquipmentStatus(stimulus, result.errors[4].isEmpty(),
                     result.errors[4].isEmpty() ? result.stimulusDetail : result.errors[4]);
-            if (std::all_of(result.errors.cbegin(), result.errors.cend(),
-                            [](const QString& error) { return error.isEmpty(); })) {
+            // Persist confirmed equipment identities independently of an
+            // unrelated ADC or meter readiness failure.
+            if (result.stimulusChecked && result.errors[2].isEmpty()
+                && result.errors[4].isEmpty()) {
                 try {
                     const auto savedDigest = persistConfirmedConnections(
                         root, result.profile, standDigest, result.replacementConfirmed);
