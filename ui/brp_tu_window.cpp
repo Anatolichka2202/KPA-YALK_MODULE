@@ -499,7 +499,8 @@ tu::hardware::AkipConfig akipDevice(const YAML::Node& node)
     return config;
 }
 
-YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, QString* diagnostic = nullptr)
+YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, QString* diagnostic = nullptr,
+                              QHash<QString, QString>* observed = nullptr)
 {
     auto resolved = YAML::Clone(profile);
     const auto excluded = canonicalComPort(rs485);
@@ -550,6 +551,7 @@ YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, Q
             }
         }
     }
+    if (observed) *observed = observedIdentities;
     if (diagnostic && !unresolved.empty()) {
         QStringList details;
         for (const auto key : unresolved) {
