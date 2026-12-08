@@ -1002,11 +1002,7 @@ void testProtocolPresentation()
 
     const QDir output(reports.path());
     const auto txtPath = output.filePath(QStringLiteral("TU_report-format-fixture.txt"));
-#if BRP_ENABLE_MANUAL_TESTS
-    const auto jsonPath = output.filePath(QStringLiteral("runs/report-format-fixture.json"));
-#else
     const auto jsonPath = output.filePath(QStringLiteral("TU_report-format-fixture.json"));
-#endif
     writeTuProgress(run);
     auto txt = readText(txtPath);
     require(txt.contains(QStringLiteral("TEST.1"))
@@ -1047,6 +1043,32 @@ void testProtocolPresentation()
         "machine-readable result lost attempts, operator or provenance");
     require(output.entryList({QStringLiteral("TU_*.html"), QStringLiteral("TU_*.csv")}, QDir::Files).isEmpty(),
         "obsolete report exports were created");
+    require(output.entryList({QStringLiteral("TU_*.json")}, QDir::Files).size() == 1
+        && !output.exists(QStringLiteral("runs")), "new report created a separate history directory");
+#if BRP_ENABLE_MANUAL_TESTS
+    const auto history = listTuCheckpoints();
+    require(history.size() == 1 && history.first().absoluteFilePath() == jsonPath,
+        "history does not use the canonical result");
+    require(output.mkpath(QStringLiteral("runs")), "legacy history fixture could not be created");
+    const auto legacyPath = output.filePath(QStringLiteral("runs/BRP_LEGACY.json"));
+    require(QFile::copy(jsonPath, legacyPath), "legacy history fixture could not be copied");
+    auto legacy = readTuCheckpoint(legacyPath);
+    legacy.insert(QStringLiteral("run_id"), QStringLiteral("BRP_LEGACY"));
+    {
+        QFile file(legacyPath);
+        const auto bytes = QJsonDocument(legacy).toJson();
+        require(file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size(),
+            "legacy history fixture could not be updated");
+    }
+    require(listTuCheckpoints().size() == 2, "legacy history not included");
+    const auto canonicalLegacy = output.filePath(QStringLiteral("TU_BRP_LEGACY.json"));
+    require(QFile::copy(legacyPath, canonicalLegacy), "duplicate fixture could not be copied");
+    const auto merged = listTuCheckpoints();
+    require(merged.size() == 2 && QFileInfo::exists(legacyPath)
+        && std::any_of(merged.cbegin(), merged.cend(), [&](const QFileInfo& file) {
+            return file.absoluteFilePath() == canonicalLegacy;
+        }), "legacy duplicate hidden incorrectly or deleted");
+#endif
     if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
     else qputenv("TU_REPORT_DIR", previous);
 }
@@ -1093,8 +1115,8 @@ void testScenarioAndReport()
     const auto newCheck = [&] { completionBack->click(); };
     const auto stageResult = [&](int index) { return rows->item(index, 1)->text(); };
     const auto readLatestTranscript = [&]() {
-        const auto path = reports.path() + QStringLiteral("/TU_")
-            + listTuCheckpoints().first().completeBaseName() + QStringLiteral(".txt");
+        const auto latest = listTuCheckpoints().first();
+        const auto path = latest.dir().filePath(latest.completeBaseName() + QStringLiteral(".txt"));
         require(QFileInfo::exists(path), "live TXT is missing");
         return path;
     };
@@ -1219,8 +1241,8 @@ void testScenarioAndReport()
             .arg(rows->rowCount()).arg(reportHasForcedOk)
             .arg(verdicts.join(QStringLiteral(", "))).toStdString());
     }
-    const auto runId = QFileInfo(completeTxt).completeBaseName().mid(3);
-    const auto checkpoint = readText(reports.path() + QStringLiteral("/runs/") + runId + QStringLiteral(".json"));
+    const auto checkpoint = readText(QDir(reports.path()).filePath(
+        QFileInfo(completeTxt).completeBaseName() + QStringLiteral(".json")));
     require(checkpoint.contains(QStringLiteral("\"forcedOk\": true"))
         && checkpoint.contains(QStringLiteral("\"first_cycle_samples\""))
         && checkpoint.contains(QStringLiteral("\"second_cycle_samples\""))
@@ -1259,8 +1281,8 @@ void testScenarioAndReport()
     require(waitUntil([&] { return completionBack->isVisible(); }, 20000),
             "aborted run did not finish background Orbita teardown");
     const auto cancelledTxt = readLatestTranscript();
-    const auto abortedId = QFileInfo(cancelledTxt).completeBaseName().mid(3);
-    const auto abortedCheckpoint = readText(reports.path() + QStringLiteral("/runs/") + abortedId + QStringLiteral(".json"));
+    const auto abortedCheckpoint = readText(QDir(reports.path()).filePath(
+        QFileInfo(cancelledTxt).completeBaseName() + QStringLiteral(".json")));
     require(abortedCheckpoint.contains(QStringLiteral("POWER_OFF")), "operator stop lost its power cleanup");
     require(cancelledTxt != completeTxt && !name->isVisible() && !buildReport->isVisible()
         && stageResult(0) == QStringLiteral("ОСТАНОВЛЕНО") && stageResult(1) == QStringLiteral("НЕ ВЫПОЛНЕНО"),

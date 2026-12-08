@@ -13,6 +13,7 @@
 #include <QLocale>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QStringList>
 
 #include <algorithm>
@@ -376,14 +377,7 @@ void saveProtocolText(const QString& path, const QString& protocol)
 namespace {
 void saveRunJson(const tu::ScenarioRunResult& result, const QString& operatorName)
 {
-#if BRP_ENABLE_MANUAL_TESTS
-    const QString folder = QDir(reportDirectory()).filePath(QStringLiteral("runs"));
-    if (!QDir().mkpath(folder))
-        throw std::runtime_error("Не удалось создать каталог истории прогонов БРП");
-    const QString path = QDir(folder).filePath(safeFilePart(text(result.runId)) + QStringLiteral(".json"));
-#else
     const QString path = protocolPath(result, QStringLiteral("json"));
-#endif
     QJsonArray steps;
     for (const auto& step : result.steps) steps.append(stepJson(step));
     QJsonArray events;
@@ -575,9 +569,23 @@ QString brpPowerLockPath()
 #if BRP_ENABLE_MANUAL_TESTS
 QFileInfoList listTuCheckpoints()
 {
-    const QDir directory(QDir(reportDirectory()).filePath(QStringLiteral("runs")));
-    return directory.entryInfoList({QStringLiteral("BRP_*.json")},
-        QDir::Files | QDir::Readable | QDir::NoSymLinks, QDir::Time);
+    const QDir directory(reportDirectory());
+    const auto flags = QDir::Files | QDir::Readable | QDir::NoSymLinks;
+    auto files = directory.entryInfoList({QStringLiteral("TU_*.json")}, flags, QDir::NoSort);
+    QSet<QString> canonicalRuns;
+    for (const auto& file : files)
+        canonicalRuns.insert(file.completeBaseName().mid(3));
+
+    // Legacy files remain readable; no migration or deletion of old evidence.
+    const QDir legacy(directory.filePath(QStringLiteral("runs")));
+    for (const auto& file : legacy.entryInfoList({QStringLiteral("BRP_*.json")}, flags, QDir::NoSort)) {
+        if (!canonicalRuns.contains(file.completeBaseName())) files.append(file);
+    }
+    std::sort(files.begin(), files.end(), [](const QFileInfo& a, const QFileInfo& b) {
+        if (a.lastModified() != b.lastModified()) return a.lastModified() > b.lastModified();
+        return a.absoluteFilePath() < b.absoluteFilePath();
+    });
+    return files;
 }
 
 QJsonObject readTuCheckpoint(const QString& path)
