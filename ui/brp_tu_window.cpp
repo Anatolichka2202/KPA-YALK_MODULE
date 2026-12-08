@@ -1256,7 +1256,6 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         result.errors[1] = QString::fromUtf8(exception.what());
     }
     QString powerDiscoveryDiagnostic;
-    QString supplyDiagnosticStage = QStringLiteral("Общая готовность источников");
     try {
         QLockFile lock(brpPowerLockPath());
         lock.setStaleLockTime(0);
@@ -1265,14 +1264,10 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         // Recover a dry contact independently of SCPI/VISA operations.
         try { recoverDryOff(host); }
         catch (const std::exception& error) { result.errors[0] = QString::fromUtf8(error.what()); }
-        supplyDiagnosticStage = QStringLiteral("Обнаружение источников");
         result.profile = discoverPowerPorts(profile, rs485, &powerDiscoveryDiagnostic);
-        supplyDiagnosticStage = QStringLiteral("Конфигурация источников");
         const auto power = loadPowerProfile(result.profile, rs485);
-        supplyDiagnosticStage = QStringLiteral("АКИП основной");
         tu::hardware::Akip1160 supply(power.device);
         supply.probe();
-        supplyDiagnosticStage = QStringLiteral("Общая готовность источников");
         auto obligations = readPendingPowerOffs();
         if (obligations.empty() && unconfirmedDevice)
             obligations.push_back(PendingPowerOff{*unconfirmedDevice, std::nullopt});
@@ -1312,20 +1307,17 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
             }
             clearPendingPowerOff(*previousDevice);
         }
-        supplyDiagnosticStage = QStringLiteral("АКИП активный");
         verifyStimulusSupplyOff(result.profile, rs485);
-        supplyDiagnosticStage = QStringLiteral("АКИП основной");
         if (power.external) requireExternalPower(power.device, supply.readOutput());
         // Основной управляемый источник включается только после запуска прогона,
         // не при открытии экрана готовности.
         result.supplyDetail = QStringLiteral("АКИП основной · %1").arg(QString::fromStdString(power.device.portName));
-        supplyDiagnosticStage = QStringLiteral("Конфигурация источников");
         const YAML::Node stimulus = result.profile["stimulus_akip"];
         if (stimulus && stimulus["enabled"].as<bool>(true))
             result.supplyDetail += QStringLiteral("\nАКИП активный · %1")
                 .arg(QString::fromStdString(stimulus["port"].as<std::string>()));
     } catch (const std::exception& exception) {
-        result.errors[2] = QStringLiteral("%1: %2").arg(supplyDiagnosticStage, QString::fromUtf8(exception.what()));
+        result.errors[2] = QString::fromUtf8(exception.what());
         if (!powerDiscoveryDiagnostic.isEmpty()) result.errors[2] += QLatin1Char('\n') + powerDiscoveryDiagnostic;
     }
     try {
