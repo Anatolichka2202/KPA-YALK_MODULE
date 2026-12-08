@@ -478,6 +478,7 @@ YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, Q
         unresolved.push_back(key);
     }
     QHash<QString, QString> probeResults;
+    QHash<QString, QString> observedIdentities;
     for (int attempt = 0; attempt < 2 && !unresolved.empty(); ++attempt) {
         QStringList knownPorts, usbPorts;
         for (const auto& port : QSerialPortInfo::availablePorts()) {
@@ -495,6 +496,7 @@ YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, Q
             config.timeoutMilliseconds = attempt == 0 ? 350 : 900;
             try {
                 const auto identity = tu::hardware::Akip1160(config).probe();
+                observedIdentities.insert(port, QString::fromStdString(identity));
                 const auto matched = std::find_if(unresolved.begin(), unresolved.end(), [&](const char* key) {
                     return tu::hardware::matchesAkipIdentity(identity, akipDevice(resolved[key]));
                 });
@@ -503,7 +505,7 @@ YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, Q
                     unresolved.erase(matched);
                     probeResults.insert(port, {});
                 } else {
-                    probeResults.insert(port, QStringLiteral("серийный номер не совпал с профилем"));
+                    probeResults.insert(port, QStringLiteral("Идентификатор не совпал с профилем"));
                 }
             } catch (const std::exception& error) {
                 probeResults.insert(port, QString::fromUtf8(error.what()));
@@ -515,9 +517,20 @@ YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, Q
         for (const auto key : unresolved) {
             const auto expected = akipDevice(profile[key]);
             const auto port = QString::fromStdString(expected.portName);
-            details << QStringLiteral("%1 · SN %2 · %3: %4")
-                .arg(QString::fromStdString(expected.expectedIdentity), QString::fromStdString(expected.expectedSerial),
-                    port, probeResults.value(port, QStringLiteral("порт не обнаружен или зарезервирован для RS-485")));
+            const auto model = QString::fromStdString(expected.expectedIdentity);
+            const auto serial = QString::fromStdString(expected.expectedSerial);
+            details << QStringLiteral("Ожидается: %1 · SN %2 · %3").arg(model, serial, port);
+            QStringList candidates;
+            for (auto it = observedIdentities.cbegin(); it != observedIdentities.cend(); ++it) {
+                // A successfully matched device belongs to another configured role.
+                if (probeResults.value(it.key()).isEmpty()) continue;
+                candidates.append(QStringLiteral("%1: %2").arg(it.key(),
+                    brp::ui::identityMismatchMessage(it.value(), model, serial)));
+            }
+            candidates.sort(Qt::CaseInsensitive);
+            if (!candidates.isEmpty()) details.append(candidates);
+            else details << QStringLiteral("%1: %2").arg(port,
+                probeResults.value(port, QStringLiteral("порт не обнаружен или зарезервирован для RS-485")));
         }
         *diagnostic = details.join(QStringLiteral("\n"));
     }

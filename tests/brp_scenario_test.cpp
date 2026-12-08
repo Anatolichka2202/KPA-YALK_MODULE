@@ -104,6 +104,22 @@ void testPreparationPresentation()
         "confirmed preparation lost progress");
 }
 
+void testIdentityMismatchPresentation()
+{
+    using brp::ui::identityMismatchMessage;
+    const auto model = QStringLiteral("MODEL-A");
+    const auto serial = QStringLiteral("100");
+    require(identityMismatchMessage(QStringLiteral("Vendor,MODEL-A,200,v1"), model, serial)
+        .contains(QStringLiteral("другим SN: MODEL-A · SN 200")),
+        "replacement candidate diagnostic lost actual identity");
+    require(identityMismatchMessage(QStringLiteral("Vendor,MODEL-B,100,v1"), model, serial)
+        .contains(QStringLiteral("Другая модель")), "model mismatch mislabeled as serial mismatch");
+    require(identityMismatchMessage(QStringLiteral("Vendor,MODEL-A"), model, serial)
+        .contains(QStringLiteral("Неполный идентификатор")), "incomplete identity misclassified");
+    require(identityMismatchMessage(QStringLiteral("Vendor,model-a,100,v1"), model, serial)
+        .contains(QStringLiteral("назначение не подтверждено")), "identity presentation assigned a role");
+}
+
 void testReadinessPresentation()
 {
     TuFlowWidget flow;
@@ -1686,6 +1702,7 @@ int main(int argc, char** argv)
         testProtocolPresentation();
         testCoveragePresentation();
         testPreparationPresentation();
+        testIdentityMismatchPresentation();
         testReadinessPresentation();
         testTelemetryProfilePresentation();
         testInstrumentPanel();

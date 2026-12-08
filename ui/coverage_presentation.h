@@ -36,4 +36,20 @@ inline QString preparationMessage(const QString& name, PreparationPhase phase,
         .arg(name).arg(acknowledged).arg(total).arg(error);
 }
 
+// Diagnostic classification only: never assign a physical role from a port.
+inline QString identityMismatchMessage(const QString& identity, const QString& expectedModel,
+                                       const QString& expectedSerial)
+{
+    const auto fields = identity.split(QLatin1Char(','));
+    if (fields.size() < 3 || fields.at(1).trimmed().isEmpty() || fields.at(2).trimmed().isEmpty())
+        return QStringLiteral("Неполный идентификатор: %1").arg(identity);
+    const auto model = fields.at(1).trimmed();
+    const auto serial = fields.at(2).trimmed();
+    if (model.compare(expectedModel.trimmed(), Qt::CaseInsensitive) != 0)
+        return QStringLiteral("Другая модель: %1 · SN %2").arg(model, serial);
+    if (serial != expectedSerial)
+        return QStringLiteral("Обнаружен прибор той же модели с другим SN: %1 · SN %2").arg(model, serial);
+    return QStringLiteral("Идентификатор совпадает, назначение не подтверждено: %1 · SN %2").arg(model, serial);
+}
+
 } // namespace brp::ui
