@@ -84,6 +84,26 @@ void testCoveragePresentation()
         "per-address coverage presentation lost a reason");
 }
 
+void testPreparationPresentation()
+{
+    using brp::ui::PreparationPhase;
+    using brp::ui::preparationMessage;
+    const auto name = QStringLiteral("Прибор A");
+    const auto dependency = QStringLiteral("Прибор B недоступен");
+    const auto blocked = preparationMessage(name, PreparationPhase::Prerequisite, false, 0, 0, dependency);
+    require(blocked.contains(QStringLiteral("не начата")) && blocked.contains(dependency)
+        && !blocked.contains(QStringLiteral("0/0")), "prerequisite error misreported as execution failure");
+    const auto config = preparationMessage(name, PreparationPhase::Configuration, false, 0, 0,
+        QStringLiteral("неверный профиль"));
+    require(config.contains(QStringLiteral("конфигурации")), "configuration error lost");
+    const auto failed = preparationMessage(name, PreparationPhase::Execution, false, 2, 5, QStringLiteral("timeout"));
+    require(failed.contains(QStringLiteral("2/5")) && failed.contains(QStringLiteral("timeout")),
+        "actual execution failure lost progress");
+    const auto ok = preparationMessage(name, PreparationPhase::Execution, true, 5, 5, {});
+    require(ok.contains(QStringLiteral("подтверждена")) && ok.contains(QStringLiteral("5/5")),
+        "confirmed preparation lost progress");
+}
+
 void testTelemetryProfilePresentation()
 {
     // Use the same shipped profile as the application, not a duplicate address list.
@@ -1628,6 +1648,7 @@ int main(int argc, char** argv)
 #endif
         testProtocolPresentation();
         testCoveragePresentation();
+        testPreparationPresentation();
         testTelemetryProfilePresentation();
         testInstrumentPanel();
         testPreviousVoltageRemainsVisible();

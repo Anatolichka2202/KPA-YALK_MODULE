@@ -141,6 +141,7 @@ struct IsdPreparation {
     tu::hardware::IsdPreparationProgress progress;
     QString error;
     std::optional<tu::hardware::IsdPreparedState::Baseline> baseline;
+    brp::ui::PreparationPhase phase = brp::ui::PreparationPhase::Configuration;
 };
 
 tu::hardware::IsdPreparedState::Baseline isdBaseline(const YAML::Node& profile)
@@ -903,17 +904,21 @@ IsdPreparation prepareIsd(const QDir& root, const QString& host, const QString& 
                           tu::hardware::IsdPreparationProgress progress, bool resume)
 {
     progress.retryable = false;
+    auto phase = brp::ui::PreparationPhase::Configuration;
     try {
-        const auto profile = discovered.IsMap() ? discovered : discoverPowerPorts(loadStand(root), rs485);
-        // Initial stand interlock only. Retrying an ISD OFF is not an
-        // instrument readiness check and does not change any other device.
+        const auto source = discovered.IsMap() ? discovered : loadStand(root);
+        phase = brp::ui::PreparationPhase::Prerequisite;
+        const auto profile = discovered.IsMap() ? source : discoverPowerPorts(source, rs485);
+        // Keep the existing interlock; only distinguish the diagnostic phase.
         if (!resume) verifyStimulusSupplyOff(profile, rs485);
+        phase = brp::ui::PreparationPhase::Configuration;
         const auto baseline = isdBaseline(profile);
+        phase = brp::ui::PreparationPhase::Execution;
         tu::hardware::IsdRouter isd({host.toStdString()});
         isd.prepareYagr(baseline[0], baseline[1], baseline[2], baseline[3], &progress);
-        return {progress, {}, baseline};
+        return {progress, {}, baseline, phase};
     } catch (const std::exception& error) {
-        return {progress, QString::fromUtf8(error.what())};
+        return {progress, QString::fromUtf8(error.what()), std::nullopt, phase};
     }
 }
 
@@ -4342,7 +4347,7 @@ struct BrpTuWindow::Impl {
         }
         manualIsdBusy = true;
         updateCaptureControls();
-        appendLog(QStringLiteral("ИСД: проверяется HTTP-связь %1 без переключения реле.").arg(host));
+        appendLog(QStringLiteral("ИСД: проверяется TCP-доступность %1; команды не отправляются.").arg(host));
         auto* watcher = new QFutureWatcher<ManualIsdResult>(&window);
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher] {
             const auto result = watcher->result();
@@ -4413,7 +4418,8 @@ struct BrpTuWindow::Impl {
         if (!resume) isdPreparationProgress = {};
         preparingIsd = true;
         updateCaptureControls();
-        appendLog(QStringLiteral("ИСД: выполняются адресные OFF для реле и ЦАП."));
+        appendLog(resume ? QStringLiteral("ИСД: повтор неподтверждённой операции подготовки.")
+                         : QStringLiteral("Подготовка ИСД: проверка предварительных условий."));
         const auto session = interfaceSessionId;
         auto* watcher = new QFutureWatcher<IsdPreparation>(&window);
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, session, host] {
@@ -4429,10 +4435,8 @@ struct BrpTuWindow::Impl {
                 && result.progress.total > 0 && result.progress.acknowledged == result.progress.total;
             isdReady = confirmed;
             if (isdReady) preparedIsdState.confirm(host.toStdString(), *result.baseline);
-            const auto message = confirmed
-                ? QStringLiteral("ИСД: подтверждены %1 адресных OFF, включая ЦАП.").arg(result.progress.acknowledged)
-                : QStringLiteral("ИСД: OFF %1/%2. %3")
-                    .arg(result.progress.acknowledged).arg(result.progress.total).arg(result.error);
+            const auto message = brp::ui::preparationMessage(QStringLiteral("ИСД"), result.phase,
+                confirmed, result.progress.acknowledged, result.progress.total, result.error);
             appendLog(message);
             if (currentStage == 1) {
                 if (!confirmed && result.progress.retryable) {

@@ -20,4 +20,20 @@ inline QString coverageMessage(bool fresh, bool windowHealthy, bool hasData, boo
     return reasons.join(QStringLiteral("; "));
 }
 
+// Presentation of an already observed preparation result, not a readiness decision.
+enum class PreparationPhase { Configuration, Prerequisite, Execution };
+
+inline QString preparationMessage(const QString& name, PreparationPhase phase,
+    bool confirmed, unsigned acknowledged, unsigned total, const QString& error)
+{
+    if (confirmed)
+        return QStringLiteral("%1: подготовка подтверждена (%2/%3).").arg(name).arg(acknowledged).arg(total);
+    if (phase == PreparationPhase::Configuration)
+        return QStringLiteral("%1: ошибка конфигурации; подготовка не начата. %2").arg(name, error);
+    if (phase == PreparationPhase::Prerequisite)
+        return QStringLiteral("%1: подготовка не начата; не выполнено предварительное условие. %2").arg(name, error);
+    return QStringLiteral("%1: подготовка не подтверждена (%2/%3). %4")
+        .arg(name).arg(acknowledged).arg(total).arg(error);
+}
+
 } // namespace brp::ui
