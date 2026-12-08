@@ -230,7 +230,7 @@ void testIndependentAkipReadiness()
     flow.beginStandCheck(QStringLiteral("TEST"), {main, active});
     flow.setEquipmentStatus(main, true, QStringLiteral("Основной источник подтверждён"));
     require(detail->text().contains(main + QStringLiteral(" · готово"))
-        && detail->text().contains(active + QStringLiteral(" · не проверено")),
+        && detail->text().contains(active + QStringLiteral(" · ожидание")),
         "unchecked active supply was incorrectly marked ready");
     flow.setEquipmentStatus(active, false, QStringLiteral("Активный источник не подтверждён"));
     require(detail->text().contains(main + QStringLiteral(" · готово"))
