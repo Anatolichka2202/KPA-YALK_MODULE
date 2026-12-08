@@ -1460,12 +1460,43 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         catch (const std::exception& error) { result.errors[0] = QString::fromUtf8(error.what()); }
         if (!result.errors[0].isEmpty())
             throw std::runtime_error("ИСД или восстановление OFF не подтверждены. Идентификация питания запрещена.");
+        // Resolve pending OFF before functional identification can energize an
+        // unknown replacement. The recovery record identifies the old device.
+        // Never treat a new serial as owner of an old pending operation.
+        auto obligations = readPendingPowerOffs();
+        if (obligations.empty() && unconfirmedDevice)
+            obligations.push_back(PendingPowerOff{*unconfirmedDevice, std::nullopt});
+        for (auto& obligation : obligations) {
+            const auto& previousDevice = obligation.supply;
+            const auto oldMain = profile["akip"]["serial"].as<std::string>("");
+            const auto oldActive = profile["stimulus_akip"]["serial"].as<std::string>("");
+            const bool ownedMain = !profile["akip"]["external"].as<bool>(false)
+                && !previousDevice.expectedSerial.empty() && previousDevice.expectedSerial == oldMain;
+            const bool ownedActive = !previousDevice.expectedSerial.empty()
+                && previousDevice.expectedSerial == oldActive;
+            if (!ownedMain && !ownedActive)
+                throw std::runtime_error("Невозможно подтвердить принадлежность источника из записи восстановления.");
+            tu::hardware::Akip1160 previous(previousDevice, true);
+            previous.probe();
+            if (previous.outputEnabled()) previous.setOutput(false);
+            if (obligation.route) {
+                const auto& route = *obligation.route;
+                tu::hardware::IsdRouter isd({route.host.toStdString()});
+                std::exception_ptr signalFailure;
+                try {
+                    switchYagrSignal(isd, route.signalRelay, route.sourceBusRelay,
+                                     route.targetBusRelay, false);
+                } catch (...) {
+                    signalFailure = std::current_exception();
+                }
+                isd.setSwitch(2, route.returnRelay, false);
+                if (signalFailure) std::rethrow_exception(signalFailure);
+            }
+            clearPendingPowerOff(previousDevice);
+        }
         QHash<QString, QString> observedPower;
         announce(QStringLiteral("Обнаружение источников питания"));
         result.profile = discoverPowerPorts(profile, rs485, &powerDiscoveryDiagnostic, &observedPower);
-        if (unconfirmedDevice && (!result.profile["akip"]["port"].as<std::string>("").size()
-            || !result.profile["stimulus_akip"]["port"].as<std::string>("").size()))
-            throw std::runtime_error("Предыдущий АКИП требует подтверждения OFF до новой идентификации.");
         bool identifyingActive = false;
         announce(QStringLiteral("Проверка назначения источников питания"));
         try {
@@ -1483,45 +1514,6 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         const auto power = loadPowerProfile(result.profile, rs485);
         tu::hardware::Akip1160 supply(power.device);
         supply.probe();
-        auto obligations = readPendingPowerOffs();
-        if (obligations.empty() && unconfirmedDevice)
-            obligations.push_back(PendingPowerOff{*unconfirmedDevice, std::nullopt});
-        for (auto& obligation : obligations) {
-            auto* pending = &obligation;
-            auto* previousDevice = &pending->supply;
-            if (!previousDevice->expectedSerial.empty()
-                && previousDevice->expectedSerial == power.device.expectedSerial)
-                previousDevice->portName = power.device.portName;
-            const auto stimulus = result.profile["stimulus_akip"];
-            if (stimulus && !previousDevice->expectedSerial.empty()
-                && previousDevice->expectedSerial == stimulus["serial"].as<std::string>(""))
-                previousDevice->portName = akipDevice(stimulus).portName;
-            const bool ownedMain = !power.external && !previousDevice->expectedSerial.empty()
-                && previousDevice->expectedSerial == power.device.expectedSerial;
-            const bool ownedStimulus = stimulus && !previousDevice->expectedSerial.empty()
-                && previousDevice->expectedSerial == stimulus["serial"].as<std::string>("");
-            tu::hardware::Akip1160 previous(*previousDevice, true);
-            previous.probe();
-            if (previous.outputEnabled()) {
-                if (!ownedMain && !ownedStimulus)
-                    throw std::runtime_error("После сбоя включён источник без подтверждённой принадлежности стенду.");
-                previous.setOutput(false);
-            }
-            if (pending->route) {
-                const auto& route = *pending->route;
-                tu::hardware::IsdRouter isd({route.host.toStdString()});
-                std::exception_ptr signalFailure;
-                try {
-                    switchYagrSignal(isd, route.signalRelay, route.sourceBusRelay, route.targetBusRelay, false);
-                } catch (...) {
-                    signalFailure = std::current_exception();
-                }
-                // После подтверждения OFF источника снимаем возврат даже при потере ACK другого реле.
-                isd.setSwitch(2, route.returnRelay, false);
-                if (signalFailure) std::rethrow_exception(signalFailure);
-            }
-            clearPendingPowerOff(*previousDevice);
-        }
         // Active and main supplies have independent readiness outcomes.
         // A failed stimulus check must not be attributed to the main supply.
         result.stimulusChecked = true;
