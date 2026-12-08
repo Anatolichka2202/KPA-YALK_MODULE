@@ -573,6 +573,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
         if (activeSerial_.isEmpty()) return;
         equipmentState_.clear();
         equipmentDetail_.clear();
+        currentPreparationOperation_.clear();
         isReady_ = false;
         isNotReady_ = false;
         readinessState_->setText(QStringLiteral("ПРОВЕРКА СТЕНДА…"));
@@ -633,6 +634,7 @@ void TuFlowWidget::beginStandCheck(const QString& serial,
     }
     equipmentState_.clear();
     equipmentDetail_.clear();
+    currentPreparationOperation_.clear();
     isReady_ = false;
     isNotReady_ = false;
     for (const auto& code : requiredEquipment_) equipmentState_[code] = -1;
@@ -656,6 +658,14 @@ void TuFlowWidget::setEquipmentStatus(const QString& code, bool ready, const QSt
     updateReadiness();
 }
 
+void TuFlowWidget::setCurrentPreparationOperation(const QString& operation)
+{
+    if (activeSerial_.isEmpty() || pages_->currentWidget() != readinessPage_
+        || isReady_ || isNotReady_) return;
+    currentPreparationOperation_ = operation.trimmed();
+    updateReadiness();
+}
+
 void TuFlowWidget::resetToSelection()
 {
     activeSerial_.clear();
@@ -664,6 +674,7 @@ void TuFlowWidget::resetToSelection()
     finalReportPaths_.clear();
     reportPath_.clear();
     requiredEquipment_.clear();
+    currentPreparationOperation_.clear();
     equipmentState_.clear();
     equipmentDetail_.clear();
     result_ = {};
@@ -702,8 +713,11 @@ void TuFlowWidget::updateReadiness()
     // Count only results actually received; never estimate elapsed work.
     readinessProgress_->setRange(0, qMax(1, total));
     readinessProgress_->setValue(confirmed);
-    readinessProgressDetail_->setText(QStringLiteral("Подтверждено %1 из %2 · Получено результатов: %3")
-        .arg(confirmed).arg(total).arg(completed));
+    QString progressText = QStringLiteral("Подтверждено %1 из %2 · Получено результатов: %3")
+        .arg(confirmed).arg(total).arg(completed);
+    if (pending && !failed && !currentPreparationOperation_.isEmpty())
+        progressText += QStringLiteral("\nВыполняется: %1").arg(currentPreparationOperation_);
+    readinessProgressDetail_->setText(progressText);
     readinessProgress_->setAccessibleDescription(readinessProgressDetail_->text());
 
     // Always retain all observed statuses, even when another device failed.

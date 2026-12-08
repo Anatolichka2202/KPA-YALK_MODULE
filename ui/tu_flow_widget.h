@@ -34,6 +34,7 @@ public:
     void setScenarioAvailable(bool available, const QString& detail = {});
     void beginStandCheck(const QString& serial, const QStringList& requiredEquipment);
     void setEquipmentStatus(const QString& code, bool ready, const QString& detail = {});
+    void setCurrentPreparationOperation(const QString& operation);
     void completeRun(const tu::ScenarioRunResult& result);
     void resetToSelection();
     void setRs485Selection(bool visible, const QString& defaultPort = {});
@@ -112,6 +113,7 @@ private:
     QStringList requiredEquipment_;
     QHash<QString, int> equipmentState_; // -1 checking/unknown, 0 failed, 1 ready
     QHash<QString, QString> equipmentDetail_;
+    QString currentPreparationOperation_;
     bool scenarioAvailable_ = true;
     bool isReady_ = false;
     bool isNotReady_ = false;

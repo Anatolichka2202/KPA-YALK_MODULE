@@ -58,6 +58,7 @@
 #include <QLineEdit>
 #include <QLockFile>
 #include <QPlainTextEdit>
+#include <QPromise>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
@@ -73,6 +74,7 @@
 #include <chrono>
 #include <deque>
 #include <cmath>
+#include <functional>
 #include <mutex>
 #include <limits>
 #include <stdexcept>
@@ -1425,15 +1427,21 @@ PowerTelemetry readPowerTelemetry(const YAML::Node& profile, const QString& rs48
 }
 
 Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString& host, const QString& rs485,
-                     const std::optional<tu::hardware::AkipConfig>& unconfirmedDevice)
+                     const std::optional<tu::hardware::AkipConfig>& unconfirmedDevice,
+                     const std::function<void(const QString&)>& reportOperation)
 {
     Readiness result;
+    const auto announce = [&reportOperation](const QString& operation) {
+        if (reportOperation) reportOperation(operation);
+    };
+    announce(QStringLiteral("Проверка связи с ИСД"));
     try {
         tu::hardware::IsdRouter router({host.toStdString()});
         router.probe();
     } catch (const std::exception& exception) {
         result.errors[0] = QString::fromUtf8(exception.what());
     }
+    announce(QStringLiteral("Проверка измерителя В7"));
     try {
         const auto reading = readMeter(root);
         if (!reading.error.isEmpty()) result.errors[1] = reading.error;
@@ -1441,6 +1449,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         result.errors[1] = QString::fromUtf8(exception.what());
     }
     QString powerDiscoveryDiagnostic;
+    announce(QStringLiteral("Проверка источников питания и состояния восстановления"));
     try {
         QLockFile lock(brpPowerLockPath());
         lock.setStaleLockTime(0);
@@ -1452,11 +1461,13 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         if (!result.errors[0].isEmpty())
             throw std::runtime_error("ИСД или восстановление OFF не подтверждены. Идентификация питания запрещена.");
         QHash<QString, QString> observedPower;
+        announce(QStringLiteral("Обнаружение источников питания"));
         result.profile = discoverPowerPorts(profile, rs485, &powerDiscoveryDiagnostic, &observedPower);
         if (unconfirmedDevice && (!result.profile["akip"]["port"].as<std::string>("").size()
             || !result.profile["stimulus_akip"]["port"].as<std::string>("").size()))
             throw std::runtime_error("Предыдущий АКИП требует подтверждения OFF до новой идентификации.");
         bool identifyingActive = false;
+        announce(QStringLiteral("Проверка назначения источников питания"));
         try {
             result.profile = identifyReplacementPower(root, result.profile, host, rs485,
                 observedPower, &result.replacementConfirmed, &identifyingActive);
@@ -1514,6 +1525,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         // Active and main supplies have independent readiness outcomes.
         // A failed stimulus check must not be attributed to the main supply.
         result.stimulusChecked = true;
+        announce(QStringLiteral("Проверка состояния активного источника"));
         try {
             verifyStimulusSupplyOff(result.profile, rs485);
         } catch (const std::exception& error) {
@@ -1536,6 +1548,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
             else result.errors[4] += QLatin1Char('\n') + powerDiscoveryDiagnostic;
         }
     }
+    announce(QStringLiteral("Проверка АЦП Е20-10"));
     try {
         auto adc = createE2010SampleSource(profile["e2010"].as<std::map<std::string, std::string>>());
         if (!adc->open()) throw std::runtime_error("АЦП не открылся по профилю стенда.");
@@ -2810,6 +2823,7 @@ struct BrpTuWindow::Impl {
         // и настраивает защиту активного источника. Основное питание не включается.
         YAML::Node profile;
         std::string standDigest;
+        flow->setCurrentPreparationOperation(QStringLiteral("Чтение конфигурации стенда"));
         try {
             discoveredStand = YAML::Node{};
             discoveredStandDigest.clear();
@@ -2824,11 +2838,16 @@ struct BrpTuWindow::Impl {
         probing = true;
         updateCaptureControls();
         auto* watcher = new QFutureWatcher<Readiness>(&window);
+        QObject::connect(watcher, &QFutureWatcherBase::progressTextChanged, &window,
+                         [this, watcher](const QString& operation) {
+            if (!watcher->isFinished()) page->flow()->setCurrentPreparationOperation(operation);
+        });
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
                          [this, watcher, isd, meter, supply, stimulus, adc, config, standDigest] {
             const auto result = watcher->result();
             watcher->deleteLater();
             probing = false;
+            page->flow()->setCurrentPreparationOperation({});
             if (!result.errors[0].isEmpty()) invalidateIsdPreparation();
             if (result.mainChecked && result.errors[2].isEmpty()) unconfirmedPowerDevice.reset();
             const std::array codes{isd, meter, supply, adc};
@@ -2862,8 +2881,13 @@ struct BrpTuWindow::Impl {
             updateCaptureControls();
         });
         watcher->setFuture(QtConcurrent::run([host, root = root, profile, rs485 = flow->rs485Port(),
-                                             unconfirmedDevice = unconfirmedPowerDevice] {
-            return probeStand(root, profile, host, rs485, unconfirmedDevice);
+                                             unconfirmedDevice = unconfirmedPowerDevice](QPromise<Readiness>& promise) {
+            promise.setProgressRange(0, 7);
+            int stage = 0;
+            const auto reportOperation = [&promise, &stage](const QString& operation) {
+                promise.setProgressValueAndText(++stage, operation);
+            };
+            promise.addResult(probeStand(root, profile, host, rs485, unconfirmedDevice, reportOperation));
         }));
     }
 

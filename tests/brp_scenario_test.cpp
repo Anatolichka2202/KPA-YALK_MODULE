@@ -175,6 +175,9 @@ void testReadinessPresentation()
     require(detail && state && start && progress && progressDetail, "readiness widgets missing");
 
     flow.beginStandCheck(QStringLiteral("TEST"), {a, b, c, a});
+    flow.setCurrentPreparationOperation(QStringLiteral("Проверка прибора A"));
+    require(progressDetail->text().contains(QStringLiteral("Выполняется: Проверка прибора A")),
+        "current preparation operation was not visible");
     require(progress->maximum() == 3 && progress->value() == 0,
         "readiness progress must count unique pending items");
     require(!start->isVisible() && detail->text().contains(a + QStringLiteral(" · ожидание")),
@@ -184,6 +187,8 @@ void testReadinessPresentation()
     flow.setEquipmentStatus(a, true, QStringLiteral("идентификатор A"));
     require(progress->value() == 1, "duplicate result advanced progress twice");
     flow.setEquipmentStatus(b, false, QStringLiteral("не совпал идентификатор"));
+    require(!progressDetail->text().contains(QStringLiteral("Выполняется:")),
+        "stale in-progress operation remained visible after failure");
     require(progress->value() == 1 && progressDetail->text().contains(QStringLiteral("Получено результатов: 2")),
         "failed result counted as confirmed");
     require(state->text() == QStringLiteral("СТЕНД НЕ ГОТОВ") && !start->isVisible()
@@ -193,15 +198,21 @@ void testReadinessPresentation()
         && detail->text().contains(QStringLiteral("не совпал идентификатор")),
         "one error obscured other device states");
     flow.setEquipmentStatus(b, true);
+    flow.setCurrentPreparationOperation(QStringLiteral("Повторная проверка прибора C"));
+    require(progressDetail->text().contains(QStringLiteral("Повторная проверка прибора C")),
+        "corrected result did not restore current operation");
     require(progress->value() == 2, "corrected result did not advance confirmed progress");
     require(!start->isVisible() && state->text() == QStringLiteral("ОБНАРУЖЕНИЕ ОБОРУДОВАНИЯ…"),
         "corrected error left stale terminal status");
     flow.setEquipmentStatus(c, true);
+    require(!progressDetail->text().contains(QStringLiteral("Выполняется:")),
+        "completed preparation continued to display an active operation");
     require(progress->value() == progress->maximum(), "all confirmed results did not complete progress");
     require(start->isVisible() && state->text() == QStringLiteral("СТЕНД ГОТОВ"),
         "confirmed equipment not presented as ready");
     flow.beginStandCheck(QStringLiteral("TEST"), {a, b, c});
-    require(progress->value() == 0, "repeat retained previous progress");
+    require(progress->value() == 0 && !progressDetail->text().contains(QStringLiteral("Выполняется:")),
+        "repeat retained previous progress or active operation");
     require(!start->isVisible() && !detail->text().contains(QStringLiteral("идентификатор A"))
         && !detail->text().contains(QStringLiteral(" · готово")),
         "previous equipment result leaked into repeat");
