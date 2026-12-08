@@ -40,6 +40,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QHeaderView>
+#include <QHash>
 #if BRP_ENABLE_MANUAL_TESTS
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -1440,6 +1441,8 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         // Recover a dry contact independently of SCPI/VISA operations.
         try { recoverDryOff(host); }
         catch (const std::exception& error) { result.errors[0] = QString::fromUtf8(error.what()); }
+        if (!result.errors[0].isEmpty())
+            throw std::runtime_error("ИСД или восстановление OFF не подтверждены. Идентификация питания запрещена.");
         QHash<QString, QString> observedPower;
         result.profile = discoverPowerPorts(profile, rs485, &powerDiscoveryDiagnostic, &observedPower);
         if (unconfirmedDevice && (!result.profile["akip"]["port"].as<std::string>("").size()
