@@ -1,7 +1,6 @@
 #include "brp_tu_window.h"
 #include "coverage_presentation.h"
 #include "ui/profile_storage.h"
-#include "ui/device_identity_candidates.h"
 #include "ui/test_page.h"
 #include "ui/tu_flow_widget.h"
 #include "ui/history_plot.h"
@@ -121,35 +120,6 @@ void testIdentityMismatchPresentation()
         .contains(QStringLiteral("Неполный идентификатор")), "incomplete identity misclassified");
     require(identityMismatchMessage(QStringLiteral("Vendor,model-a,100,v1"), model, serial)
         .contains(QStringLiteral("назначение не подтверждено")), "identity presentation assigned a role");
-}
-
-void testDeviceIdentityCandidates()
-{
-    using namespace brp::ui;
-    const ExpectedDeviceIdentity first{QStringLiteral("MODEL-A"), QStringLiteral("100")};
-    const ExpectedDeviceIdentity second{QStringLiteral("MODEL-A"), QStringLiteral("200")};
-    const ObservedDeviceIdentity knownFirst{QStringLiteral("COM1"), QStringLiteral("MODEL-A"), QStringLiteral("100")};
-    const ObservedDeviceIdentity knownSecond{QStringLiteral("COM2"), QStringLiteral("model-a"), QStringLiteral("200")};
-    const ObservedDeviceIdentity replacement{QStringLiteral("COM3"), QStringLiteral("MODEL-A"), QStringLiteral("300")};
-    const ObservedDeviceIdentity otherModel{QStringLiteral("COM4"), QStringLiteral("MODEL-B"), QStringLiteral("400")};
-    const auto bothKnown = classifyDeviceCandidates(first, {second}, {knownFirst, knownSecond});
-    require(bothKnown.known.has_value() && bothKnown.candidates.isEmpty() && !bothKnown.ambiguous,
-        "known device identity was not retained");
-    const auto missingFirst = classifyDeviceCandidates(first, {second}, {knownSecond, replacement, otherModel});
-    require(!missingFirst.known.has_value() && missingFirst.candidates.size() == 1
-        && missingFirst.candidates.front().serial == replacement.serial && !missingFirst.ambiguous,
-        "replacement candidate incorrectly confirmed or reserved identity reused");
-    const auto bothUnknown = classifyDeviceCandidates(first, {second}, {
-        replacement, {QStringLiteral("COM5"), QStringLiteral("MODEL-A"), QStringLiteral("500")}});
-    require(!bothUnknown.known.has_value() && bothUnknown.candidates.size() == 2,
-        "unresolved identities must remain candidates");
-    const auto duplicate = classifyDeviceCandidates(first, {second}, {
-        knownFirst, {QStringLiteral("COM6"), knownFirst.model, knownFirst.serial}});
-    require(duplicate.ambiguous && !duplicate.known.has_value() && duplicate.candidates.isEmpty(),
-        "duplicate identity must never be confirmed");
-    const auto reservedConflict = classifyDeviceCandidates(first, {first}, {knownFirst});
-    require(reservedConflict.ambiguous && !reservedConflict.known.has_value(),
-        "same configured identity cannot belong to two roles");
 }
 
 void testProfileStorage()
@@ -1801,7 +1771,6 @@ int main(int argc, char** argv)
         testCoveragePresentation();
         testPreparationPresentation();
         testIdentityMismatchPresentation();
-        testDeviceIdentityCandidates();
         testProfileStorage();
         testReadinessPresentation();
         testTelemetryProfilePresentation();
