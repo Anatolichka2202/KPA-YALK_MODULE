@@ -1208,6 +1208,159 @@ QString stopBrpPower(const tu::hardware::AkipConfig& config)
     }
 }
 
+// Physically establish the roles of newly observed supplies before updating
+// their serials in the existing stand profile. Never infer wiring from COM order.
+YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discovered,
+                                    const QString& host, const QString& rs485,
+                                    const QHash<QString, QString>& observed,
+                                    std::array<bool, 2>* replacementConfirmed)
+{
+    auto resolved = YAML::Clone(discovered);
+    const bool mainKnown = !canonicalComPort(QString::fromStdString(
+        resolved["akip"]["port"].as<std::string>(""))).isEmpty();
+    const auto activeNode = resolved["stimulus_akip"];
+    const bool activeRequired = activeNode && activeNode["enabled"].as<bool>(true);
+    const bool activeKnown = !activeRequired || !canonicalComPort(QString::fromStdString(
+        activeNode["port"].as<std::string>(""))).isEmpty();
+    if (mainKnown && activeKnown) return resolved;
+    if (!activeRequired) throw std::runtime_error("Нельзя определить роль основного АКИП без активного источника.");
+
+    struct Candidate { QString port; QString serial; };
+    std::vector<Candidate> candidates;
+    QSet<QString> seenSerials;
+    const auto model = QString::fromStdString(resolved["akip"]["expected_idn"].as<std::string>(""));
+    const auto activeModel = QString::fromStdString(activeNode["expected_idn"].as<std::string>(""));
+    if (model.isEmpty() || model.compare(activeModel, Qt::CaseInsensitive) != 0)
+        throw std::runtime_error("Модели АКИП для функционального определения ролей не совпадают.");
+    const auto mainPort = canonicalComPort(QString::fromStdString(resolved["akip"]["port"].as<std::string>("")));
+    const auto activePort = canonicalComPort(QString::fromStdString(activeNode["port"].as<std::string>("")));
+    for (auto it = observed.cbegin(); it != observed.cend(); ++it) {
+        const auto fields = it.value().split(QLatin1Char(','));
+        if (fields.size() < 3 || fields[1].trimmed().compare(model, Qt::CaseInsensitive) != 0) continue;
+        const auto port = canonicalComPort(it.key());
+        const auto serial = fields[2].trimmed();
+        if (port.isEmpty() || serial.isEmpty()) continue;
+        if (seenSerials.contains(serial))
+            throw std::runtime_error("Дублирован серийный номер обнаруженного АКИП.");
+        seenSerials.insert(serial);
+        if (port.compare(mainPort, Qt::CaseInsensitive) == 0
+            || port.compare(activePort, Qt::CaseInsensitive) == 0) continue;
+        candidates.push_back({port, serial});
+    }
+    if (candidates.empty()) throw std::runtime_error("Не обнаружен новый АКИП для определения роли.");
+
+    const auto resetIsd = [&] {
+        const auto baseline = isdBaseline(resolved);
+        tu::hardware::IsdRouter isd({host.toStdString()});
+        tu::hardware::IsdPreparationProgress progress;
+        isd.prepareYagr(baseline[0], baseline[1], baseline[2], baseline[3], &progress);
+    };
+    const auto checkedOff = [](tu::hardware::Akip1160& supply,
+                               const tu::hardware::AkipConfig& config) {
+        supply.setOutput(false);
+        if (supply.outputEnabled())
+            throw std::runtime_error("Не подтверждено отключение выхода АКИП.");
+        clearPendingPowerOff(config);
+    };
+    const auto checkActive = [&](const Candidate& candidate) {
+        // The fixture-specific baseline must be acknowledged before a 1 V stimulus.
+        resetIsd();
+        auto config = akipDevice(activeNode);
+        config.portName = candidate.port.toStdString();
+        config.expectedSerial = candidate.serial.toStdString();
+        config.overvoltageLimitV = activeNode["ovp_v"].as<double>();
+        config.maximumVoltageV = 40.0;
+        config.maximumCurrentA = activeNode["ocp_a"].as<double>();
+        tu::hardware::Akip1160 supply(config, true);
+        supply.probe();
+        if (supply.outputEnabled())
+            throw std::runtime_error("При идентификации активного АКИП выход должен быть OFF.");
+        const auto currentLimit = activeNode["analog_current_limit_a"].as<double>();
+        if (currentLimit != 0.005)
+            throw std::runtime_error("Нет подтверждённого ограничения тока идентификации 5 мА.");
+        supply.configureProtectionOff(activeNode["ovp_v"].as<double>(),
+                                      activeNode["ocp_a"].as<double>());
+        rememberPendingPowerOff(config);
+        try {
+            supply.setCurrentLimit(currentLimit);
+            supply.setVoltage(1.0);
+            supply.setOutput(true);
+            const auto timeout = activeNode["settle_timeout_ms"].as<unsigned>(18000);
+            const auto poll = activeNode["settle_poll_ms"].as<unsigned>(150);
+            const auto stable = activeNode["settle_samples"].as<unsigned>(2);
+            if (timeout < 500 || timeout > 30000 || poll < 20 || poll > 1000
+                || stable < 2 || stable > 10)
+                throw std::runtime_error("Недопустимые параметры стабилизации В7.");
+            std::atomic_bool cancelled{false};
+            const bool matched = waitForStableVoltage([&] {
+                const auto reading = readMeter(root);
+                if (!reading.error.isEmpty())
+                    throw std::runtime_error(reading.error.toStdString());
+                return std::isfinite(reading.volts) && std::abs(reading.volts - 1.0) <= 0.1;
+            }, cancelled, timeout, poll, stable);
+            checkedOff(supply, config);
+            return matched;
+        } catch (...) {
+            const auto cause = std::current_exception();
+            try { checkedOff(supply, config); }
+            catch (...) { throw std::runtime_error("АКИП: аварийный OFF не подтверждён, сохранена запись восстановления."); }
+            std::rethrow_exception(cause);
+        }
+    };
+    const auto checkMain = [&](const Candidate& candidate) {
+        auto candidateProfile = YAML::Clone(resolved);
+        candidateProfile["akip"]["port"] = candidate.port.toStdString();
+        candidateProfile["akip"]["serial"] = candidate.serial.toStdString();
+        const auto power = loadPowerProfile(candidateProfile, rs485);
+        if (power.external)
+            throw std::runtime_error("Внешний источник нельзя идентифицировать включением выхода.");
+        rememberPendingPowerOff(power.device);
+        std::atomic_bool cancelled{false};
+        const auto started = startBrpPower(power, cancelled);
+        const auto offError = stopBrpPower(power.device);
+        if (!offError.isEmpty())
+            throw std::runtime_error(QStringLiteral("АКИП: OFF не подтверждён: %1").arg(offError).toStdString());
+        clearPendingPowerOff(power.device);
+        resetIsd();
+        if (!started.error.isEmpty()) throw std::runtime_error(started.error.toStdString());
+        // The agreed functional discriminator is a load current above 300 mA.
+        return started.state.outputEnabled && std::isfinite(started.state.measuredCurrentA)
+            && started.state.measuredCurrentA > 0.300;
+    };
+    const auto assignRole = [&](const char* key, const Candidate& candidate, std::size_t index) {
+        resolved[key]["port"] = candidate.port.toStdString();
+        resolved[key]["serial"] = candidate.serial.toStdString();
+        (*replacementConfirmed)[index] = true;
+    };
+    const auto uniquePassing = [&](const std::function<bool(const Candidate&)>& check,
+                                   const QString& skipPort) -> Candidate {
+        std::optional<Candidate> match;
+        for (const auto& candidate : candidates) {
+            if (candidate.port.compare(skipPort, Qt::CaseInsensitive) == 0) continue;
+            if (!check(candidate)) continue;
+            if (match) throw std::runtime_error("Несколько источников подтвердили одну роль. Автосохранение запрещено.");
+            match = candidate;
+        }
+        if (!match) throw std::runtime_error("Функциональная идентификация источника не подтверждена.");
+        return *match;
+    };
+
+    // Known main: only test the unknown active supply. Known active:
+    // test the main load response, then reset the ISD.
+    // Both unknown: reset the ISD, find active by 1 V/V7, then main by load.
+    QString assignedActivePort = activePort;
+    if (!activeKnown) {
+        const auto selected = uniquePassing(checkActive, mainPort);
+        assignRole("stimulus_akip", selected, 1);
+        assignedActivePort = selected.port;
+    }
+    if (!mainKnown) {
+        const auto selected = uniquePassing(checkMain, assignedActivePort);
+        assignRole("akip", selected, 0);
+    }
+    return resolved;
+}
+
 struct PowerTelemetry {
     std::array<std::optional<tu::hardware::PowerState>, 2> values;
     std::array<QString, 2> errors;
