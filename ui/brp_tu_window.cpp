@@ -1238,6 +1238,10 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
     const bool activeKnown = !activeRequired || !canonicalComPort(QString::fromStdString(
         activeNode["port"].as<std::string>(""))).isEmpty();
     if (mainKnown && activeKnown) return resolved;
+    // A previous unconfirmed OFF must be resolved before any new role trial.
+    if (!readPendingPowerOffs().empty() || readPendingPowerOff()
+        || QFile::exists(pendingDryOffPath()))
+        throw std::runtime_error("Сначала завершите восстановление OFF после предыдущего воздействия.");
     if (!activeRequired) throw std::runtime_error("Нельзя определить роль основного АКИП без активного источника.");
 
     struct Candidate { QString port; QString serial; };
@@ -1438,6 +1442,9 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         catch (const std::exception& error) { result.errors[0] = QString::fromUtf8(error.what()); }
         QHash<QString, QString> observedPower;
         result.profile = discoverPowerPorts(profile, rs485, &powerDiscoveryDiagnostic, &observedPower);
+        if (unconfirmedDevice && (!result.profile["akip"]["port"].as<std::string>("").size()
+            || !result.profile["stimulus_akip"]["port"].as<std::string>("").size()))
+            throw std::runtime_error("Предыдущий АКИП требует подтверждения OFF до новой идентификации.");
         result.profile = identifyReplacementPower(root, result.profile, host, rs485,
                                                    observedPower, &result.replacementConfirmed);
         const auto power = loadPowerProfile(result.profile, rs485);
