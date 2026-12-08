@@ -984,8 +984,8 @@ void testScenarioAndReport()
     newCheck();
     manual->click();
     mode->setCurrentIndex(1);
-    // Независимый синтетический отрицательный сценарий ручного ввода.
-    yasmCodes->setText(QStringLiteral("3FF 3FF 3FF 3FF"));
+    // Допустимая последовательность, которой нет в потоке имитатора.
+    yasmCodes->setText(QStringLiteral("3FF 3FE 3FF 3FE"));
     back->click();
     check->click();
     start->click();
