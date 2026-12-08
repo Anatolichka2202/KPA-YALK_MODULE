@@ -259,17 +259,22 @@ void writeYafkDiagnosticMetadata(QTextStream& out, const std::vector<RawAnalogSa
                                  miltech::yafk::Profile profile)
 {
     const miltech::yafk::DataProcessor processor(profile);
-    std::size_t matches = 0, ambiguous = 0;
-    for (const auto& sample : samples) {
-        const auto observation = processor.observe(sample.payload);
-        if (observation.matchesInitializationPattern) ++matches;
-        if (observation.quality == miltech::yafk::Quality::Ambiguous) ++ambiguous;
-    }
+    miltech::yafk::DiagnosticComparison comparison;
+    for (const auto& sample : samples)
+        comparison.add(processor.observe(sample.payload), sample.code);
     out << "# yafk_profile=" << QString::fromLatin1(miltech::yafk::profileId(profile))
         << "\n# yafk_observation_schema=" << miltech::yafk::observationSchemaVersion
-        << "\n# yafk_payload_0x2aa_matches=" << static_cast<qulonglong>(matches)
-        << "\n# yafk_ambiguous_samples=" << static_cast<qulonglong>(ambiguous)
-        << "\n# yafk_evaluation_policy=observation_only\n";
+        << "\n# yafk_payload_0x2aa_matches=" << static_cast<qulonglong>(comparison.matches)
+        << "\n# yafk_ambiguous_samples=" << static_cast<qulonglong>(comparison.ambiguous)
+        << "\n# yafk_evaluation_policy=observation_only\n"
+        << "# yafk_comparison_scope=numeric_subset_not_validity_or_verdict\n"
+        << "# yafk_comparison_total=" << static_cast<qulonglong>(comparison.all.count)
+        << "\n# yafk_comparison_outside_pattern=" << static_cast<qulonglong>(comparison.outsidePattern.count) << '\n';
+    if (comparison.outsidePattern.count)
+        out << "# yafk_outside_pattern_min_code=" << comparison.outsidePattern.minimum
+            << "\n# yafk_outside_pattern_max_code=" << comparison.outsidePattern.maximum
+            << "\n# yafk_outside_pattern_mean_code="
+            << QString::number(static_cast<double>(comparison.outsidePattern.sum) / comparison.outsidePattern.count, 'g', 12) << '\n';
 }
 
 QString saveServiceContactDiagnostic(const ServiceContactTrace& trace, const CodeRange& codes,
@@ -3183,6 +3188,12 @@ struct BrpTuWindow::Impl {
                     {"current_limit_a", std::to_string(spec.currentLimitA)},
                     {"verification_scope", "functional"}, {"input_current_verified", "no"},
                     {"stimulus_on_confirmed", "yes"}, {"route_off_confirmed", "yes"}};
+#if BRP_ENABLE_MANUAL_TESTS
+                const auto diagnosticPath = saveAnalogDiagnostic(result.codes, checks.at(activeCheck), activeChannel,
+                    result.before, result.after, result.stimulus, spec.target(expected), result.cleanupConfirmed,
+                    QStringLiteral("discrete_voltage"));
+                if (!diagnosticPath.isEmpty()) value.attributes["diagnostic_csv"] = diagnosticPath.toStdString();
+#endif
                 const auto verdict = !voltageOk ? RunVerdict::Error
                     : !bitOk ? RunVerdict::Fail : RunVerdict::Ok;
                 const auto detail = pointName()
@@ -3228,7 +3239,7 @@ struct BrpTuWindow::Impl {
         const auto runId = QString::fromStdString(run.runId);
         const auto stepId = QString::fromStdString(run.steps.at(currentStage).nodeId);
         const auto diagnosticAddress = QString::fromStdString(address);
-        const auto yafkProfile = diagnosticYafkProfile(discoveredStand);
+        const auto yafkProfile = yafkSessionProcessor.profile();
 #endif
         {
             std::lock_guard<std::mutex> lock(dataMutex);
@@ -3285,6 +3296,11 @@ struct BrpTuWindow::Impl {
 #if BRP_ENABLE_MANUAL_TESTS
             if (!result.dryDiagnosticPath.isEmpty())
                 value.attributes["diagnostic_csv"] = result.dryDiagnosticPath.toStdString();
+            else {
+                const auto diagnosticPath = saveAnalogDiagnostic(result.codes, checks.at(activeCheck), activeChannel,
+                    {}, {}, {}, {}, result.cleanupConfirmed, QStringLiteral("dry_contact"));
+                if (!diagnosticPath.isEmpty()) value.attributes["diagnostic_csv"] = diagnosticPath.toStdString();
+            }
 #endif
             const auto verdict = value.verdict;
             finishPoint(pointName() + QStringLiteral(" %1 отсч., состояния %2–%3, ожидалось %4. ИСД подтвердил OFF после захвата.")
@@ -3979,7 +3995,7 @@ struct BrpTuWindow::Impl {
                     try {
                         paths << saveServiceContactDiagnostic(traces[phase], windows[phase], cleanupConfirmed,
                             failure, diagnosticId, QStringLiteral("relay_%1_phase_%2").arg(route.relay).arg(phase + 1),
-                            address, route.relay, phase == 1 ? 0u : 1u, diagnosticYafkProfile(profile));
+                            address, route.relay, phase == 1 ? 0u : 1u, yafkSessionProcessor.profile());
                     } catch (const std::exception& error) {
                         paths << QStringLiteral("Диагностика не сохранена: %1").arg(QString::fromUtf8(error.what()));
                     }
@@ -4346,6 +4362,9 @@ struct BrpTuWindow::Impl {
             const bool sendCounter = !simulation && (streamMode == 0 || monitorCounter);
             if (stoppingStream) throw std::runtime_error("Орбита завершает предыдущий сеанс. Повторный запуск пока заблокирован.");
             if (probing) throw std::runtime_error("Дождитесь проверки приборов.");
+#if BRP_ENABLE_MANUAL_TESTS
+            auto sessionProfile = miltech::yafk::Profile::Unverified;
+#endif
             double sampleRate = 10'000'000;
             if (yasmMode) {
                 std::vector<unsigned> expected;
@@ -4372,6 +4391,11 @@ struct BrpTuWindow::Impl {
                 if (!source->open()) throw std::runtime_error("Имитатор Орбита не открылся");
             } else {
                 const auto config = loadStand(root);
+#if BRP_ENABLE_MANUAL_TESTS
+                if (!m8Mode)
+                    sessionProfile = diagnosticYafkProfile(interfaceForScenario && discoveredStand.IsMap()
+                        ? discoveredStand : config);
+#endif
                 if (!config["e2010"].IsMap())
                     throw std::runtime_error("Неверная схема профиля E20-10");
                 if (monitor) sampleRate = config["e2010"]["sample_rate_khz"].as<double>() * 1000;
@@ -4387,6 +4411,11 @@ struct BrpTuWindow::Impl {
 
             // Состояние обнуляется до подключения callback. Перед любым следующим
             // запуском shutdown ждёт завершения потока, который изменяет эти поля.
+#if BRP_ENABLE_MANUAL_TESTS
+            yafkSessionProcessor = miltech::yafk::DataProcessor(sessionProfile);
+            appendLog(QStringLiteral("DEV: профиль наблюдения ЯФК %1; исходные слова без изменений.")
+                .arg(QString::fromLatin1(miltech::yafk::profileId(sessionProfile))));
+#endif
             counter = {};
             commonOverviewActive = interfaceForScenario;
             commonLatest.assign(tuAddressChannels.size(), {});
@@ -4558,9 +4587,15 @@ struct BrpTuWindow::Impl {
         return !counterTxWorker || counterTxWorker->isFinished();
     }
 
-    void consume(const std::vector<uint16_t>& words, int group, int cycle, std::optional<uint64_t> origin)
+    void consume(const std::vector<uint16_t>& receivedWords, int group, int cycle, std::optional<uint64_t> origin)
     {
         std::lock_guard<std::mutex> lock(dataMutex);
+#if BRP_ENABLE_MANUAL_TESTS
+        const auto yafkGroup = yafkSessionProcessor.group(receivedWords, group, cycle, origin);
+        const auto& words = yafkGroup.words();
+#else
+        const auto& words = receivedWords;
+#endif
         if (yasm) yasm->consume(words, group, cycle);
         if (observeCounter) {
             const auto count = counter.decodedValues();
@@ -4621,12 +4656,17 @@ struct BrpTuWindow::Impl {
                     point.statistics.reset();
 #if BRP_ENABLE_MANUAL_TESTS
                     point.observationWindowCount = 0;
+                    point.comparison = {};
+                    point.completedComparison = {};
 #endif
                 }
                 for (auto slot = point.layout.firstWord; slot < words.size(); slot += point.layout.stride) {
                     const auto word = words[slot] & 0x7ff;
                     const double stamp = rawTrendGroupStart + groupPeriod * slot / groupWords;
                     point.latest = (word >> point.shift) & 0x3ff;
+#if BRP_ENABLE_MANUAL_TESTS
+                    point.comparison.add(yafkGroup.observeAt(slot), point.latest);
+#endif
                     raw.emplace_back(stamp, point.latest);
                     point.minimum = point.count ? std::min(point.minimum, point.latest) : point.latest;
                     point.maximum = point.count ? std::max(point.maximum, point.latest) : point.latest;
@@ -4639,6 +4679,8 @@ struct BrpTuWindow::Impl {
                 if (++point.groups == 10) {
 #if BRP_ENABLE_MANUAL_TESTS
                     point.observationWindowCount = point.count;
+                    point.completedComparison = point.comparison;
+                    point.comparison = {};
 #endif
                     // Публикуем законченные окна по десять групп.
                     if (point.count)
@@ -4970,6 +5012,11 @@ struct BrpTuWindow::Impl {
                         observation += QStringLiteral(" · n=%1 · сред. %2 · мин. %3 · макс. %4")
                             .arg(average->observationWindowCount).arg(statistics->mean, 0, 'f', 1)
                             .arg(statistics->minimum).arg(statistics->maximum);
+                        const auto& comparison = average->completedComparison;
+                        observation += QStringLiteral(" · 0x2AA: %1/%2 · вне совпадений: %3")
+                            .arg(static_cast<qulonglong>(comparison.matches))
+                            .arg(static_cast<qulonglong>(comparison.all.count))
+                            .arg(static_cast<qulonglong>(comparison.outsidePattern.count));
                     }
                     observations.append(QStringLiteral("%1 = %2").arg(label, observation));
                 }
@@ -5041,7 +5088,8 @@ struct BrpTuWindow::Impl {
                 + syncStatus + counterStatus + QLatin1Char('\n') + values.join(QLatin1Char('\n'));
 #if BRP_ENABLE_MANUAL_TESTS
             if (experimentText) {
-                QString text = QStringLiteral("Числовые наблюдения · без вердиктов · только каналы текущего профиля");
+                QString text = QStringLiteral("DEV ЯФК · %1 · числовые наблюдения без вердиктов")
+                    .arg(QString::fromLatin1(miltech::yafk::profileId(yafkSessionProcessor.profile())));
                 if (!passiveObservation)
                     text = QStringLiteral("Эксперимент доступен только при пассивном наблюдении M16.");
                 else {
@@ -5334,6 +5382,10 @@ struct BrpTuWindow::Impl {
         const auto& check = checks.at(activeCheck);
         codes = {};
         codes.collectRaw = forceRaw || check.scale.has_value();
+#if BRP_ENABLE_MANUAL_TESTS
+        // Preserve discrete observations too, without changing capture length.
+        if (check.bits == 1) codes.collectRaw = true;
+#endif
         captureGroupTarget = groupsPerSecond;
         if (check.scale && !forceRaw) {
             // ПОС и ББ дают разное число отсчётов на группу. Для сравнения с В7
@@ -5473,15 +5525,7 @@ struct BrpTuWindow::Impl {
                     << "\n# p95=" << stats->p95 << "\n# p99=" << stats->p99
                     << "\n# stddev_codes=" << stats->standardDeviation;
             out << '\n';
-            // Use the run snapshot when available; manual diagnostics load the current profile.
-            auto yafkProfile = miltech::yafk::Profile::Unverified;
-            if (!simulation) {
-                try {
-                    yafkProfile = diagnosticYafkProfile(currentStage >= 3 && discoveredStand.IsMap()
-                        ? discoveredStand : loadStand(root));
-                } catch (...) { /* Raw diagnostics are still available. */ }
-            }
-            writeYafkDiagnosticMetadata(out, sample.raw, yafkProfile);
+            writeYafkDiagnosticMetadata(out, sample.raw, yafkSessionProcessor.profile());
             out << "index,group,cycle,word_index,group_elapsed_ns,payload,code,"
                    "voltage_v,window_index,window_average_v,raw_error_v,window_error_v,raw_out_of_tolerance\n";
             std::size_t index = 0;
@@ -5915,6 +5959,7 @@ struct BrpTuWindow::Impl {
     std::string frameChecksDigest, addressGroupDigest, discoveredStandDigest;
 #if BRP_ENABLE_MANUAL_TESTS
     MetadataService metadata;
+    miltech::yafk::DataProcessor yafkSessionProcessor{miltech::yafk::Profile::Unverified};
 #endif
     QHash<QString, QString> monitorNames, activeMonitorNames;
     AddressSetModel profiles;
@@ -5939,6 +5984,7 @@ struct BrpTuWindow::Impl {
         std::chrono::steady_clock::time_point latestAt{};
 #if BRP_ENABLE_MANUAL_TESTS
         unsigned observationWindowCount = 0;
+        miltech::yafk::DiagnosticComparison comparison, completedComparison;
 #endif
     };
     QComboBox* adcChannel = nullptr;

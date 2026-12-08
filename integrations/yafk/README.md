@@ -19,6 +19,15 @@ observation counts in comment metadata; existing row layout and raw values are
 unchanged. No acceptance criterion, freshness boundary, sample count or
 measurement statistic is modified. Simulation uses unverified.
 
-Further integration into a full versioned group-processing pipeline and
-a separately agreed treatment of missing or ambiguous observations are tracked
-in #99. No automatic exclusion is implemented.
+In DEV builds the M16 callback passes through a non-owning group view.
+The interpretation profile is frozen at stream startup, and simulation uses
+unverified. Raw words, group/cycle and source origin remain unchanged.
+The passive analog observation panel and CSV metadata expose a numeric
+sensitivity comparison (all observations vs. the subset outside the pattern).
+This subset is not a validity classification or acceptance result. Empty
+subsets have no min/max/mean. Discrete voltage and dry-contact points also
+retain raw diagnostic samples, without changing capture length or verdicts.
+
+Formal treatment of missing/ambiguous observations and confirmation of the
+installed firmware are still tracked in #99. No automatic exclusion is used
+for measurements or acceptance.

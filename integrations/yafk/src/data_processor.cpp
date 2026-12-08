@@ -32,4 +32,28 @@ WordObservation DataProcessor::observe(std::uint16_t word) const noexcept
     return {word, payload, match, quality};
 }
 
+WordObservation GroupView::observeAt(std::size_t index) const
+{
+    return DataProcessor(profile_).observe(words_.at(index));
+}
+
+void NumericSummary::add(unsigned value) noexcept
+{
+    if (!count) minimum = maximum = value;
+    else {
+        if (value < minimum) minimum = value;
+        if (value > maximum) maximum = value;
+    }
+    ++count;
+    sum += value;
+}
+
+void DiagnosticComparison::add(const WordObservation& observation, unsigned code) noexcept
+{
+    all.add(code);
+    if (observation.matchesInitializationPattern) ++matches;
+    else outsidePattern.add(code);
+    if (observation.quality == Quality::Ambiguous) ++ambiguous;
+}
+
 } // namespace miltech::yafk

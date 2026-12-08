@@ -27,5 +27,20 @@ int main()
             return 2;
         }
     }
+    const std::vector<std::uint16_t> words{0x82aa, 0x0000, 0x02aa, 0x03fe};
+    const auto view = candidate.group(words, 17, 3, 123456);
+    if (&view.words() != &words || view.group() != 17 || view.cycle() != 3 ||
+        view.origin() != 123456 || view.profile() != candidate.profile()) return 3;
+    DiagnosticComparison stats;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        const auto obs = view.observeAt(i);
+        stats.add(obs, obs.payload >> 1);
+    }
+    if (stats.all.count != 4 || stats.all.sum != 1193 || stats.matches != 2 ||
+        stats.ambiguous != 2 || stats.outsidePattern.count != 2 ||
+        stats.outsidePattern.minimum != 0 || stats.outsidePattern.maximum != 511) return 4;
+    DiagnosticComparison onlyPattern;
+    onlyPattern.add(candidate.observe(0x2aa), 341);
+    if (onlyPattern.outsidePattern.count != 0 || onlyPattern.all.count != 1) return 5;
     return 0;
 }
