@@ -24,9 +24,9 @@ namespace {
 QString appStyle()
 {
     return QStringLiteral(R"QSS(
-QWidget#operatorTestPage { background:#08131d; color:#eaf4fb; font-family:"Segoe UI"; font-size:13px; }
+QWidget#operatorTestPage { background:#172129; color:#eaf4fb; font-family:"Segoe UI"; font-size:13px; }
 QWidget { color:#eaf4fb; }
-QFrame[panel="true"] { background:#102333; border:1px solid #264257; border-radius:8px; }
+QFrame[panel="true"] { background:#1d2a33; border:1px solid #384852; border-radius:8px; }
 QFrame[flatPanel="true"] { background:#0e1e2c; border:0; border-right:1px solid #1a3346; }
 QFrame[tuStageHeader="true"] { background:#0a1721; border:0; border-bottom:1px solid #1a3346; border-radius:0; }
 QFrame[tuRow="true"] { background:#0a1722; border:1px solid #1a3346; border-radius:6px; }
@@ -44,7 +44,7 @@ QPushButton:disabled { color:#61788a; background:#0e1e2c; border-color:#1a3346; 
 QLineEdit,QComboBox { background:#0e1e2c; border:1px solid #264257; border-radius:6px; padding:8px; min-height:20px; }
 QTableWidget { background:#0e1e2c; alternate-background-color:#102333; border:1px solid #264257; gridline-color:#1a3346; selection-background-color:#123b58; selection-color:#eaf4fb; }
 QHeaderView::section { background:#102333; color:#8ea6b7; border:0; border-bottom:1px solid #264257; padding:8px; font-weight:700; }
-QStackedWidget { background:#08131d; }
+QStackedWidget { background:#172129; }
 )QSS");
 }
 
@@ -309,7 +309,6 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         stagePageLayout->addWidget(previousVoltage);
         plot = new HistoryPlot(stagePage);
         plot->setObjectName(QStringLiteral("tuStageHistory"));
-        stagePageLayout->addWidget(plot, 1);
         telemetryPanel = new QWidget(stagePage);
         telemetryPanel->setObjectName(QStringLiteral("brpTelemetryPanel"));
         auto* telemetryLayout = new QVBoxLayout(telemetryPanel);
@@ -319,15 +318,29 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         commonOverview->setObjectName(QStringLiteral("brpCommonOverview"));
         commonOverview->setTextFormat(Qt::RichText);
         commonOverview->setWordWrap(true);
-        commonOverview->setStyleSheet(QStringLiteral("QLabel#brpCommonOverview { background:#102333; border:1px solid #264257; border-radius:6px; padding:8px; font-size:12px; }"));
+        commonOverview->setStyleSheet(QStringLiteral("QLabel#brpCommonOverview { background:#1d2a33; border:1px solid #384852; border-radius:6px; padding:4px; font-size:11px; }"));
         telemetryLayout->addWidget(commonOverview);
+        telemetryHistogram = new HistoryPlot(telemetryPanel);
+        telemetryHistogram->setObjectName(QStringLiteral("brpTelemetryHistogram"));
+        telemetryHistogram->setOperatorStyle(true);
+        telemetryHistogram->configure(QStringLiteral("Телеметрия Орбиты · максимум за группу"), QStringLiteral("код"), {});
+        telemetryHistogram->setMinimumHeight(145);
+        telemetryHistogram->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        telemetryLayout->addWidget(telemetryHistogram, 1);
+        analogGrid = new QGridLayout;
+        analogGrid->setContentsMargins(0, 0, 0, 0);
+        analogGrid->setHorizontalSpacing(2);
+        analogGrid->setVerticalSpacing(2);
+        telemetryLayout->addLayout(analogGrid);
         telemetryGrid = new QGridLayout;
         telemetryGrid->setContentsMargins(0, 0, 0, 0);
         telemetryGrid->setHorizontalSpacing(8);
         telemetryGrid->setVerticalSpacing(3);
         telemetryLayout->addLayout(telemetryGrid);
         telemetryPanel->hide();
-        stagePageLayout->addWidget(telemetryPanel);
+        stagePageLayout->insertWidget(1, telemetryPanel, 1);
+        stagePageLayout->addWidget(plot, 1);
+        plot->setOperatorStyle(true);
 
         auto* powerPlots = new QHBoxLayout;
         powerVoltage = new HistoryPlot(stagePage);
@@ -470,6 +483,8 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
     QLabel* commonOverview = nullptr;
     QWidget* telemetryPanel = nullptr;
     QGridLayout* telemetryGrid = nullptr;
+    QGridLayout* analogGrid = nullptr;
+    HistoryPlot* telemetryHistogram = nullptr;
     QVector<TelemetryChannelDefinition> telemetryProfile;
     QVector<QLabel*> telemetryLabels;
     QString voltagePlotTitle, displayedVoltageTitle;
@@ -665,6 +680,7 @@ void TestPage::setTelemetryProfile(const QVector<TelemetryChannelDefinition>& ch
     for (auto* label : std::as_const(impl_->telemetryLabels)) delete label;
     impl_->telemetryLabels.clear();
     impl_->telemetryProfile = channels;
+    int analog = 0, discrete = 0;
     for (int i = 0; i < channels.size(); ++i) {
         const auto& channel = channels.at(i);
         auto* label = new QLabel(impl_->telemetryPanel);
@@ -673,7 +689,15 @@ void TestPage::setTelemetryProfile(const QVector<TelemetryChannelDefinition>& ch
         label->setToolTip(channel.address);
         label->setProperty("telemetryAddress", channel.address);
         label->setProperty("telemetryDiscrete", channel.discrete);
-        impl_->telemetryGrid->addWidget(label, i / 3, i % 3);
+        label->setAlignment(Qt::AlignCenter);
+        label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        if (channel.discrete) {
+            impl_->telemetryGrid->addWidget(label, discrete / 4, discrete % 4);
+            ++discrete;
+        } else {
+            impl_->analogGrid->addWidget(label, analog / 5, analog % 5);
+            ++analog;
+        }
         impl_->telemetryLabels.append(label);
     }
     clearTelemetrySnapshot();
@@ -683,6 +707,7 @@ void TestPage::setTelemetrySnapshot(const QString& summary, const QVector<Teleme
 {
     if (impl_->commonOverview->text() != summary) impl_->commonOverview->setText(summary);
     const bool matching = readings.size() == impl_->telemetryProfile.size();
+    QVector<HistoryPlot::BarValue> bars;
     for (int i = 0; i < impl_->telemetryProfile.size(); ++i) {
         const auto& channel = impl_->telemetryProfile.at(i);
         const auto reading = matching ? readings.at(i) : TelemetryChannelReading{};
@@ -698,7 +723,21 @@ void TestPage::setTelemetrySnapshot(const QString& summary, const QVector<Teleme
         label->setProperty("telemetryAvailable", available);
         label->setProperty("telemetryMinimum", available ? QVariant(*reading.minimum) : QVariant());
         label->setProperty("telemetryMaximum", available ? QVariant(*reading.maximum) : QVariant());
+        if (!channel.discrete) {
+            bars.append({channel.name, available ? double(*reading.maximum) : 0.0,
+                         available, false, channel.address, {}});
+            label->setStyleSheet(QStringLiteral("font-size:10px;color:#92a5b0;"));
+        } else {
+            // Mixed state is shown explicitly; never infer a stable bit from a range.
+            const auto background = !available ? "#26353e" : *reading.minimum != *reading.maximum
+                ? "#51483b" : *reading.maximum == 1 ? "#36564b" : "#2d3b44";
+            const auto style = QStringLiteral("background:%1;color:#d4dfdf;border-radius:4px;padding:3px;font-size:11px;")
+                .arg(QString::fromLatin1(background));
+            if (label->styleSheet() != style) label->setStyleSheet(style);
+        }
     }
+    impl_->telemetryHistogram->setVisible(!bars.isEmpty());
+    impl_->telemetryHistogram->setBars(std::move(bars));
 }
 
 void TestPage::clearTelemetrySnapshot()

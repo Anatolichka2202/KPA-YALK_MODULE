@@ -133,6 +133,15 @@ public:
         update();
     }
 
+    void setOperatorStyle(bool enabled)
+    {
+        operatorStyle_ = enabled;
+        if (enabled) verticalZoom_ = 1.0;
+        update();
+    }
+
+    const QVector<BarValue>& bars() const noexcept { return bars_; }
+
     void setOverlayOpacity(double opacity)
     {
         overlayOpacity_ = opacity;
@@ -173,6 +182,7 @@ protected:
             event->ignore();
             return;
         }
+        if (operatorStyle_) { event->ignore(); return; }
         const int delta = event->angleDelta().y();
         if (timeZoom_) {
             timeZoom_(delta > 0 ? -1 : 1);
@@ -204,18 +214,18 @@ protected:
     {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        p.fillRect(rect(), palette::panel3);
+        p.fillRect(rect(), operatorStyle_ ? QColor("#1d2a33") : palette::panel3);
 
         p.setPen(palette::text);
         p.setFont(QFont(QStringLiteral("Segoe UI"), 9, QFont::DemiBold));
         p.drawText(QRectF(12, 6, width() - 24, 20), Qt::AlignLeft | Qt::AlignVCenter, title_);
 
         const auto area = voltage_ ? plotArea().adjusted(0, 0, 0, -18) : plotArea();
-        p.setPen(QPen(palette::line, 1));
+        p.setPen(QPen(operatorStyle_ ? QColor("#384852") : palette::line, 1));
         p.drawRect(area);
         for (int tick = 1; tick < 4; ++tick) {
             const double y = area.top() + tick * area.height() / 4.0;
-            p.setPen(QPen(palette::lineSoft, 1, Qt::DashLine));
+            p.setPen(QPen(operatorStyle_ ? QColor("#384852") : palette::lineSoft, 1, Qt::DashLine));
             p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y));
         }
         if (voltage_ && !voltage_->raw.isEmpty()) {
@@ -334,7 +344,7 @@ protected:
                 for (const auto& bar : bars_)
                     if (bar.valid && std::isfinite(bar.value))
                         value = std::max(value, bar.value);
-                return std::max(1023.0, value) / verticalZoom_;
+                return operatorStyle_ ? 1023.0 : std::max(1023.0, value) / verticalZoom_;
             }();
             const QRectF plot(area.left(), area.top() + 4, area.width(),
                               std::max(20.0, area.height() - 29));
@@ -342,7 +352,7 @@ protected:
             for (int tick = 0; tick <= 4; ++tick) {
                 const double value = maximum * tick / 4.0;
                 const double y = plot.bottom() - plot.height() * tick / 4.0;
-                p.setPen(palette::lineSoft);
+                p.setPen(operatorStyle_ ? QColor("#384852") : palette::lineSoft);
                 p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
                 p.setPen(palette::muted);
                 p.drawText(QRectF(0, y - 8, 46, 16), Qt::AlignRight | Qt::AlignVCenter,
@@ -353,7 +363,7 @@ protected:
                 const auto& bar = bars_[i];
                 const bool valid = bar.valid && std::isfinite(bar.value);
                 const QColor color = valid
-                    ? (bar.stale ? palette::dim : QColor::fromHsv((205 + 53 * (i % 6)) % 360, 145, 247))
+                    ? (bar.stale ? palette::dim : operatorStyle_ ? QColor("#789bad") : QColor::fromHsv((205 + 53 * (i % 6)) % 360, 145, 247))
                     : palette::dim;
                 const double width = std::max(2.0, std::min(slot * .64, 100.0));
                 const double centre = plot.left() + (i + .5) * slot;
@@ -361,7 +371,17 @@ protected:
                     return plot.bottom() - std::clamp(value / maximum, 0.0, 1.0) * plot.height();
                 };
                 const double top = valid ? yFor(bar.value) : plot.bottom();
-                p.fillRect(QRectF(centre - width * .22, top, width * .44, plot.bottom() - top), color);
+                if (operatorStyle_) {
+                    p.fillRect(QRectF(centre - width * .5, plot.top(), width, plot.height()), QColor("#26353e"));
+                    if (valid) {
+                        p.fillRect(QRectF(centre - width * .5, top, width, plot.bottom() - top), color);
+                        // An actual zero is visually distinct from missing data.
+                        p.setPen(QPen(color, 2));
+                        p.drawLine(QPointF(centre - width * .5, top), QPointF(centre + width * .5, top));
+                    }
+                } else {
+                    p.fillRect(QRectF(centre - width * .22, top, width * .44, plot.bottom() - top), color);
+                }
                 if (bar.statistics && overlayOpacity_ > 0.0) {
                     const auto& stats = *bar.statistics;
                     p.save();
@@ -384,7 +404,7 @@ protected:
                     p.restore();
                 }
                 p.setPen(valid ? palette::text : palette::dim);
-                const QRectF valueRect(plot.left() + i * slot, top - 21,
+                const QRectF valueRect(plot.left() + i * slot, operatorStyle_ ? std::max(area.top() - 3, top - 21) : top - 21,
                                        slot, 18);
                 p.drawText(valueRect, Qt::AlignCenter,
                            valid ? QString::number(bar.value, 'f', 0) : QStringLiteral("—"));
@@ -455,8 +475,8 @@ protected:
             p.drawPath(path);
             p.restore();
         };
-        drawSeries(first_, palette::blue2);
-        drawSeries(second_, palette::cyan);
+        drawSeries(first_, operatorStyle_ ? QColor("#a0c9bb") : palette::blue2);
+        drawSeries(second_, operatorStyle_ ? QColor("#d2b595") : palette::cyan);
         int legendRight = width() - 12;
         p.setFont(QFont(QStringLiteral("Segoe UI"), 8));
         for (int i = 0; i < named_.size(); ++i) {
@@ -511,9 +531,12 @@ private:
             horizontal(lower, QColor(QStringLiteral("#ff9d42")), Qt::DashLine);
             horizontal(upper, QColor(QStringLiteral("#ff9d42")), Qt::DashLine);
         }
-        horizontal(series.before, palette::amber, Qt::DashLine);
-        horizontal(series.after, palette::amber, Qt::DotLine);
-        painter.setPen(QPen(palette::blue2, 1));
+        const auto rawColor = operatorStyle_ ? QColor("#789bad") : palette::blue2;
+        const auto averageColor = operatorStyle_ ? QColor("#a0c9bb") : palette::cyan;
+        const auto referenceColor = operatorStyle_ ? QColor("#d2b595") : palette::amber;
+        horizontal(series.before, referenceColor, Qt::DashLine);
+        horizontal(series.after, referenceColor, Qt::DotLine);
+        painter.setPen(QPen(rawColor, 1));
         QPainterPath raw;
         raw.moveTo(x(0), y(series.raw.front()));
         for (qsizetype i = 1; i < series.raw.size(); ++i) raw.lineTo(x(i), y(series.raw[i]));
@@ -527,7 +550,7 @@ private:
                 mean.lineTo(left, y(series.averages[index]));
                 mean.lineTo(left + windowWidth, y(series.averages[index]));
             }
-            painter.setPen(QPen(palette::cyan, 2));
+            painter.setPen(QPen(averageColor, 2));
             painter.drawPath(mean);
         }
         if (series.tolerance) {
@@ -540,7 +563,7 @@ private:
         painter.restore();
         painter.setPen(palette::muted);
         painter.drawText(QRectF(area.left(), area.bottom(), area.width(), 16),
-            Qt::AlignHCenter | Qt::AlignTop, QStringLiteral("Отсчёты 1–%1 · В").arg(series.raw.size()));
+            Qt::AlignHCenter | Qt::AlignTop, QStringLiteral("Принятые отсчёты 1–%1 · В").arg(series.raw.size()));
         double left = area.left();
         const auto legend = [&](const QString& label, const QColor& color) {
             const int textWidth = painter.fontMetrics().horizontalAdvance(label);
@@ -548,15 +571,16 @@ private:
             painter.drawText(QRectF(left, area.bottom() + 16, textWidth + 1, 16), Qt::AlignVCenter, label);
             left += textWidth + 13;
         };
-        legend(QStringLiteral("Исходные"), palette::blue2);
-        legend(QStringLiteral("Среднее ×16"), palette::cyan);
-        legend(QStringLiteral("В7 до/после"), palette::amber);
+        legend(QStringLiteral("Исходные"), rawColor);
+        legend(QStringLiteral("Среднее ×16"), averageColor);
+        legend(QStringLiteral("В7 до/после"), referenceColor);
         if (series.tolerance) {
             legend(QStringLiteral("Допуск"), palette::muted);
             legend(QStringLiteral("Вне допуска"), palette::red);
         }
     }
 
+    bool operatorStyle_ = false;
     double overlayOpacity_ = .45;
     double verticalZoom_ = 1.0;
     std::function<void(int)> timeZoom_;

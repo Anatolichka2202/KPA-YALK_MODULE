@@ -53,7 +53,17 @@ jobs:
         run: cmake --build build --parallel 2
 
       - name: Test all registered BRP tests
+        env:
+          BRP_HMI_SCREENSHOT_DIR: ${{ github.workspace }}/build/hmi-screenshots
         run: ctest --test-dir build --output-on-failure --timeout 120
+
+      - name: Upload HMI screenshots from simulator
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: brp-hmi-simulation-${{ matrix.manual }}
+          path: build/hmi-screenshots/
+          if-no-files-found: ignore
 
       - name: Upload CTest logs on failure
         if: failure()

@@ -1,6 +1,7 @@
 #include "brp_tu_window.h"
 #include "coverage_presentation.h"
 #include "ui/test_page.h"
+#include "ui/history_plot.h"
 #include "ui/address_set_model.h"
 #include "hardware/isd_router.h"
 #include "hardware/akip1160.h"
@@ -93,6 +94,13 @@ void testTelemetryProfilePresentation()
     BrpTuWindow physical(false); // No equipment interaction is started.
     const auto labels = physical.findChildren<QLabel*>(QStringLiteral("brpTelemetryChannel"));
     require(static_cast<std::size_t>(labels.size()) == specs.size(), "profile widget count mismatch");
+    const auto* chart = static_cast<brp::ui::HistoryPlot*>(physical.findChild<QWidget*>("brpTelemetryHistogram"));
+    require(chart != nullptr, "operator histogram missing");
+    const auto analogCount = std::count_if(labels.cbegin(), labels.cend(), [](const QLabel* label) {
+        return !label->property("telemetryDiscrete").toBool();
+    });
+    require(chart->bars().size() == analogCount, "analog histogram differs from validated profile");
+    for (const auto& bar : chart->bars()) require(!bar.valid, "histogram fabricated a physical reading");
     std::set<std::string> seen;
     for (const auto* label : labels) {
         const auto address = label->property("telemetryAddress").toString().toStdString();
@@ -115,6 +123,9 @@ void testTelemetryProfilePresentation()
     page.show();
     page.setStage(0, QStringLiteral("First"), QStringLiteral("Graph"));
     const auto cells = page.findChildren<QLabel*>(QStringLiteral("brpTelemetryChannel"));
+    auto* histogram = static_cast<brp::ui::HistoryPlot*>(page.findChild<QWidget*>("brpTelemetryHistogram"));
+    require(histogram && histogram->isVisible() && histogram->bars().size() == 1
+        && !histogram->bars().front().valid, "operator histogram omitted missing analog channel");
     require(cells.size() == 2 && cells[0]->isVisible() && cells[1]->isVisible(),
             "profile widgets not visible in active stage");
     QVector<TelemetryChannelReading> values(2);
@@ -126,10 +137,14 @@ void testTelemetryProfilePresentation()
         && !cells[1]->property("telemetryAvailable").toBool()
         && cells[1]->text() == QStringLiteral("B · —"),
         "real zero and unavailable readings were conflated");
+    require(histogram->bars().front().valid && histogram->bars().front().value == 0,
+            "histogram lost a real zero");
     page.setStage(1, QStringLiteral("Second"), QStringLiteral("Graph"), QStringLiteral("В"));
     require(cells[0]->isVisible() && cells[1]->isVisible()
         && cells[0]->text() == QStringLiteral("A · 0"), "telemetry disappeared on stage change");
     page.clearTelemetrySnapshot();
+    require(histogram->bars().size() == 1 && !histogram->bars().front().valid,
+            "histogram retained a stale value");
     for (const auto* cell : cells)
         require(!cell->property("telemetryAvailable").toBool()
             && !cell->property("telemetryMinimum").isValid()
@@ -138,6 +153,16 @@ void testTelemetryProfilePresentation()
     page.setTelemetrySnapshot(QStringLiteral("malformed fixture"), values.mid(0, 1));
     require(!cells[0]->property("telemetryAvailable").toBool()
         && !cells[1]->property("telemetryAvailable").toBool(), "partial snapshot assigned a mismatched reading");
+}
+
+void saveHmiScreenshot(QWidget& window, const QString& name)
+{
+    const auto directory = qEnvironmentVariable("BRP_HMI_SCREENSHOT_DIR");
+    if (directory.isEmpty()) return;
+    require(QDir().mkpath(directory), "cannot create HMI screenshot directory");
+    QCoreApplication::processEvents();
+    require(window.grab().save(QDir(directory).filePath(name + QStringLiteral(".png"))),
+            "cannot save HMI screenshot");
 }
 
 bool telemetryVisibleAndLive(QWidget& window)
@@ -901,9 +926,11 @@ void testScenarioAndReport()
     start->click();
     require(stop->isVisible() && graph->isVisible() && !manual->isVisible() && !measure->isVisible(),
         "runtime did not show the interface graph and lock unattended measurements");
+    saveHmiScreenshot(window, QStringLiteral("01_common_simulation"));
     require(waitUntil([&] { return measure->isVisible(); }), "scenario did not reach operator confirmation");
     require(waitUntil([&] { return telemetryVisibleAndLive(window); }),
             "live telemetry profile disappeared after interface stages");
+    saveHmiScreenshot(window, QStringLiteral("02_analog_wait_simulation"));
     const auto liveText = readText(readLatestTranscript());
     require(liveText.contains(QStringLiteral("ВЫПОЛНЯЕТСЯ"))
         && liveText.contains(QStringLiteral("M16"))
@@ -933,6 +960,7 @@ void testScenarioAndReport()
     require(!measure->isVisible() && skip->isEnabled(),
             "measurement must not be restarted while Ctrl+Shift+Q remains available");
     require(waitUntil([&] { return measure->isVisible(); }), "scenario did not advance after first V7 comparison");
+    saveHmiScreenshot(window, QStringLiteral("03_analog_result_simulation"));
     const auto firstVoltageTxt = readText(readLatestTranscript());
     const auto firstVoltageJson = readText(listTuCheckpoints().first().absoluteFilePath());
     require(firstVoltageTxt.contains(QStringLiteral("В7 до/после"))
@@ -1099,12 +1127,15 @@ void testOperatorBuild()
     simulation.findChild<QLineEdit*>("tuManualSerial")->setText(QStringLiteral("BRP-02"));
     action(simulation, "tuStandAction")->click();
     action(simulation, "tuStartAction")->click();
+    saveHmiScreenshot(simulation, QStringLiteral("01_common_simulation"));
     auto* measure = action(simulation, "brpPointAction");
     require(waitUntil([&] { return measure->isVisible(); }), "RS-485 scenario did not reach the first point");
     require(waitUntil([&] { return telemetryVisibleAndLive(simulation); }),
             "operator build lost the live telemetry profile at measurement stage");
+    saveHmiScreenshot(simulation, QStringLiteral("02_analog_wait_simulation"));
     measure->click();
     require(waitUntil([&] { return measure->isVisible(); }), "RS-485 scenario did not advance after V7");
+    saveHmiScreenshot(simulation, QStringLiteral("03_analog_result_simulation"));
     action(simulation, "tuStopAction")->click();
     require(waitUntil([&] {
         return simulation.findChild<QPushButton*>("brpCompletionBack")->isVisible();
