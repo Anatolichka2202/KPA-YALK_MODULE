@@ -1,6 +1,7 @@
 #include "brp_tu_window.h"
 #include "coverage_presentation.h"
 #include "ui/test_page.h"
+#include "ui/tu_flow_widget.h"
 #include "ui/history_plot.h"
 #include "ui/address_set_model.h"
 #include "hardware/isd_router.h"
@@ -275,6 +276,12 @@ void testStageSections()
     const auto* eptm = page.findChild<QWidget*>("tuRequirement_eptm");
     const auto* pos = page.findChild<QWidget*>("tuRequirement_pos1");
     const auto* yasm = page.findChild<QWidget*>("tuRequirement_yasm");
+    const auto* description = page.findChild<QLabel*>("tuRequirementDescription_bb_su");
+    require(description && description->text() == QStringLiteral("ББ СУ"),
+        "requirement description missing");
+    page.setStage(1, QStringLiteral("ББ СУ"), QStringLiteral("M16"));
+    require(page.findChild<QLabel*>("brpCurrentRequirement")->text().contains(QStringLiteral("3.2.1.7.3")),
+        "active requirement not displayed");
     require(bbSu && eptm && pos && yasm && bbSu->parentWidget() == pos->parentWidget()
         && bbSu->parentWidget() != eptm->parentWidget() && eptm->parentWidget() != yasm->parentWidget(),
         "steps from different cells were merged or YAGR-3 was split");
@@ -1163,6 +1170,8 @@ void testOperatorBuild()
     require(rs485Port && rs485Port->isVisible(), "RS-485 port is missing");
     require(!stand.findChild<QComboBox*>("brpTestScope") && !stand.findChild<QComboBox*>("brpVoltageMethod"),
             "engineering scope or evaluation method leaked into production");
+    require(!stand.findChild<QWidget*>("tuReportPage") && !stand.findChild<QTableWidget*>("tuReportTable"),
+            "separate reporting tool leaked into operator build");
     rs485Port->setCurrentIndex(-1);
     for (const auto* name : {"brpManualOpen", "brpHistoryOpen", "brpYagrWiring", "brpIssueBbPrRuntime",
                              "brpLaunchPurumk", "brpOpenYasmFixture"})
@@ -1183,6 +1192,10 @@ void testOperatorBuild()
     require(waitUntil([&] { return measure->isVisible(); }), "RS-485 scenario did not reach the first point");
     require(waitUntil([&] { return telemetryVisibleAndLive(simulation); }),
             "operator build lost the live telemetry profile at measurement stage");
+    require(!simulation.findChild<QPlainTextEdit*>("runJournal")->isVisible(),
+            "engineering journal obscured the operator work area");
+    require(!simulation.findChild<QLabel*>("brpCurrentRequirement")->text().isEmpty(),
+            "active requirement missing");
     saveHmiScreenshot(simulation, QStringLiteral("02_analog_wait_simulation"));
     measure->click();
     require(waitUntil([&] { return measure->isVisible(); }), "RS-485 scenario did not advance after V7");
@@ -1207,6 +1220,32 @@ void testOperatorBuild()
         && output.entryList({QStringLiteral("TU_*.html"), QStringLiteral("TU_*.csv")}, QDir::Files).isEmpty()
         && !output.exists(QStringLiteral("runs")) && !output.exists(QStringLiteral("diagnostics")),
         "operator output did not separate TXT and JSON or created additional exports");
+
+    // Test successful completion presentation using a synthetic result fixture,
+    // not a physical run or a change to the scenario verdict.
+    TuFlowWidget completion;
+    completion.show();
+    tu::ScenarioRunResult fixture;
+    fixture.runId = "operator-completion-fixture";
+    fixture.objectSerial = "TEST";
+    fixture.scenarioId = "brp.m16.sim";
+    fixture.verdict = tu::RunVerdict::Ok;
+    fixture.startedAt = std::chrono::system_clock::now();
+    fixture.finishedAt = fixture.startedAt;
+    completion.completeRun(fixture);
+    auto* entry = completion.findChild<QLineEdit*>("tuCompletionOperator");
+    auto* confirmOperator = completion.findChild<QPushButton*>("brpConfirmOperator");
+    require(entry && confirmOperator && entry->isVisible() && !confirmOperator->isEnabled(),
+        "operator identity confirmation missing");
+    entry->setText(QStringLiteral("Тестовый оператор"));
+    confirmOperator->click();
+    require(completion.findChild<QPushButton*>("brpCompletionBack")->isVisible()
+        && !entry->isVisible() && !completion.findChild<QWidget*>("tuReportPage")
+        && completion.findChild<QLabel*>("brpCompletionCause")->text().contains(QStringLiteral("Итоговый протокол сохранён")),
+        "successful operator completion did not stay on the same page");
+    require(readText(output.filePath(QStringLiteral("TU_operator-completion-fixture.txt"))).contains(QStringLiteral("Тестовый оператор")),
+        "operator attribution was not saved");
+    saveHmiScreenshot(completion, QStringLiteral("04_completion_simulation"));
     if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
     else qputenv("TU_REPORT_DIR", previous);
 }

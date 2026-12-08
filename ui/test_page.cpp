@@ -147,6 +147,8 @@ struct TestPage::Impl {
         runtimeBack = new QPushButton(QStringLiteral("← Сессия"), header);
         runTitle = heading(QStringLiteral("БРП"), 14, header);
         runSubtitle = muted(QStringLiteral("Проверка по ТУ"), header);
+        runSubtitle->setWordWrap(false);
+        runSubtitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         stopButton = new QPushButton(QStringLiteral("Остановить"), header);
         stopButton->setObjectName(QStringLiteral("danger"));
         stopButton->setProperty("tuStopAction", true);
@@ -168,8 +170,7 @@ struct TestPage::Impl {
         skipButton->hide();
         headerLayout->addWidget(runtimeBack);
         headerLayout->addWidget(runTitle);
-        headerLayout->addWidget(runSubtitle);
-        headerLayout->addStretch();
+        headerLayout->addWidget(runSubtitle, 1);
         if (bbPrSignal) headerLayout->addWidget(bbPrSignal);
         headerLayout->addWidget(skipHotspot);
         headerLayout->addWidget(skipButton);
@@ -184,9 +185,11 @@ struct TestPage::Impl {
         auto* contextColumn = new QVBoxLayout;
         contextColumn->setSpacing(2);
         contextCaption = caption(QStringLiteral("ТЕКУЩИЙ ЭТАП"), runtimeContextStrip);
+        contextCaption->setObjectName(QStringLiteral("brpCurrentRequirement"));
         contextColumn->addWidget(contextCaption);
         context = new QLabel(QStringLiteral("Ожидание запуска"), runtimeContextStrip);
         context->setObjectName(QStringLiteral("frozenProcedureContext"));
+        context->setWordWrap(true);
         QFont contextFont = context->font();
         contextFont.setPointSize(13);
         contextFont.setBold(true);
@@ -404,7 +407,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         stageStack->addWidget(stagePage);
     }
 
-    void addTuRequirement(QVBoxLayout* section, const QString& key, const QString& id)
+    void addTuRequirement(QVBoxLayout* section, const QString& key, const QString& id, const QString& name)
     {
         TuRequirementRow row;
         row.frame = new QFrame(section->parentWidget());
@@ -425,6 +428,12 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         top->addStretch();
         top->addWidget(row.status);
         layout->addLayout(top);
+        row.description = muted(name, row.frame);
+        row.description->setObjectName(QStringLiteral("tuRequirementDescription_%1").arg(key));
+        row.description->setProperty("tuTitle", true);
+        row.names.append(name);
+        layout->addWidget(row.description);
+        row.frame->setToolTip(id);
         row.frame->setObjectName(QStringLiteral("tuRequirement_%1").arg(key));
         row.status->setObjectName(QStringLiteral("tuRequirementStatus_%1").arg(key));
         tuRows.push_back(row);
@@ -488,6 +497,8 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
     struct TuRequirementRow {
         QFrame* frame = nullptr;
         QLabel* status = nullptr;
+        QLabel* description = nullptr;
+        QStringList names;
     };
     struct TuStepState {
         tu::RunVerdict verdict = tu::RunVerdict::NotRun;
@@ -519,6 +530,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
     QVBoxLayout* tuRequirementLayout = nullptr;
     QVector<TuRequirementRow> tuRows;
     QVector<int> tuRowForStep;
+    QStringList tuRequirementForStep;
     QVector<TuStepState> tuStepResults;
     HistoryPlot* plot = nullptr;
     QLabel *mainVoltageValue = nullptr, *mainCurrentValue = nullptr, *mainOutput = nullptr;
@@ -550,6 +562,7 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
         delete item;
     }
     impl_->tuRowForStep.clear();
+    impl_->tuRequirementForStep.clear();
     impl_->tuStepResults.clear();
     impl_->activeStage = -1;
     impl_->pointReadyForOperator = false;
@@ -563,6 +576,7 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
     QHash<QString, QHash<QString, int>> rowsBySection;
     for (const auto& step : result.steps) {
         impl_->tuStepResults.push_back({step.verdict, step.forcedOk});
+        impl_->tuRequirementForStep.append(QString::fromStdString(step.tuRequirement));
         if (step.tuRequirement.empty()) {
             impl_->tuRowForStep.push_back(-1);
             continue;
@@ -571,9 +585,15 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
         const auto group = step.equipmentGroup.empty() ? QStringLiteral("Общие проверки")
                                                        : QString::fromStdString(step.equipmentGroup);
         auto& sectionRows = rowsBySection[group];
+        const auto name = QString::fromStdString(step.title).section(QStringLiteral(" · "), 0, 0);
         const auto existing = sectionRows.constFind(requirement);
         if (existing != sectionRows.cend()) {
             impl_->tuRowForStep.push_back(existing.value());
+            auto& row = impl_->tuRows[existing.value()];
+            if (!row.names.contains(name)) {
+                row.names.append(name);
+                row.description->setText(row.names.join(QStringLiteral(" · ")));
+            }
             continue;
         }
         const auto key = QString::fromStdString(step.nodeId);
@@ -592,13 +612,18 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
         const int index = impl_->tuRows.size();
         sectionRows.insert(requirement, index);
         impl_->tuRowForStep.push_back(index);
-        impl_->addTuRequirement(section, key, requirement);
+        impl_->addTuRequirement(section, key, requirement, name);
     }
     setRetryAvailable(false);
     impl_->runtimeBack->setEnabled(false);
     impl_->stopButton->setEnabled(true);
     impl_->pages->setCurrentWidget(impl_->runtimePageWidget);
     impl_->journal->beginRun();
+#if !BRP_ENABLE_MANUAL_TESTS
+    // The operator sees the active step and actual result. Full events remain
+    // in the persisted run; the engineering console is not a runtime control.
+    impl_->journal->hide();
+#endif
     appendPowerSample(std::nullopt, std::nullopt);
     setVoltage({}, {}, {});
     impl_->hasCompletedVoltage = false;
@@ -610,6 +635,10 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
 {
     const int previous = impl_->activeStage;
     impl_->activeStage = index;
+    const auto requirement = impl_->tuRequirementForStep.value(index);
+    impl_->contextCaption->setText(requirement.isEmpty()
+        ? QStringLiteral("ТЕКУЩИЙ ЭТАП · ПОДГОТОВКА СТЕНДА")
+        : QStringLiteral("ТЕКУЩИЙ ЭТАП · ТУ %1").arg(requirement));
     if (previous >= 0) impl_->refreshTuRow(impl_->tuRowForStep.at(previous));
     impl_->refreshTuRow(impl_->tuRowForStep.at(index));
     impl_->context->setText(QStringLiteral(

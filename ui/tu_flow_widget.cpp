@@ -396,7 +396,12 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     controls->setContentsMargins(0, 0, 0, 0);
     controls->setSpacing(14);
     controls->addWidget(muted(
-        QStringLiteral("Введите оператора перед формированием итогового протокола ТУ."), operatorControls_));
+#if BRP_ENABLE_MANUAL_TESTS
+        QStringLiteral("Введите оператора перед формированием итогового протокола ТУ."),
+#else
+        QStringLiteral("Результаты сохранены. Подтвердите ФИО оператора для итогового протокола."),
+#endif
+        operatorControls_));
     auto* operatorCaption = new QLabel(QStringLiteral("Оператор"), operatorControls_);
     operatorCaption->setStyleSheet(QStringLiteral("color:#8ea6b7;font-weight:700;"));
     controls->addWidget(operatorCaption);
@@ -405,11 +410,19 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     completionOperator_->setPlaceholderText(QStringLiteral("ФИО"));
     completionOperator_->hide();
     controls->addWidget(completionOperator_);
+#if BRP_ENABLE_MANUAL_TESTS
     buildReport_ = new QPushButton(QStringLiteral("СФОРМИРОВАТЬ ОТЧЁТ"), operatorControls_);
+#else
+    buildReport_ = new QPushButton(QStringLiteral("Подтвердить ФИО"), operatorControls_);
+#endif
+#if BRP_ENABLE_MANUAL_TESTS
     buildReport_->setObjectName(QStringLiteral("primary"));
+    buildReport_->setProperty("tuReportAction", true);
+#else
+    buildReport_->setObjectName(QStringLiteral("brpConfirmOperator"));
+#endif
     buildReport_->setMinimumHeight(44);
     buildReport_->setEnabled(false);
-    buildReport_->setProperty("tuReportAction", true);
     controls->addWidget(buildReport_);
     reportError_ = muted({}, operatorControls_);
     reportError_->setTextFormat(Qt::PlainText);
@@ -428,7 +441,8 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     operatorOuter->addStretch();
     pages_->addWidget(operatorPage_);
 
-    // Готовый протокол визуально отделён от тёмной рабочей области.
+#if BRP_ENABLE_MANUAL_TESTS
+    // Инженерное представление протокола.
     reportPage_ = new QWidget(pages_);
     reportPage_->setObjectName(QStringLiteral("tuReportPage"));
     reportPage_->setStyleSheet(QStringLiteral(
@@ -515,6 +529,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
         if (!reportPath_.isEmpty())
             QDesktopServices::openUrl(QUrl::fromLocalFile(reportPath_));
     });
+#endif
     connect(manualSerial_, &QLineEdit::textChanged, this, [this](const QString&) {
         updateSelectionAvailability();
     });
@@ -627,7 +642,7 @@ void TuFlowWidget::resetToSelection()
     result_ = {};
     completionOperator_->clear();
     completionOperator_->hide();
-    reportTable_->setRowCount(0);
+    if (reportTable_) reportTable_->setRowCount(0);
     pages_->setCurrentWidget(selectionPage_);
     updateSelectionAvailability();
 }
@@ -770,6 +785,7 @@ void TuFlowWidget::showOperatorEntry()
 
 void TuFlowWidget::showReport()
 {
+#if BRP_ENABLE_MANUAL_TESTS
     reportDate_->setText(QDateTime::currentDateTime().toString(QStringLiteral("dd.MM.yyyy HH:mm")));
     auto serial = result_.scenarioId.rfind("brp.m16.sim", 0) == 0
         ? QStringLiteral("БРП: SN %1 · имитация").arg(activeSerial_)
@@ -794,10 +810,20 @@ void TuFlowWidget::showReport()
     reportPaths_->setText(finalReportPaths_);
     openReport_->setEnabled(!reportPath_.isEmpty() && QFile::exists(reportPath_));
     pages_->setCurrentWidget(reportPage_);
+#else
+    // The same completion page confirms the saved result, without launching
+    // an external viewer or navigating to a separate reporting tool.
+    completionCause_->setText(completionCause_->text() + QStringLiteral("\nОператор: %1\nИтоговый протокол сохранён.").arg(activeOperator_));
+    completionCause_->setToolTip(reportPath_);
+    operatorControls_->hide();
+    completionBack_->show();
+    pages_->setCurrentWidget(operatorPage_);
+#endif
 }
 
 void TuFlowWidget::populateReportRows(const tu::ScenarioRunResult& result)
 {
+    if (!reportTable_) return;
     reportTable_->setRowCount(0);
 
     for (const auto& step : result.steps) {
