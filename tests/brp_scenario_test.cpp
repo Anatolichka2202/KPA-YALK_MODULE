@@ -1,6 +1,7 @@
 #include "brp_tu_window.h"
 #include "coverage_presentation.h"
 #include "ui/test_page.h"
+#include "ui/address_set_model.h"
 #include "hardware/isd_router.h"
 #include "hardware/akip1160.h"
 
@@ -36,6 +37,8 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
+#include <QVariant>
+#include <set>
 #include <QtConcurrentRun>
 
 #include <algorithm>
@@ -75,6 +78,74 @@ void testCoveragePresentation()
         && coverageMessage(false, true, false, true) ==
         QStringLiteral("Не подтверждена свежесть потока M16; Нет данных в одном из окон"),
         "per-address coverage presentation lost a reason");
+}
+
+void testTelemetryProfilePresentation()
+{
+    // Use the same shipped profile as the application, not a duplicate address list.
+    QFile file(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("data/brp_addresses.json")));
+    require(file.open(QIODevice::ReadOnly), "telemetry profile fixture missing");
+    AddressSetModel model;
+    require(model.restore(file.readAll()), "telemetry profile fixture invalid");
+    const auto& specs = model.at(model.activeIndex()).specs;
+    require(!specs.empty(), "telemetry profile must not be empty");
+
+    BrpTuWindow physical(false); // No equipment interaction is started.
+    const auto labels = physical.findChildren<QLabel*>(QStringLiteral("brpTelemetryChannel"));
+    require(static_cast<std::size_t>(labels.size()) == specs.size(), "profile widget count mismatch");
+    std::set<std::string> seen;
+    for (const auto* label : labels) {
+        const auto address = label->property("telemetryAddress").toString().toStdString();
+        const auto spec = std::find_if(specs.begin(), specs.end(), [&](const auto& s) { return s.address == address; });
+        require(spec != specs.end() && seen.insert(address).second, "unexpected or duplicate telemetry widget");
+        require(label->text() == QString::fromStdString(spec->name) + QStringLiteral(" · —")
+            && !label->property("telemetryAvailable").toBool()
+            && !label->property("telemetryMinimum").isValid()
+            && !label->property("telemetryMaximum").isValid(),
+            "physical HMI fabricated telemetry before acquisition");
+    }
+
+    // Exercise presentation only, with generic test inputs (no hardware profile expansion).
+    TestPage page;
+    page.setTelemetryProfile({{QStringLiteral("sample-a"), QStringLiteral("A"), false},
+                              {QStringLiteral("sample-b"), QStringLiteral("B"), true}});
+    tu::ScenarioRunResult run;
+    run.steps = {{"first", "First", "A"}, {"second", "Second", "B"}};
+    page.beginRun(run);
+    page.show();
+    page.setStage(0, QStringLiteral("First"), QStringLiteral("Graph"));
+    const auto cells = page.findChildren<QLabel*>(QStringLiteral("brpTelemetryChannel"));
+    require(cells.size() == 2 && cells[0]->isVisible() && cells[1]->isVisible(),
+            "profile widgets not visible in active stage");
+    QVector<TelemetryChannelReading> values(2);
+    values[0].minimum = values[0].maximum = 0;
+    page.setTelemetrySnapshot(QStringLiteral("test"), values);
+    require(cells[0]->property("telemetryAvailable").toBool()
+        && cells[0]->text() == QStringLiteral("A · 0")
+        && cells[0]->property("telemetryMinimum").toUInt() == 0
+        && !cells[1]->property("telemetryAvailable").toBool()
+        && cells[1]->text() == QStringLiteral("B · —"),
+        "real zero and unavailable readings were conflated");
+    page.setStage(1, QStringLiteral("Second"), QStringLiteral("Graph"), QStringLiteral("В"));
+    require(cells[0]->isVisible() && cells[1]->isVisible()
+        && cells[0]->text() == QStringLiteral("A · 0"), "telemetry disappeared on stage change");
+    page.clearTelemetrySnapshot();
+    for (const auto* cell : cells)
+        require(!cell->property("telemetryAvailable").toBool()
+            && !cell->property("telemetryMinimum").isValid()
+            && !cell->property("telemetryMaximum").isValid()
+            && cell->text().endsWith(QStringLiteral(" · —")), "stale telemetry remained after clearing");
+    page.setTelemetrySnapshot(QStringLiteral("malformed fixture"), values.mid(0, 1));
+    require(!cells[0]->property("telemetryAvailable").toBool()
+        && !cells[1]->property("telemetryAvailable").toBool(), "partial snapshot assigned a mismatched reading");
+}
+
+bool telemetryVisibleAndLive(QWidget& window)
+{
+    const auto labels = window.findChildren<QLabel*>(QStringLiteral("brpTelemetryChannel"));
+    return !labels.isEmpty() && std::all_of(labels.cbegin(), labels.cend(), [](const QLabel* label) {
+        return label->isVisible() && label->property("telemetryAvailable").toBool();
+    });
 }
 
 void testPreviousVoltageRemainsVisible()
@@ -831,6 +902,8 @@ void testScenarioAndReport()
     require(stop->isVisible() && graph->isVisible() && !manual->isVisible() && !measure->isVisible(),
         "runtime did not show the interface graph and lock unattended measurements");
     require(waitUntil([&] { return measure->isVisible(); }), "scenario did not reach operator confirmation");
+    require(waitUntil([&] { return telemetryVisibleAndLive(window); }),
+            "live telemetry profile disappeared after interface stages");
     const auto liveText = readText(readLatestTranscript());
     require(liveText.contains(QStringLiteral("ВЫПОЛНЯЕТСЯ"))
         && liveText.contains(QStringLiteral("M16"))
@@ -1028,6 +1101,8 @@ void testOperatorBuild()
     action(simulation, "tuStartAction")->click();
     auto* measure = action(simulation, "brpPointAction");
     require(waitUntil([&] { return measure->isVisible(); }), "RS-485 scenario did not reach the first point");
+    require(waitUntil([&] { return telemetryVisibleAndLive(simulation); }),
+            "operator build lost the live telemetry profile at measurement stage");
     measure->click();
     require(waitUntil([&] { return measure->isVisible(); }), "RS-485 scenario did not advance after V7");
     action(simulation, "tuStopAction")->click();
@@ -1318,6 +1393,7 @@ int main(int argc, char** argv)
 #endif
         testProtocolPresentation();
         testCoveragePresentation();
+        testTelemetryProfilePresentation();
         testPreviousVoltageRemainsVisible();
         testStageSections();
 #ifdef Q_OS_LINUX

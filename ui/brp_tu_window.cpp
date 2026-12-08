@@ -2109,6 +2109,15 @@ struct BrpTuWindow::Impl {
         for (const auto& check : checks) expectedCount += check.addresses.size();
         if (channels.size() != expectedCount)
             throw std::runtime_error("Группа БРП должна содержать все адреса кадровых проверок");
+        QVector<TelemetryChannelDefinition> telemetryProfile;
+        telemetryProfile.reserve(static_cast<qsizetype>(channels.size()));
+        for (std::size_t i = 0; i < channels.size(); ++i) {
+            const auto [checkIndex, channel] = channels[i];
+            const auto& spec = addresses[i];
+            telemetryProfile.append({QString::fromStdString(spec.address),
+                QString::fromStdString(spec.name), checks[checkIndex].bits == 1});
+        }
+        page->setTelemetryProfile(telemetryProfile);
         tuAddressChannels = std::move(channels);
         addressGroupDigest = sha256(contents);
     }
@@ -3026,10 +3035,6 @@ struct BrpTuWindow::Impl {
     void advanceStage()
     {
         ++currentStage;
-        if (currentStage == 3) {
-            std::lock_guard<std::mutex> lock(dataMutex);
-            commonOverviewActive = false;
-        }
         forcedOkActive = false;
         pendingDecision = false;
         page->setRetryAvailable(false);
@@ -4904,22 +4909,25 @@ struct BrpTuWindow::Impl {
 
     void updateCommonOverview()
     {
-        if (!interfaceForScenario || currentStage < 0 || currentStage > 2) return;
+        if (!interfaceForScenario || currentStage < 0) return;
         QVector<double> saw;
-        QStringList cells;
+        QVector<TelemetryChannelReading> readings;
         QString summary;
         const auto now = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(dataMutex);
-            const bool fresh = commonLastGroup != std::chrono::steady_clock::time_point{}
+            const bool fresh = commonOverviewActive
+                && commonLastGroup != std::chrono::steady_clock::time_point{}
                 && now - commonLastGroup < std::chrono::seconds(1);
             const bool counterFresh = monitorCounterUpdatedAt != std::chrono::steady_clock::time_point{}
                 && now - monitorCounterUpdatedAt < std::chrono::seconds(1);
-            if (streamMode == 1 && yasm) {
-                const auto trace = yasm->trace();
-                if (fresh) saw = QVector<double>(trace.begin(), trace.end());
-            } else if (gatePassed || counterFresh) {
-                saw = QVector<double>(commonCounterTrace.begin(), commonCounterTrace.end());
+            if (currentStage <= 2) {
+                if (streamMode == 1 && yasm) {
+                    const auto trace = yasm->trace();
+                    if (fresh) saw = QVector<double>(trace.begin(), trace.end());
+                } else if (gatePassed || counterFresh) {
+                    saw = QVector<double>(commonCounterTrace.begin(), commonCounterTrace.end());
+                }
             }
             summary = QStringLiteral("<b>M16: %1</b> · цикл %2/4 · группа %3/32 · принято %4 · разрывов %5 · интерфейс: %6")
                 .arg(fresh ? QStringLiteral("свежие группы") : QStringLiteral("нет свежих данных"))
@@ -4945,37 +4953,22 @@ struct BrpTuWindow::Impl {
                                 !coverage.empty() && static_cast<std::size_t>(present) == coverage.size()).toHtmlEscaped());
                 }
             }
+            readings.resize(static_cast<qsizetype>(tuAddressChannels.size()));
             for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
-                const auto [index, channel] = tuAddressChannels[i];
-                const auto& check = checks[index];
-                const auto& range = commonLatest[i];
-                const auto name = QString::fromStdString(check.channelNames.empty() ? check.title : check.channelNames[channel]);
-                QString value = QStringLiteral("—");
-                if (fresh && range.count) {
-                    value = range.minimum == range.maximum ? QString::number(range.minimum)
-                        : QStringLiteral("%1–%2").arg(range.minimum).arg(range.maximum);
+                auto& reading = readings[static_cast<qsizetype>(i)];
+                if (fresh && i < commonLatest.size() && commonLatest[i].count) {
+                    reading.minimum = commonLatest[i].minimum;
+                    reading.maximum = commonLatest[i].maximum;
                 }
-                QString presence;
                 if (currentStage == 2 && i < coverage.size()) {
                     const auto& windows = coverage[i].samples;
-                    const int present = int(windows[0].count > 0) + int(windows[1].count > 0);
-                    presence = present == 2
-                        ? QStringLiteral(" · <span style='color:#65dba1'>2/2 окон</span>")
-                        : QStringLiteral(" · %1/2 окон").arg(present);
+                    reading.presenceWindows = int(windows[0].count > 0) + int(windows[1].count > 0);
                 }
-                cells.append(QStringLiteral("<td><b>%1</b> · %2%3</td>")
-                    .arg(name.toHtmlEscaped(), value.toHtmlEscaped(), presence));
             }
         }
-        QString html = summary + QStringLiteral("<table width='100%' cellspacing='4'>");
-        for (int i = 0; i < cells.size(); ++i) {
-            if (i % 3 == 0) html += QStringLiteral("<tr>");
-            html += cells[i];
-            if (i % 3 == 2 || i + 1 == cells.size()) html += QStringLiteral("</tr>");
-        }
-        page->setCommonOverview(html + QStringLiteral("</table>"));
-        // На первом этапе сохраняется полный график критерия двух периодов.
-        if (currentStage > 0) page->setSeries(saw);
+        page->setTelemetrySnapshot(summary, readings);
+        // Keep the interface plot unchanged during measurements.
+        if (currentStage > 0 && currentStage <= 2) page->setSeries(saw);
     }
 
     // Ограниченное восстановление: начальная проверка интерфейса, до любых
@@ -5043,6 +5036,7 @@ struct BrpTuWindow::Impl {
                 cancelManualHold.store(true);
         }
         if (!sourceError.empty() || !bridge->isRunning()) {
+            if (interfaceForScenario) page->clearTelemetrySnapshot();
             if (recoverCounterCapture(sourceError)) return;
             endSession(QStringLiteral("Ошибка потока Орбита: %1").arg(QString::fromStdString(sourceError)));
             return;
@@ -5970,6 +5964,7 @@ struct BrpTuWindow::Impl {
 
     void shutdown()
     {
+        if (interfaceForScenario) page->clearTelemetrySnapshot();
         refresh.stop();
         stopCounterTransmission();
         powerMonitor.stop();

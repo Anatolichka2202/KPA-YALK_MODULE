@@ -11,6 +11,18 @@
 
 class TuFlowWidget;
 
+// Presentation only. Addresses come from the already validated active profile.
+struct TelemetryChannelDefinition {
+    QString address;
+    QString name;
+    bool discrete = false;
+};
+struct TelemetryChannelReading {
+    std::optional<unsigned> minimum;
+    std::optional<unsigned> maximum;
+    std::optional<int> presenceWindows;
+};
+
 class TestPage final : public QWidget
 {
     Q_OBJECT
@@ -36,7 +48,9 @@ public:
     void setVoltageSeries(const QVector<double>& raw, const QVector<double>& averages,
                           double before, double after, std::optional<double> tolerance);
     void setBoardTime(const QString& text);
-    void setCommonOverview(const QString& html);
+    void setTelemetryProfile(const QVector<TelemetryChannelDefinition>& channels);
+    void setTelemetrySnapshot(const QString& summary, const QVector<TelemetryChannelReading>& readings);
+    void clearTelemetrySnapshot();
     void setVoltage(const QString& before, const QString& after, const QString& error);
     void appendPowerSample(const std::optional<tu::hardware::PowerState>& main,
                           const std::optional<tu::hardware::PowerState>& stimulus,

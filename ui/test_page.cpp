@@ -6,6 +6,8 @@
 #include <QFrame>
 #include <QHash>
 #include <QHBoxLayout>
+#include <QGridLayout>
+#include <QVariant>
 #include <QLabel>
 #include <QPushButton>
 #include <QShortcut>
@@ -308,13 +310,24 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         plot = new HistoryPlot(stagePage);
         plot->setObjectName(QStringLiteral("tuStageHistory"));
         stagePageLayout->addWidget(plot, 1);
-        commonOverview = new QLabel(stagePage);
+        telemetryPanel = new QWidget(stagePage);
+        telemetryPanel->setObjectName(QStringLiteral("brpTelemetryPanel"));
+        auto* telemetryLayout = new QVBoxLayout(telemetryPanel);
+        telemetryLayout->setContentsMargins(0, 0, 0, 0);
+        telemetryLayout->setSpacing(4);
+        commonOverview = new QLabel(telemetryPanel);
         commonOverview->setObjectName(QStringLiteral("brpCommonOverview"));
         commonOverview->setTextFormat(Qt::RichText);
         commonOverview->setWordWrap(true);
         commonOverview->setStyleSheet(QStringLiteral("QLabel#brpCommonOverview { background:#102333; border:1px solid #264257; border-radius:6px; padding:8px; font-size:12px; }"));
-        commonOverview->hide();
-        stagePageLayout->addWidget(commonOverview);
+        telemetryLayout->addWidget(commonOverview);
+        telemetryGrid = new QGridLayout;
+        telemetryGrid->setContentsMargins(0, 0, 0, 0);
+        telemetryGrid->setHorizontalSpacing(8);
+        telemetryGrid->setVerticalSpacing(3);
+        telemetryLayout->addLayout(telemetryGrid);
+        telemetryPanel->hide();
+        stagePageLayout->addWidget(telemetryPanel);
 
         auto* powerPlots = new QHBoxLayout;
         powerVoltage = new HistoryPlot(stagePage);
@@ -455,6 +468,10 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
     QLabel* boardTime = nullptr;
     QLabel* previousVoltage = nullptr;
     QLabel* commonOverview = nullptr;
+    QWidget* telemetryPanel = nullptr;
+    QGridLayout* telemetryGrid = nullptr;
+    QVector<TelemetryChannelDefinition> telemetryProfile;
+    QVector<QLabel*> telemetryLabels;
     QString voltagePlotTitle, displayedVoltageTitle;
     QLabel *runTitle = nullptr, *runSubtitle = nullptr, *contextCaption = nullptr, *context = nullptr,
            *progressCaption = nullptr, *progressText = nullptr, *tuTitle = nullptr, *tuSerial = nullptr,
@@ -495,6 +512,8 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
     impl_->tuStepResults.clear();
     impl_->activeStage = -1;
     impl_->pointReadyForOperator = false;
+    clearTelemetrySnapshot();
+    impl_->telemetryPanel->setVisible(!impl_->telemetryProfile.isEmpty());
     const auto serial = QString::fromStdString(result.objectSerial);
     impl_->runTitle->setText(QStringLiteral("БРП SN %1").arg(serial));
     impl_->runSubtitle->setText(QString::fromStdString(result.scenarioTitle));
@@ -561,8 +580,7 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
         "&nbsp;&nbsp;<span style='color:#eaf4fb;font-size:20px;font-weight:700'>%1</span>")
         .arg(title.toHtmlEscaped()));
     const bool voltage = unit == QStringLiteral("В");
-    impl_->commonOverview->setVisible(index < 3 && !voltage);
-    if (index == 0 && !voltage) impl_->commonOverview->setText(QStringLiteral("Ожидание свежих групп M16"));
+    impl_->telemetryPanel->setVisible(!impl_->telemetryProfile.isEmpty());
     if (!graphTitle.isEmpty()) impl_->stageHeading->setText(graphTitle);
     if (voltage) impl_->voltagePlotTitle = QStringLiteral("%1 · %2").arg(title, graphTitle);
     keepPreviousVoltage = voltage && keepPreviousVoltage;
@@ -642,9 +660,50 @@ void TestPage::setVoltageSeries(const QVector<double>& raw, const QVector<double
     impl_->plot->setVoltageSeries({raw, averages, before, after, tolerance});
 }
 
-void TestPage::setCommonOverview(const QString& html)
+void TestPage::setTelemetryProfile(const QVector<TelemetryChannelDefinition>& channels)
 {
-    if (impl_->commonOverview->text() != html) impl_->commonOverview->setText(html);
+    for (auto* label : std::as_const(impl_->telemetryLabels)) delete label;
+    impl_->telemetryLabels.clear();
+    impl_->telemetryProfile = channels;
+    for (int i = 0; i < channels.size(); ++i) {
+        const auto& channel = channels.at(i);
+        auto* label = new QLabel(impl_->telemetryPanel);
+        label->setObjectName(QStringLiteral("brpTelemetryChannel"));
+        label->setTextFormat(Qt::PlainText);
+        label->setToolTip(channel.address);
+        label->setProperty("telemetryAddress", channel.address);
+        label->setProperty("telemetryDiscrete", channel.discrete);
+        impl_->telemetryGrid->addWidget(label, i / 3, i % 3);
+        impl_->telemetryLabels.append(label);
+    }
+    clearTelemetrySnapshot();
+}
+
+void TestPage::setTelemetrySnapshot(const QString& summary, const QVector<TelemetryChannelReading>& readings)
+{
+    if (impl_->commonOverview->text() != summary) impl_->commonOverview->setText(summary);
+    const bool matching = readings.size() == impl_->telemetryProfile.size();
+    for (int i = 0; i < impl_->telemetryProfile.size(); ++i) {
+        const auto& channel = impl_->telemetryProfile.at(i);
+        const auto reading = matching ? readings.at(i) : TelemetryChannelReading{};
+        const bool available = reading.minimum.has_value() && reading.maximum.has_value();
+        auto* label = impl_->telemetryLabels.at(i);
+        const auto value = !available ? QStringLiteral("—")
+            : *reading.minimum == *reading.maximum ? QString::number(*reading.minimum)
+            : QStringLiteral("%1–%2").arg(*reading.minimum).arg(*reading.maximum);
+        auto display = QStringLiteral("%1 · %2").arg(channel.name, value);
+        if (reading.presenceWindows)
+            display += QStringLiteral(" · %1/2 окон").arg(*reading.presenceWindows);
+        if (label->text() != display) label->setText(display);
+        label->setProperty("telemetryAvailable", available);
+        label->setProperty("telemetryMinimum", available ? QVariant(*reading.minimum) : QVariant());
+        label->setProperty("telemetryMaximum", available ? QVariant(*reading.maximum) : QVariant());
+    }
+}
+
+void TestPage::clearTelemetrySnapshot()
+{
+    setTelemetrySnapshot(QStringLiteral("M16 · нет свежих данных"), {});
 }
 
 void TestPage::setBoardTime(const QString& text)
