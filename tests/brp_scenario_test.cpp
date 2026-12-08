@@ -1,5 +1,6 @@
 #include "brp_tu_window.h"
 #include "coverage_presentation.h"
+#include "ui/profile_storage.h"
 #include "ui/test_page.h"
 #include "ui/tu_flow_widget.h"
 #include "ui/history_plot.h"
@@ -118,6 +119,38 @@ void testIdentityMismatchPresentation()
         .contains(QStringLiteral("Неполный идентификатор")), "incomplete identity misclassified");
     require(identityMismatchMessage(QStringLiteral("Vendor,model-a,100,v1"), model, serial)
         .contains(QStringLiteral("назначение не подтверждено")), "identity presentation assigned a role");
+}
+
+void testProfileStorage()
+{
+    using namespace brp::ui;
+    const QTemporaryDir directory;
+    require(directory.isValid(), "profile storage fixture missing");
+    const auto path = directory.filePath(QStringLiteral("profile.yaml"));
+    const QByteArray original("# comment\r\nschema: 1\r\ninstrument:\r\n  connection: PORT1 # keep\r\n  name: unchanged\r\n");
+    {
+        QFile file(path);
+        require(file.open(QIODevice::WriteOnly) && file.write(original) == original.size(),
+                "cannot create profile fixture");
+    }
+    const auto digest = QCryptographicHash::hash(original, QCryptographicHash::Sha256).toHex();
+    auto updated = readProfileRevision(path, digest);
+    require(replaceProfileScalar(updated, 3, 14, QStringLiteral("PORT1"), QStringLiteral("PORT2"))
+        && updated == QByteArray(original).replace("PORT1", "PORT2"),
+        "profile edit changed comments, CRLF or unrelated settings");
+    auto invalid = updated;
+    require(!replaceProfileScalar(invalid, 3, 14, QStringLiteral("PORT1"), QStringLiteral("PORT3"))
+        && invalid == updated, "profile edit accepted a stale source position");
+    require(!replaceProfileScalar(invalid, 3, 14, QStringLiteral("PORT2"), QStringLiteral("x\nother: value"))
+        && invalid == updated, "profile edit accepted an invalid scalar");
+    const auto newDigest = saveProfileRevision(path, digest, updated);
+    require(newDigest != digest && readProfileRevision(path, newDigest) == updated
+        && saveProfileRevision(path, newDigest, updated) == newDigest, "atomic profile save failed");
+    bool rejected = false;
+    try { saveProfileRevision(path, digest, original); }
+    catch (const std::exception&) { rejected = true; }
+    require(rejected && readProfileRevision(path, newDigest) == updated,
+            "stale profile overwrote newer data");
 }
 
 void testReadinessPresentation()
@@ -1703,6 +1736,7 @@ int main(int argc, char** argv)
         testCoveragePresentation();
         testPreparationPresentation();
         testIdentityMismatchPresentation();
+        testProfileStorage();
         testReadinessPresentation();
         testTelemetryProfilePresentation();
         testInstrumentPanel();

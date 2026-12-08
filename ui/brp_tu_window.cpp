@@ -3,6 +3,7 @@
 
 #include "history_plot.h"
 #include "coverage_presentation.h"
+#include "profile_storage.h"
 #include "address_set_model.h"
 #include "test_page.h"
 #include "tu_flow_widget.h"
@@ -107,6 +108,43 @@ YAML::Node loadStand(const QDir& root, std::string* digest = nullptr)
     if (profile["schema"].as<int>() != 1) throw std::runtime_error("Неверная схема профиля стенда БРП");
     if (digest) *digest = sha256(contents);
     return profile;
+}
+
+// Only persist the connection of a previously identified device. Device role
+// assignment and replacement are separate from file persistence.
+std::string persistConfirmedConnections(const QDir& root, const YAML::Node& resolved,
+                                        const std::string& digest)
+{
+    QLockFile lock(brpPowerLockPath());
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock())
+        throw std::runtime_error("Конфигурация стенда занята другим экземпляром.");
+    const auto path = root.filePath(QStringLiteral("data/stand_brp.yaml"));
+    auto bytes = brp::ui::readProfileRevision(path, QByteArray::fromStdString(digest));
+    const auto original = YAML::Load(bytes.toStdString());
+    auto expected = YAML::Clone(original);
+    for (const char* key : {"akip", "stimulus_akip"}) {
+        const auto old = original[key];
+        const auto now = resolved[key];
+        if (!old.IsMap() || !now.IsMap()) continue;
+        if (old["enabled"] && !old["enabled"].as<bool>()) continue;
+        const auto before = old["port"].as<std::string>("");
+        const auto after = now["port"].as<std::string>("");
+        if (before == after) continue;
+        if (after.empty() || old["serial"].as<std::string>("").empty()
+            || old["serial"].as<std::string>("") != now["serial"].as<std::string>("")
+            || old["expected_idn"].as<std::string>("") != now["expected_idn"].as<std::string>(""))
+            throw std::runtime_error("Изменение подключения не подтверждено идентификатором.");
+        const auto mark = old["port"].Mark();
+        if (!brp::ui::replaceProfileScalar(bytes, mark.line, mark.column,
+                QString::fromStdString(before), QString::fromStdString(after)))
+            throw std::runtime_error("Не удалось безопасно обновить строку подключения в профиле.");
+        expected[key]["port"] = after;
+    }
+    // Ensure the textual patch did not modify any other YAML setting.
+    if (YAML::Dump(YAML::Load(bytes.toStdString())) != YAML::Dump(expected))
+        throw std::runtime_error("Проверка обновленного профиля не пройдена.");
+    return brp::ui::saveProfileRevision(path, QByteArray::fromStdString(digest), bytes).toStdString();
 }
 
 struct MeterReading {
@@ -2525,7 +2563,8 @@ struct BrpTuWindow::Impl {
         const auto meter = QStringLiteral("В7");
         const auto supply = QStringLiteral("АКИП");
         const auto adc = QStringLiteral("Е20-10");
-        flow->beginStandCheck(serialNumber, {connection, isd, meter, supply, adc});
+        const auto config = QStringLiteral("Конфигурация");
+        flow->beginStandCheck(serialNumber, {connection, isd, meter, supply, adc, config});
         QString error;
         const int mode = formalInterfaceMode();
         if (!simulation && mode == 0 && page->flow()->rs485Port().isEmpty())
@@ -2545,6 +2584,7 @@ struct BrpTuWindow::Impl {
             flow->setEquipmentStatus(meter, true);
             flow->setEquipmentStatus(supply, true);
             flow->setEquipmentStatus(adc, true);
+            flow->setEquipmentStatus(config, true, QStringLiteral("Имитация: профиль не изменяется"));
             return;
         }
 
@@ -2567,20 +2607,30 @@ struct BrpTuWindow::Impl {
         updateCaptureControls();
         auto* watcher = new QFutureWatcher<Readiness>(&window);
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
-                         [this, watcher, isd, meter, supply, adc, standDigest] {
+                         [this, watcher, isd, meter, supply, adc, config, standDigest] {
             const auto result = watcher->result();
             watcher->deleteLater();
             probing = false;
             if (!result.errors[0].isEmpty()) invalidateIsdPreparation();
-            if (result.errors[2].isEmpty()) {
-                unconfirmedPowerDevice.reset();
-                discoveredStand = result.profile;
-                discoveredStandDigest = standDigest;
-            }
+            if (result.errors[2].isEmpty()) unconfirmedPowerDevice.reset();
             const std::array codes{isd, meter, supply, adc};
             for (std::size_t i = 0; i < codes.size(); ++i)
                 page->flow()->setEquipmentStatus(codes[i], result.errors[i].isEmpty(),
                     i == 2 && result.errors[i].isEmpty() ? result.supplyDetail : result.errors[i]);
+            if (std::all_of(result.errors.cbegin(), result.errors.cend(),
+                            [](const QString& error) { return error.isEmpty(); })) {
+                try {
+                    const auto savedDigest = persistConfirmedConnections(root, result.profile, standDigest);
+                    discoveredStand = result.profile;
+                    discoveredStandDigest = savedDigest;
+                    page->flow()->setEquipmentStatus(config, true,
+                        savedDigest == standDigest ? QStringLiteral("Профиль актуален")
+                                                   : QStringLiteral("Подтверждённые подключения сохранены"));
+                } catch (const std::exception& error) {
+                    page->flow()->setEquipmentStatus(config, false, QString::fromUtf8(error.what()));
+                }
+            }
+            // If another device failed, configuration remains unverified.
             updateCaptureControls();
         });
         watcher->setFuture(QtConcurrent::run([host, root = root, profile, rs485 = flow->rs485Port(),
