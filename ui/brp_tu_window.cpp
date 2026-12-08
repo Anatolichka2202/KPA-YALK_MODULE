@@ -1096,6 +1096,7 @@ struct Readiness {
     QString supplyDetail;
     QString stimulusDetail;
     bool stimulusChecked = false;
+    bool mainChecked = false;
     std::array<bool, 2> replacementConfirmed{false, false};
 };
 
@@ -1232,7 +1233,8 @@ QString stopBrpPower(const tu::hardware::AkipConfig& config)
 YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discovered,
                                     const QString& host, const QString& rs485,
                                     const QHash<QString, QString>& observed,
-                                    std::array<bool, 2>* replacementConfirmed)
+                                    std::array<bool, 2>* replacementConfirmed,
+                                    bool* identifyingActive)
 {
     auto resolved = YAML::Clone(discovered);
     const bool mainKnown = !canonicalComPort(QString::fromStdString(
@@ -1241,6 +1243,7 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
     const bool activeRequired = activeNode && activeNode["enabled"].as<bool>(true);
     const bool activeKnown = !activeRequired || !canonicalComPort(QString::fromStdString(
         activeNode["port"].as<std::string>(""))).isEmpty();
+    *identifyingActive = !activeKnown;
     if (mainKnown && activeKnown) return resolved;
     // A previous unconfirmed OFF must be resolved before any new role trial.
     if (!readPendingPowerOffs().empty() || readPendingPowerOff()
@@ -1380,6 +1383,7 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
         assignRole("stimulus_akip", selected, 1);
         assignedActivePort = selected.port;
     }
+    *identifyingActive = false;
     if (!mainKnown) {
         const auto selected = uniquePassing(checkMain, assignedActivePort);
         assignRole("akip", selected, 0);
@@ -1454,8 +1458,19 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         if (unconfirmedDevice && (!result.profile["akip"]["port"].as<std::string>("").size()
             || !result.profile["stimulus_akip"]["port"].as<std::string>("").size()))
             throw std::runtime_error("Предыдущий АКИП требует подтверждения OFF до новой идентификации.");
-        result.profile = identifyReplacementPower(root, result.profile, host, rs485,
-                                                   observedPower, &result.replacementConfirmed);
+        bool identifyingActive = false;
+        try {
+            result.profile = identifyReplacementPower(root, result.profile, host, rs485,
+                observedPower, &result.replacementConfirmed, &identifyingActive);
+        } catch (const std::exception& error) {
+            if (identifyingActive) {
+                result.stimulusChecked = true;
+                result.errors[4] = QString::fromUtf8(error.what());
+            } else {
+                result.errors[2] = QString::fromUtf8(error.what());
+            }
+            throw;
+        }
         const auto power = loadPowerProfile(result.profile, rs485);
         tu::hardware::Akip1160 supply(power.device);
         supply.probe();
@@ -1507,6 +1522,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
             result.errors[4] = QString::fromUtf8(error.what());
         }
         if (power.external) requireExternalPower(power.device, supply.readOutput());
+        result.mainChecked = true;
         // Основной управляемый источник включается только после запуска прогона,
         // не при открытии экрана готовности.
         result.supplyDetail = QStringLiteral("АКИП основной · %1").arg(QString::fromStdString(power.device.portName));
@@ -1515,8 +1531,12 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
             ? QStringLiteral("АКИП активный · %1").arg(QString::fromStdString(stimulus["port"].as<std::string>()))
             : QStringLiteral("Активный АКИП отключён в профиле");
     } catch (const std::exception& exception) {
-        result.errors[2] = QString::fromUtf8(exception.what());
-        if (!powerDiscoveryDiagnostic.isEmpty()) result.errors[2] += QLatin1Char('\n') + powerDiscoveryDiagnostic;
+        if (result.errors[2].isEmpty() && result.errors[4].isEmpty())
+            result.errors[2] = QString::fromUtf8(exception.what());
+        if (!powerDiscoveryDiagnostic.isEmpty()) {
+            if (!result.errors[2].isEmpty()) result.errors[2] += QLatin1Char('\n') + powerDiscoveryDiagnostic;
+            else result.errors[4] += QLatin1Char('\n') + powerDiscoveryDiagnostic;
+        }
     }
     try {
         auto adc = createE2010SampleSource(profile["e2010"].as<std::map<std::string, std::string>>());
@@ -2812,11 +2832,13 @@ struct BrpTuWindow::Impl {
             watcher->deleteLater();
             probing = false;
             if (!result.errors[0].isEmpty()) invalidateIsdPreparation();
-            if (result.errors[2].isEmpty()) unconfirmedPowerDevice.reset();
+            if (result.mainChecked && result.errors[2].isEmpty()) unconfirmedPowerDevice.reset();
             const std::array codes{isd, meter, supply, adc};
-            for (std::size_t i = 0; i < codes.size(); ++i)
+            for (std::size_t i = 0; i < codes.size(); ++i) {
+                if (i == 2 && !result.mainChecked && result.errors[2].isEmpty()) continue;
                 page->flow()->setEquipmentStatus(codes[i], result.errors[i].isEmpty(),
                     i == 2 && result.errors[i].isEmpty() ? result.supplyDetail : result.errors[i]);
+            }
             // If the common discovery failed, the second supply is unverified,
             // not silently marked ready or misreported as the main supply.
             if (result.stimulusChecked)
