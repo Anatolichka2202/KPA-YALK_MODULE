@@ -16,6 +16,7 @@
 #include <QStyle>
 #include <QVBoxLayout>
 #include <limits>
+#include <cmath>
 
 using namespace brp::ui;
 
@@ -27,6 +28,7 @@ QString appStyle()
 QWidget#operatorTestPage { background:#172129; color:#eaf4fb; font-family:"Segoe UI"; font-size:13px; }
 QWidget { color:#eaf4fb; }
 QFrame[panel="true"] { background:#1d2a33; border:1px solid #384852; border-radius:8px; }
+QFrame[instrument="true"] { background:#22313a; border:1px solid #384852; border-radius:8px; }
 QFrame[flatPanel="true"] { background:#0e1e2c; border:0; border-right:1px solid #1a3346; }
 QFrame[tuStageHeader="true"] { background:#0a1721; border:0; border-bottom:1px solid #1a3346; border-radius:0; }
 QFrame[tuRow="true"] { background:#0a1722; border:1px solid #1a3346; border-radius:6px; }
@@ -286,23 +288,6 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         stageHeading = heading({}, 18, stagePage);
         stageHeading->setObjectName(QStringLiteral("brpStageHeading"));
         stagePageLayout->addWidget(stageHeading);
-        auto* stagePageMetrics = new QHBoxLayout;
-        auto metric = [stagePage, stagePageMetrics](const QString& name, QLabel*& target) {
-            auto* frame = makePanel(stagePage);
-            auto* layout = new QVBoxLayout(frame);
-            layout->setContentsMargins(12, 8, 12, 8);
-            layout->addWidget(caption(name, frame));
-            target = heading(QStringLiteral("—"), 15, frame);
-            layout->addWidget(target);
-            stagePageMetrics->addWidget(frame, 1);
-        };
-        metric(QStringLiteral("В7 ДО"), referenceBefore);
-        metric(QStringLiteral("В7 ПОСЛЕ"), referenceAfter);
-        metric(QStringLiteral("МАКС. РАСХОЖДЕНИЕ"), maximumError);
-        referenceBefore->setObjectName(QStringLiteral("brpV7Before"));
-        referenceAfter->setObjectName(QStringLiteral("brpV7After"));
-        maximumError->setObjectName(QStringLiteral("brpVoltageError"));
-        stagePageLayout->addLayout(stagePageMetrics);
         previousVoltage = muted({}, stagePage);
         previousVoltage->setObjectName(QStringLiteral("brpPreviousVoltage"));
         previousVoltage->hide();
@@ -342,22 +327,62 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         stagePageLayout->addWidget(plot, 1);
         plot->setOperatorStyle(true);
 
-        auto* powerPlots = new QHBoxLayout;
-        powerVoltage = new HistoryPlot(stagePage);
-        powerVoltage->setObjectName(QStringLiteral("brpPowerVoltagePlot"));
-        powerVoltage->configure(QStringLiteral("АКИП · напряжение"), QStringLiteral("В"),
-                               QStringLiteral("Основной"), QStringLiteral("Активный"));
-        powerCurrent = new HistoryPlot(stagePage);
-        powerCurrent->setObjectName(QStringLiteral("brpPowerCurrentPlot"));
-        powerCurrent->configure(QStringLiteral("АКИП · ток"), QStringLiteral("А"),
-                               QStringLiteral("Основной"), QStringLiteral("Активный"));
-        powerPlots->addWidget(powerVoltage, 1);
-        powerPlots->addWidget(powerCurrent, 1);
-        stagePageLayout->addLayout(powerPlots);
-        powerDetail = muted({}, stagePage);
-        powerDetail->setTextFormat(Qt::PlainText);
-        stagePageLayout->addWidget(powerDetail);
+        auto* instrumentPanel = new QWidget(stagePage);
+        instrumentPanel->setObjectName(QStringLiteral("brpInstrumentPanel"));
+        auto* instruments = new QHBoxLayout(instrumentPanel);
+        instruments->setContentsMargins(0, 0, 0, 0);
+        instruments->setSpacing(8);
+        const auto instrument = [&](const QString& title, const QString& id, QLabel*& value) {
+            auto* frame = new QFrame(instrumentPanel);
+            frame->setObjectName(id);
+            frame->setProperty("instrument", true);
+            auto* layout = new QVBoxLayout(frame);
+            layout->setContentsMargins(10, 8, 10, 8);
+            layout->setSpacing(4);
+            auto* titleLabel = caption(title, frame);
+            titleLabel->setWordWrap(true);
+            layout->addWidget(titleLabel);
+            value = heading(QStringLiteral("—"), 18, frame);
+            layout->addWidget(value);
+            instruments->addWidget(frame, 1);
+            return layout;
+        };
+        auto* main = instrument(QStringLiteral("Питание БРП · АКИП"), QStringLiteral("brpMainInstrument"), mainVoltageValue);
+        mainVoltageValue->setObjectName(QStringLiteral("brpMainVoltage"));
+        mainCurrentValue = muted(QStringLiteral("Ток: —"), mainVoltageValue->parentWidget());
+        mainCurrentValue->setObjectName(QStringLiteral("brpMainCurrent"));
+        mainOutput = muted(QStringLiteral("Нет данных"), mainVoltageValue->parentWidget());
+        mainOutput->setObjectName(QStringLiteral("brpMainOutput"));
+        main->addWidget(mainCurrentValue);
+        main->addWidget(mainOutput);
 
+        auto* stimulus = instrument(QStringLiteral("Тестовое напряжение · АКИП"), QStringLiteral("brpStimulusInstrument"), stimulusVoltageValue);
+        stimulusVoltageValue->setObjectName(QStringLiteral("brpStimulusVoltage"));
+        stimulusVoltageValue->parentWidget()->setToolTip(QStringLiteral("Источник тестового напряжения"));
+        stimulusCurrentValue = muted(QStringLiteral("Ток: —"), stimulusVoltageValue->parentWidget());
+        stimulusCurrentValue->setObjectName(QStringLiteral("brpStimulusCurrent"));
+        stimulusOutput = muted(QStringLiteral("Нет данных"), stimulusVoltageValue->parentWidget());
+        stimulusOutput->setObjectName(QStringLiteral("brpStimulusOutput"));
+        stimulus->addWidget(stimulusCurrentValue);
+        stimulus->addWidget(stimulusOutput);
+
+        auto* meter = instrument(QStringLiteral("Вольтметр В7"), QStringLiteral("brpV7Instrument"), meterValue);
+        meterValue->setObjectName(QStringLiteral("brpV7Latest"));
+        const auto meterLine = [&](const QString& title, const char* id, QLabel*& value) {
+            auto* line = new QHBoxLayout;
+            line->setContentsMargins(0, 0, 0, 0);
+            line->addWidget(caption(title, meterValue->parentWidget()));
+            value = new QLabel(QStringLiteral("—"), meterValue->parentWidget());
+            value->setObjectName(QString::fromLatin1(id));
+            value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            line->addWidget(value, 1);
+            meter->addLayout(line);
+        };
+        meterLine(QStringLiteral("До"), "brpV7Before", referenceBefore);
+        meterLine(QStringLiteral("После"), "brpV7After", referenceAfter);
+        meterLine(QStringLiteral("Макс. Δ"), "brpVoltageError", maximumError);
+        stagePageLayout->addWidget(instrumentPanel);
+        
         confirm = new QPushButton(QStringLiteral("Точка готова · измерить"), stagePage);
         confirm->setObjectName(QStringLiteral("brpMeasureAction"));
         confirm->setProperty("brpPointAction", true);
@@ -496,9 +521,10 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
     QVector<int> tuRowForStep;
     QVector<TuStepState> tuStepResults;
     HistoryPlot* plot = nullptr;
-    HistoryPlot *powerVoltage = nullptr, *powerCurrent = nullptr;
-    QLabel* powerDetail = nullptr;
-    QVector<double> mainVoltage, stimulusVoltage, mainCurrent, stimulusCurrent;
+    QLabel *mainVoltageValue = nullptr, *mainCurrentValue = nullptr, *mainOutput = nullptr;
+    QLabel *stimulusVoltageValue = nullptr, *stimulusCurrentValue = nullptr, *stimulusOutput = nullptr;
+    QLabel* meterValue = nullptr;
+    bool hasCompletedVoltage = false;
     RunJournalOverlay* journal = nullptr;
     int activeStage = -1;
     bool pointReadyForOperator = false;
@@ -573,13 +599,9 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
     impl_->stopButton->setEnabled(true);
     impl_->pages->setCurrentWidget(impl_->runtimePageWidget);
     impl_->journal->beginRun();
-    impl_->mainVoltage.clear();
-    impl_->stimulusVoltage.clear();
-    impl_->mainCurrent.clear();
-    impl_->stimulusCurrent.clear();
-    impl_->powerVoltage->clear();
-    impl_->powerCurrent->clear();
-    impl_->powerDetail->setText(QStringLiteral("Ожидание показаний АКИП"));
+    appendPowerSample(std::nullopt, std::nullopt);
+    setVoltage({}, {}, {});
+    impl_->hasCompletedVoltage = false;
 }
 
 void TestPage::setStage(int index, const QString& title, const QString& graphTitle,
@@ -598,7 +620,7 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
     impl_->telemetryPanel->setVisible(!impl_->telemetryProfile.isEmpty());
     if (!graphTitle.isEmpty()) impl_->stageHeading->setText(graphTitle);
     if (voltage) impl_->voltagePlotTitle = QStringLiteral("%1 · %2").arg(title, graphTitle);
-    keepPreviousVoltage = voltage && keepPreviousVoltage;
+    keepPreviousVoltage = voltage && (keepPreviousVoltage || impl_->hasCompletedVoltage);
     impl_->previousVoltage->setVisible(keepPreviousVoltage);
     if (keepPreviousVoltage) {
         impl_->previousVoltage->setText(QStringLiteral("Предыдущий замер · %1").arg(impl_->displayedVoltageTitle));
@@ -608,14 +630,15 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
         impl_->plot->configure(graphTitle, unit, first, second);
         if (!(previous >= 0 && previous < 3 && index < 3 && previous != index)) impl_->plot->clear();
     }
-    auto* metrics = impl_->referenceBefore->parentWidget();
-    metrics->setVisible(voltage);
-    impl_->referenceAfter->parentWidget()->setVisible(voltage);
-    impl_->maximumError->parentWidget()->setVisible(voltage);
+    if (!voltage) {
+        impl_->hasCompletedVoltage = false;
+        setVoltage({}, {}, {});
+    }
 }
 
 void TestPage::startVoltagePlot()
 {
+    impl_->hasCompletedVoltage = false;
     impl_->previousVoltage->hide();
     impl_->displayedVoltageTitle = impl_->voltagePlotTitle;
     impl_->plot->configure(impl_->voltagePlotTitle, QStringLiteral("В"),
@@ -672,6 +695,7 @@ void TestPage::setSeries(const QVector<double>& first, const QVector<double>& se
 void TestPage::setVoltageSeries(const QVector<double>& raw, const QVector<double>& averages,
                                 double before, double after, std::optional<double> tolerance)
 {
+    impl_->hasCompletedVoltage = !raw.isEmpty();
     impl_->plot->setVoltageSeries({raw, averages, before, after, tolerance});
 }
 
@@ -726,6 +750,10 @@ void TestPage::setTelemetrySnapshot(const QString& summary, const QVector<Teleme
         if (!channel.discrete) {
             bars.append({channel.name, available ? double(*reading.maximum) : 0.0,
                          available, false, channel.address, {}});
+            // The bar already shows the name and maximum. Keep the range or
+            // coverage detail only when it adds information.
+            label->setVisible(reading.presenceWindows.has_value()
+                || (available && *reading.minimum != *reading.maximum));
             label->setStyleSheet(QStringLiteral("font-size:10px;color:#92a5b0;"));
         } else {
             // Mixed state is shown explicitly; never infer a stable bit from a range.
@@ -754,25 +782,20 @@ void TestPage::appendPowerSample(const std::optional<tu::hardware::PowerState>& 
                                  const std::optional<tu::hardware::PowerState>& stimulus,
                                  const QString& mainError, const QString& stimulusError)
 {
-    const auto append = [](QVector<double>& values, double value) {
-        if (values.size() == 120) values.removeFirst();
-        values.append(value);
+    const auto present = [](const std::optional<tu::hardware::PowerState>& state, const QString& error,
+                            QLabel* voltage, QLabel* current, QLabel* output) {
+        const bool received = state.has_value() && error.isEmpty();
+        const bool hasVoltage = received && std::isfinite(state->measuredVoltageV);
+        const bool hasCurrent = received && std::isfinite(state->measuredCurrentA);
+        voltage->setText(hasVoltage ? QStringLiteral("%1 В").arg(state->measuredVoltageV, 0, 'f', 3) : QStringLiteral("—"));
+        current->setText(hasCurrent ? QStringLiteral("Ток: %1 А").arg(state->measuredCurrentA, 0, 'f', 3) : QStringLiteral("Ток: —"));
+        output->setText(received
+            ? (state->outputEnabled ? QStringLiteral("Выход ON · последний замер") : QStringLiteral("Выход OFF · последний замер"))
+            : error.isEmpty() ? QStringLiteral("Нет данных") : QStringLiteral("Ошибка чтения"));
+        output->setToolTip(error);
     };
-    const auto gap = std::numeric_limits<double>::quiet_NaN();
-    append(impl_->mainVoltage, main ? main->measuredVoltageV : gap);
-    append(impl_->mainCurrent, main ? main->measuredCurrentA : gap);
-    append(impl_->stimulusVoltage, stimulus ? stimulus->measuredVoltageV : gap);
-    append(impl_->stimulusCurrent, stimulus ? stimulus->measuredCurrentA : gap);
-    impl_->powerVoltage->setSeries(impl_->mainVoltage, impl_->stimulusVoltage);
-    impl_->powerCurrent->setSeries(impl_->mainCurrent, impl_->stimulusCurrent);
-    const auto describe = [](const auto& state, const QString& error) {
-        if (!state) return error.isEmpty() ? QStringLiteral("ожидание") : error;
-        return QStringLiteral("%1 · %2 В · %3 А")
-            .arg(state->outputEnabled ? QStringLiteral("ON") : QStringLiteral("OFF"))
-            .arg(state->measuredVoltageV, 0, 'f', 3).arg(state->measuredCurrentA, 0, 'f', 3);
-    };
-    impl_->powerDetail->setText(QStringLiteral("Основной: %1     Активный: %2")
-        .arg(describe(main, mainError), describe(stimulus, stimulusError)));
+    present(main, mainError, impl_->mainVoltageValue, impl_->mainCurrentValue, impl_->mainOutput);
+    present(stimulus, stimulusError, impl_->stimulusVoltageValue, impl_->stimulusCurrentValue, impl_->stimulusOutput);
 }
 
 void TestPage::setVoltage(const QString& before, const QString& after, const QString& error)
@@ -780,6 +803,9 @@ void TestPage::setVoltage(const QString& before, const QString& after, const QSt
     impl_->referenceBefore->setText(before.isEmpty() ? QStringLiteral("—") : before);
     impl_->referenceAfter->setText(after.isEmpty() ? QStringLiteral("—") : after);
     impl_->maximumError->setText(error.isEmpty() ? QStringLiteral("—") : error);
+    impl_->meterValue->setText(!after.isEmpty() ? after : !before.isEmpty() ? before : QStringLiteral("—"));
+    impl_->meterValue->setToolTip(!after.isEmpty() ? QStringLiteral("Последнее показание после захвата")
+        : !before.isEmpty() ? QStringLiteral("Последнее показание перед захватом") : QStringLiteral("Нет измерений В7"));
 }
 
 void TestPage::appendRunEvent(const tu::RunEvent& event)

@@ -126,8 +126,8 @@ void testTelemetryProfilePresentation()
     auto* histogram = static_cast<brp::ui::HistoryPlot*>(page.findChild<QWidget*>("brpTelemetryHistogram"));
     require(histogram && histogram->isVisible() && histogram->bars().size() == 1
         && !histogram->bars().front().valid, "operator histogram omitted missing analog channel");
-    require(cells.size() == 2 && cells[0]->isVisible() && cells[1]->isVisible(),
-            "profile widgets not visible in active stage");
+    require(cells.size() == 2 && cells[1]->isVisible() && !cells[0]->isVisible(),
+            "discrete indicator missing or redundant analog label visible");
     QVector<TelemetryChannelReading> values(2);
     values[0].minimum = values[0].maximum = 0;
     page.setTelemetrySnapshot(QStringLiteral("test"), values);
@@ -140,8 +140,9 @@ void testTelemetryProfilePresentation()
     require(histogram->bars().front().valid && histogram->bars().front().value == 0,
             "histogram lost a real zero");
     page.setStage(1, QStringLiteral("Second"), QStringLiteral("Graph"), QStringLiteral("В"));
-    require(cells[0]->isVisible() && cells[1]->isVisible()
-        && cells[0]->text() == QStringLiteral("A · 0"), "telemetry disappeared on stage change");
+    require(histogram->isVisible() && histogram->bars().front().valid
+        && cells[1]->isVisible() && cells[0]->text() == QStringLiteral("A · 0"),
+        "telemetry disappeared on stage change");
     page.clearTelemetrySnapshot();
     require(histogram->bars().size() == 1 && !histogram->bars().front().valid,
             "histogram retained a stale value");
@@ -168,9 +169,57 @@ void saveHmiScreenshot(QWidget& window, const QString& name)
 bool telemetryVisibleAndLive(QWidget& window)
 {
     const auto labels = window.findChildren<QLabel*>(QStringLiteral("brpTelemetryChannel"));
-    return !labels.isEmpty() && std::all_of(labels.cbegin(), labels.cend(), [](const QLabel* label) {
-        return label->isVisible() && label->property("telemetryAvailable").toBool();
+    const auto* histogram = static_cast<brp::ui::HistoryPlot*>(window.findChild<QWidget*>("brpTelemetryHistogram"));
+    if (!histogram || !histogram->isVisible() || labels.isEmpty()) return false;
+    return std::all_of(labels.cbegin(), labels.cend(), [&](const QLabel* label) {
+        if (!label->property("telemetryAvailable").toBool()) return false;
+        if (label->property("telemetryDiscrete").toBool()) return label->isVisible();
+        const auto address = label->property("telemetryAddress").toString();
+        return std::any_of(histogram->bars().cbegin(), histogram->bars().cend(),
+            [&](const auto& bar) { return bar.address == address && bar.valid; });
     });
+}
+
+void testInstrumentPanel()
+{
+    TestPage page;
+    tu::ScenarioRunResult run;
+    run.steps = {{"common", "Common", "A"}, {"point", "Point", "B"}};
+    page.beginRun(run);
+    page.show();
+    page.setStage(0, QStringLiteral("Common"), QStringLiteral("M16"));
+    auto* panel = page.findChild<QWidget*>("brpInstrumentPanel");
+    auto* main = page.findChild<QLabel*>("brpMainVoltage");
+    auto* current = page.findChild<QLabel*>("brpMainCurrent");
+    auto* output = page.findChild<QLabel*>("brpMainOutput");
+    auto* stimulus = page.findChild<QLabel*>("brpStimulusVoltage");
+    auto* meter = page.findChild<QLabel*>("brpV7Latest");
+    require(panel && panel->isVisible() && main && current && output && stimulus && meter
+        && panel->findChildren<QPushButton*>().isEmpty(), "instrument panel missing or writable");
+    require(main->text() == QStringLiteral("—") && current->text() == QStringLiteral("Ток: —")
+        && stimulus->text() == QStringLiteral("—") && meter->text() == QStringLiteral("—"),
+        "instrument panel invented initial readings");
+    tu::hardware::PowerState state;
+    state.measuredVoltageV = 27.008;
+    state.measuredCurrentA = 0.384;
+    state.outputEnabled = true;
+    page.appendPowerSample(state, std::nullopt);
+    require(main->text() == QStringLiteral("27.008 В") && current->text() == QStringLiteral("Ток: 0.384 А")
+        && output->text().contains(QStringLiteral("ON")) && stimulus->text() == QStringLiteral("—"),
+        "instrument sample mapping incorrect");
+    page.setStage(1, QStringLiteral("Point"), QStringLiteral("M16"), QStringLiteral("В"));
+    require(panel->isVisible() && main->text() == QStringLiteral("27.008 В"), "panel lost on stage transition");
+    page.setVoltage(QStringLiteral("0.000 В"), {}, {});
+    require(meter->text() == QStringLiteral("0.000 В"), "real meter zero hidden");
+    page.setVoltage(QStringLiteral("0.000 В"), QStringLiteral("0.012 В"), QStringLiteral("0.012 В"));
+    require(meter->text() == QStringLiteral("0.012 В"), "meter latest reading not shown");
+    page.appendPowerSample(std::nullopt, tu::hardware::PowerState{}, QStringLiteral("test error"));
+    require(main->text() == QStringLiteral("—") && current->text() == QStringLiteral("Ток: —")
+        && output->text() == QStringLiteral("Ошибка чтения") && stimulus->text() == QStringLiteral("0.000 В"),
+        "power error or real zero lost");
+    page.beginRun(run);
+    require(main->text() == QStringLiteral("—") && stimulus->text() == QStringLiteral("—")
+        && meter->text() == QStringLiteral("—"), "instrument reading leaked into a new run");
 }
 
 void testPreviousVoltageRemainsVisible()
@@ -952,9 +1001,11 @@ void testScenarioAndReport()
         "interface, ISD preparation or M16 coverage stage is wrong");
     require(window.findChild<QLabel*>("brpStageHeading")->text() == QStringLiteral("M16P1A10B20T01"),
         "active POS stage is missing its address");
-    require(window.findChild<QWidget*>("brpPowerVoltagePlot")->isVisible()
-        && window.findChild<QWidget*>("brpPowerCurrentPlot")->isVisible(),
-        "runtime lost the AKIP voltage or current graph");
+    require(window.findChild<QWidget*>("brpInstrumentPanel")->isVisible()
+        && window.findChild<QWidget*>("brpMainInstrument")->isVisible()
+        && window.findChild<QWidget*>("brpStimulusInstrument")->isVisible()
+        && window.findChild<QWidget*>("brpV7Instrument")->isVisible(),
+        "runtime lost the instrument panel");
 
     measure->click();
     require(!measure->isVisible() && skip->isEnabled(),
@@ -1425,6 +1476,7 @@ int main(int argc, char** argv)
         testProtocolPresentation();
         testCoveragePresentation();
         testTelemetryProfilePresentation();
+        testInstrumentPanel();
         testPreviousVoltageRemainsVisible();
         testStageSections();
 #ifdef Q_OS_LINUX

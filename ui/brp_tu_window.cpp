@@ -3203,6 +3203,7 @@ struct BrpTuWindow::Impl {
             return;
         waitingForPoint = false;
         const int expectedBit = digitalExpectations[currentStage - 3];
+        if (expectedBit < 0) page->startVoltagePlot();
         setProgress(expectedBit < 0 ? QStringLiteral("Считываются В7 и кадр M16.")
                                    : QStringLiteral("Проверяется состояние дискретного входа M16."));
         beginPoint(check, channel, expectedBit < 0 ? 0u : static_cast<unsigned>(expectedBit));
