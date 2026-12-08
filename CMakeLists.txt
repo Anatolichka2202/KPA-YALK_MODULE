@@ -27,6 +27,9 @@ endif()
 
 add_subdirectory(orbita)
 
+add_library(yafk_data STATIC integrations/yafk/src/data_processor.cpp)
+target_include_directories(yafk_data PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/integrations/yafk/include")
+
 qt_add_library(tu_hardware STATIC
     hardware/akip1160.cpp
     hardware/isd_router.cpp
@@ -84,7 +87,7 @@ target_include_directories(brp_ui
 )
 target_link_libraries(brp_ui
     PUBLIC Qt6::Widgets
-    PRIVATE brp_frames tu_hardware yaml-cpp Qt6::SerialPort Qt6::Concurrent
+    PRIVATE brp_frames tu_hardware yafk_data yaml-cpp Qt6::SerialPort Qt6::Concurrent
 )
 if(BRP_ENABLE_MANUAL_TESTS)
     target_sources(brp_ui PRIVATE ui/metadata_service.cpp ui/metadata_service.h)
@@ -138,6 +141,11 @@ if(WIN32)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(yafk_data_test tests/yafk_data_test.cpp)
+    target_link_libraries(yafk_data_test PRIVATE yafk_data)
+    add_test(NAME yafk.data COMMAND yafk_data_test)
+    set_tests_properties(yafk.data PROPERTIES TIMEOUT 5)
+
     qt_add_executable(brp_frame_checks_test tests/frame_checks_test.cpp)
     target_link_libraries(brp_frame_checks_test PRIVATE brp_frames)
     add_test(NAME brp.frame_checks COMMAND brp_frame_checks_test

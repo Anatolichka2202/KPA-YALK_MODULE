@@ -17,6 +17,7 @@
 #include "hardware/serial_tx_worker.h"
 #if BRP_ENABLE_MANUAL_TESTS
 #include "metadata_service.h"
+#include "miltech/yafk/data_processor.h"
 #endif
 #include "miltech/orbita_sample_bridge.h"
 #include "miltech/orbita_sample_simulator.h"
@@ -240,9 +241,40 @@ void switchDryRelay(tu::hardware::IsdRouter& router, unsigned relay, bool on, Se
     if (exchange) exchange->ackUtc = QDateTime::currentDateTimeUtc();
 }
 
+// Diagnostic adapter only; no effect on measurements or verdicts.
+miltech::yafk::Profile diagnosticYafkProfile(const YAML::Node& stand) noexcept
+{
+    try {
+        const auto node = stand["yafk"];
+        if (node && node.IsMap())
+            return miltech::yafk::parseProfile(node["interpretation_profile"].as<std::string>("unverified"))
+                .value_or(miltech::yafk::Profile::Unverified);
+    } catch (...) {
+        // Unknown or unreadable profile: never assume firmware semantics.
+    }
+    return miltech::yafk::Profile::Unverified;
+}
+
+void writeYafkDiagnosticMetadata(QTextStream& out, const std::vector<RawAnalogSample>& samples,
+                                 miltech::yafk::Profile profile)
+{
+    const miltech::yafk::DataProcessor processor(profile);
+    std::size_t matches = 0, ambiguous = 0;
+    for (const auto& sample : samples) {
+        const auto observation = processor.observe(sample.payload);
+        if (observation.matchesInitializationPattern) ++matches;
+        if (observation.quality == miltech::yafk::Quality::Ambiguous) ++ambiguous;
+    }
+    out << "# yafk_profile=" << QString::fromLatin1(miltech::yafk::profileId(profile))
+        << "\n# yafk_observation_schema=" << miltech::yafk::observationSchemaVersion
+        << "\n# yafk_payload_0x2aa_matches=" << static_cast<qulonglong>(matches)
+        << "\n# yafk_ambiguous_samples=" << static_cast<qulonglong>(ambiguous)
+        << "\n# yafk_evaluation_policy=observation_only\n";
+}
+
 QString saveServiceContactDiagnostic(const ServiceContactTrace& trace, const CodeRange& codes,
     bool cleanupConfirmed, const QString& error, const QString& runId, const QString& stepId,
-    const QString& address, unsigned relay, unsigned expected)
+    const QString& address, unsigned relay, unsigned expected, miltech::yafk::Profile yafkProfile)
 {
     const auto folder = QFileInfo(brpPowerLockPath()).dir().filePath(QStringLiteral("diagnostics"));
     if (!QDir().mkpath(folder)) throw std::runtime_error("Не удалось создать каталог диагностики.");
@@ -277,8 +309,9 @@ QString saveServiceContactDiagnostic(const ServiceContactTrace& trace, const Cod
     }
 
     // ЯФК сдвигает байт сигналов на три разряда. P07 и P08 принадлежат одному слову M16.
-    out << "index,group,cycle,word_index,group_elapsed_ns,payload,p07,p08\n";
     const auto& samples = codes.raw.empty() ? trace.partialRaw : codes.raw;
+    writeYafkDiagnosticMetadata(out, samples, yafkProfile);
+    out << "index,group,cycle,word_index,group_elapsed_ns,payload,p07,p08\n";
     std::size_t index = 0;
     for (const auto& raw : samples) {
         out << index++ << ',' << raw.group << ',' << raw.cycle << ',' << raw.wordIndex << ','
@@ -3195,6 +3228,7 @@ struct BrpTuWindow::Impl {
         const auto runId = QString::fromStdString(run.runId);
         const auto stepId = QString::fromStdString(run.steps.at(currentStage).nodeId);
         const auto diagnosticAddress = QString::fromStdString(address);
+        const auto yafkProfile = diagnosticYafkProfile(discoveredStand);
 #endif
         {
             std::lock_guard<std::mutex> lock(dataMutex);
@@ -3259,7 +3293,7 @@ struct BrpTuWindow::Impl {
         });
         watcher->setFuture(QtConcurrent::run([this, host = scenarioIsdHost, relay, expected
 #if BRP_ENABLE_MANUAL_TESTS
-                                              , captureService, runId, stepId, diagnosticAddress
+                                              , captureService, runId, stepId, diagnosticAddress, yafkProfile
 #endif
         ] {
             DrivenDryResult result;
@@ -3316,7 +3350,7 @@ struct BrpTuWindow::Impl {
             if (captureService && trace.exchangeCount) {
                 try {
                     result.dryDiagnosticPath = saveServiceContactDiagnostic(trace, result.codes,
-                        result.cleanupConfirmed, result.error, runId, stepId, diagnosticAddress, relay, expected);
+                        result.cleanupConfirmed, result.error, runId, stepId, diagnosticAddress, relay, expected, yafkProfile);
                 } catch (const std::exception& error) {
                     result.dryDiagnosticError = QString::fromUtf8(error.what());
                 }
@@ -3945,7 +3979,7 @@ struct BrpTuWindow::Impl {
                     try {
                         paths << saveServiceContactDiagnostic(traces[phase], windows[phase], cleanupConfirmed,
                             failure, diagnosticId, QStringLiteral("relay_%1_phase_%2").arg(route.relay).arg(phase + 1),
-                            address, route.relay, phase == 1 ? 0u : 1u);
+                            address, route.relay, phase == 1 ? 0u : 1u, diagnosticYafkProfile(profile));
                     } catch (const std::exception& error) {
                         paths << QStringLiteral("Диагностика не сохранена: %1").arg(QString::fromUtf8(error.what()));
                     }
@@ -5438,7 +5472,17 @@ struct BrpTuWindow::Impl {
                 out << "\n# mean=" << stats->mean << "\n# median=" << stats->median
                     << "\n# p95=" << stats->p95 << "\n# p99=" << stats->p99
                     << "\n# stddev_codes=" << stats->standardDeviation;
-            out << "\nindex,group,cycle,word_index,group_elapsed_ns,payload,code,"
+            out << '\n';
+            // Use the run snapshot when available; manual diagnostics load the current profile.
+            auto yafkProfile = miltech::yafk::Profile::Unverified;
+            if (!simulation) {
+                try {
+                    yafkProfile = diagnosticYafkProfile(currentStage >= 3 && discoveredStand.IsMap()
+                        ? discoveredStand : loadStand(root));
+                } catch (...) { /* Raw diagnostics are still available. */ }
+            }
+            writeYafkDiagnosticMetadata(out, sample.raw, yafkProfile);
+            out << "index,group,cycle,word_index,group_elapsed_ns,payload,code,"
                    "voltage_v,window_index,window_average_v,raw_error_v,window_error_v,raw_out_of_tolerance\n";
             std::size_t index = 0;
             for (const auto& raw : sample.raw) {
