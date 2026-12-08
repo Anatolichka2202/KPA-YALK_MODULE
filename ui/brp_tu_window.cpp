@@ -534,14 +534,17 @@ YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, Q
     QHash<QString, QString> probeResults;
     QHash<QString, QString> observedIdentities;
     for (int attempt = 0; attempt < 2 && !unresolved.empty(); ++attempt) {
-        QStringList knownPorts, usbPorts;
+        QStringList knownPorts, otherPorts;
         for (const auto& port : QSerialPortInfo::availablePorts()) {
             const auto name = canonicalComPort(port.portName());
-            if (name.compare(excluded, Qt::CaseInsensitive) == 0) continue;
+            if (name.isEmpty() || name.compare(excluded, Qt::CaseInsensitive) == 0) continue;
             if (preferred.contains(name, Qt::CaseInsensitive)) knownPorts.append(name);
-            else if (port.hasVendorIdentifier() || port.hasProductIdentifier()) usbPorts.append(name);
+            else otherPorts.append(name);
         }
-        const auto candidates = knownPorts + usbPorts;
+        // A replacement can appear under any enumerated serial port, not only
+        // a USB port reporting VID/PID. Probe expected ports first.
+        otherPorts.sort(Qt::CaseInsensitive);
+        const auto candidates = knownPorts + otherPorts;
         for (const auto& port : candidates) {
             if (unresolved.empty()) break;
             if (probeResults.contains(port) && probeResults.value(port).isEmpty()) continue;
