@@ -1,29 +1,16 @@
-#include <cfenv>
 #include "bitstream_recover.h"
-#include <cmath>
-#include <algorithm>
-#include <numbers>
 #include "../orbita_core/logger.h"
-#include <cmath>
 namespace orbita {
-
-static constexpr long double FREQ_RATIO = 10.0L / 3.145728L;
-
-static int bankersRound(double value) {
-    double intPart;
-    double frac = std::modf(value, &intPart);
-    if (frac < 0.5) return static_cast<int>(intPart);
-    if (frac > 0.5) return static_cast<int>(intPart + 1.0);
-    // frac == 0.5 → округление к чётному
-    int intVal = static_cast<int>(intPart);
-    return (intVal % 2 == 0) ? intVal : intVal + 1;
-}
 
 int BitstreamRecoverer::calcOutStep(int count) {
     if (count == 0) return 0;
-    long double value = (long double)count / FREQ_RATIO;
-    std::fesetround(FE_TONEAREST);
-    return bankersRound(value);
+    // 3 145 728 бит/с при 10 000 000 отсчётов/с дают отношение 24 576/78 125.
+    // Знаменатель нечётный, поэтому результат между двумя целыми ровно
+    // посередине невозможен. Прибавляем половину знаменателя с округлением вниз.
+    constexpr std::int64_t bitRateRatio = 24576;
+    constexpr std::int64_t sampleRateRatio = 78125;
+    const auto scaled = static_cast<std::int64_t>(count) * bitRateRatio;
+    return static_cast<int>((scaled + sampleRateRatio / 2) / sampleRateRatio);
 }
 
 BitstreamRecoverer::BitstreamRecoverer(FifoBuffer& output_fifo, Polarity polarity)
