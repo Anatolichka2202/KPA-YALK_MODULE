@@ -113,7 +113,8 @@ YAML::Node loadStand(const QDir& root, std::string* digest = nullptr)
 // Only persist the connection of a previously identified device. Device role
 // assignment and replacement are separate from file persistence.
 std::string persistConfirmedConnections(const QDir& root, const YAML::Node& resolved,
-                                        const std::string& digest)
+                                        const std::string& digest,
+                                        const std::array<bool, 2>& replacementConfirmed)
 {
     QLockFile lock(brpPowerLockPath());
     lock.setStaleLockTime(0);
@@ -123,23 +124,36 @@ std::string persistConfirmedConnections(const QDir& root, const YAML::Node& reso
     auto bytes = brp::ui::readProfileRevision(path, QByteArray::fromStdString(digest));
     const auto original = YAML::Load(bytes.toStdString());
     auto expected = YAML::Clone(original);
+    std::size_t roleIndex = 0;
     for (const char* key : {"akip", "stimulus_akip"}) {
+        const bool confirmedReplacement = replacementConfirmed[roleIndex++];
         const auto old = original[key];
         const auto now = resolved[key];
         if (!old.IsMap() || !now.IsMap()) continue;
         if (old["enabled"] && !old["enabled"].as<bool>()) continue;
         const auto before = old["port"].as<std::string>("");
         const auto after = now["port"].as<std::string>("");
-        if (before == after) continue;
-        if (after.empty() || old["serial"].as<std::string>("").empty()
-            || old["serial"].as<std::string>("") != now["serial"].as<std::string>("")
-            || old["expected_idn"].as<std::string>("") != now["expected_idn"].as<std::string>(""))
-            throw std::runtime_error("Изменение подключения не подтверждено идентификатором.");
-        const auto mark = old["port"].Mark();
-        if (!brp::ui::replaceProfileScalar(bytes, mark.line, mark.column,
-                QString::fromStdString(before), QString::fromStdString(after)))
-            throw std::runtime_error("Не удалось безопасно обновить строку подключения в профиле.");
-        expected[key]["port"] = after;
+        const auto previousSerial = old["serial"].as<std::string>("");
+        const auto currentSerial = now["serial"].as<std::string>("");
+        if (before == after && previousSerial == currentSerial) continue;
+        if (after.empty() || currentSerial.empty()
+            || old["expected_idn"].as<std::string>("") != now["expected_idn"].as<std::string>("")
+            || (previousSerial != currentSerial && !confirmedReplacement))
+            throw std::runtime_error("Замена прибора не подтверждена функциональной проверкой.");
+        if (before != after) {
+            const auto mark = old["port"].Mark();
+            if (!brp::ui::replaceProfileScalar(bytes, mark.line, mark.column,
+                    QString::fromStdString(before), QString::fromStdString(after)))
+                throw std::runtime_error("Не удалось безопасно обновить подключение в профиле.");
+            expected[key]["port"] = after;
+        }
+        if (previousSerial != currentSerial) {
+            const auto mark = old["serial"].Mark();
+            if (!brp::ui::replaceProfileScalar(bytes, mark.line, mark.column,
+                    QString::fromStdString(previousSerial), QString::fromStdString(currentSerial)))
+                throw std::runtime_error("Не удалось безопасно обновить серийный номер в профиле.");
+            expected[key]["serial"] = currentSerial;
+        }
     }
     // Ensure the textual patch did not modify any other YAML setting.
     if (YAML::Dump(YAML::Load(bytes.toStdString())) != YAML::Dump(expected))
@@ -1078,6 +1092,7 @@ struct Readiness {
     QString supplyDetail;
     QString stimulusDetail;
     bool stimulusChecked = false;
+    std::array<bool, 2> replacementConfirmed{false, false};
 };
 
 struct BrpPowerProfile {
@@ -1421,7 +1436,10 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         // Recover a dry contact independently of SCPI/VISA operations.
         try { recoverDryOff(host); }
         catch (const std::exception& error) { result.errors[0] = QString::fromUtf8(error.what()); }
-        result.profile = discoverPowerPorts(profile, rs485, &powerDiscoveryDiagnostic);
+        QHash<QString, QString> observedPower;
+        result.profile = discoverPowerPorts(profile, rs485, &powerDiscoveryDiagnostic, &observedPower);
+        result.profile = identifyReplacementPower(root, result.profile, host, rs485,
+                                                   observedPower, &result.replacementConfirmed);
         const auto power = loadPowerProfile(result.profile, rs485);
         tu::hardware::Akip1160 supply(power.device);
         supply.probe();
@@ -2791,7 +2809,8 @@ struct BrpTuWindow::Impl {
             if (std::all_of(result.errors.cbegin(), result.errors.cend(),
                             [](const QString& error) { return error.isEmpty(); })) {
                 try {
-                    const auto savedDigest = persistConfirmedConnections(root, result.profile, standDigest);
+                    const auto savedDigest = persistConfirmedConnections(
+                        root, result.profile, standDigest, result.replacementConfirmed);
                     discoveredStand = result.profile;
                     discoveredStandDigest = savedDigest;
                     page->flow()->setEquipmentStatus(config, true,
