@@ -203,6 +203,34 @@ void testReadinessPresentation()
         "previous equipment result leaked into repeat");
 }
 
+void testIndependentAkipReadiness()
+{
+    TuFlowWidget flow;
+    flow.show();
+    const auto main = QStringLiteral("АКИП основной");
+    const auto active = QStringLiteral("АКИП активный");
+    auto* detail = flow.findChild<QLabel*>("tuReadyDetail");
+    auto* state = flow.findChild<QLabel*>("tuReadyState");
+    require(detail && state, "AKIP readiness widgets missing");
+    flow.beginStandCheck(QStringLiteral("TEST"), {main, active});
+    flow.setEquipmentStatus(main, true, QStringLiteral("Основной источник подтверждён"));
+    require(detail->text().contains(main + QStringLiteral(" · готово"))
+        && detail->text().contains(active + QStringLiteral(" · не проверено")),
+        "unchecked active supply was incorrectly marked ready");
+    flow.setEquipmentStatus(active, false, QStringLiteral("Активный источник не подтверждён"));
+    require(detail->text().contains(main + QStringLiteral(" · готово"))
+        && detail->text().contains(active + QStringLiteral(" · ошибка"))
+        && state->text() == QStringLiteral("СТЕНД НЕ ГОТОВ"),
+        "active failure obscured ready main supply");
+    flow.setEquipmentStatus(active, true, QStringLiteral("Активный источник подтверждён"));
+    require(state->text() == QStringLiteral("СТЕНД ГОТОВ"),
+        "successful repeat did not restore readiness");
+    flow.beginStandCheck(QStringLiteral("TEST"), {main, active});
+    require(detail->text().contains(main + QStringLiteral(" · ожидание"))
+        && detail->text().contains(active + QStringLiteral(" · ожидание")),
+        "AKIP readiness leaked into the next check");
+}
+
 void testTelemetryProfilePresentation()
 {
     // Use the same shipped profile as the application, not a duplicate address list.
@@ -1773,6 +1801,7 @@ int main(int argc, char** argv)
         testIdentityMismatchPresentation();
         testProfileStorage();
         testReadinessPresentation();
+        testIndependentAkipReadiness();
         testTelemetryProfilePresentation();
         testInstrumentPanel();
         testPreviousVoltageRemainsVisible();
