@@ -89,6 +89,11 @@ target_link_libraries(brp_ui
     PUBLIC Qt6::Widgets
     PRIVATE brp_frames tu_hardware yafk_data yaml-cpp Qt6::SerialPort Qt6::Concurrent
 )
+
+if(MINGW)
+    target_compile_options(brp_ui PRIVATE -Wa,-mbig-obj)
+endif()
+
 if(BRP_ENABLE_MANUAL_TESTS)
     target_sources(brp_ui PRIVATE ui/metadata_service.cpp ui/metadata_service.h)
     target_link_libraries(brp_ui PRIVATE Qt6::Sql)
