@@ -5100,10 +5100,13 @@ struct BrpTuWindow::Impl {
             commonCycle = cycle;
             ++commonGroups;
             commonLastGroup = std::chrono::steady_clock::now();
-            for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
-                const auto [check, channel] = tuAddressChannels[i];
-                commonLatest[i] = {};
-                commonLatest[i].consume(words, checks[check], channel);
+            // Overview is best-effort: avoid scanning every address during a measurement.
+            if (!reading && !coverageActive && (commonGroups % 8 == 1)) {
+                for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
+                    const auto [check, channel] = tuAddressChannels[i];
+                    commonLatest[i] = {};
+                    commonLatest[i].consume(words, checks[check], channel);
+                }
             }
         }
         if (!monitorAnalog.isEmpty() && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4
@@ -5169,7 +5172,7 @@ struct BrpTuWindow::Impl {
                 }
             }
         }
-        if (coverageActive) {
+        if (coverageActive && (simulation || (coverageFreshFence && origin && *origin >= *coverageFreshFence))) {
             if (const auto window = coverageWindow.observe(group, cycle, words.size())) {
                 for (auto& point : coverage)
                     point.samples[*window].consume(words, checks[point.check], point.channel);
@@ -5890,6 +5893,7 @@ struct BrpTuWindow::Impl {
             for (const auto& [check, channel] : tuAddressChannels)
                 coverage.push_back({check, channel, {}});
             coverageWindow = {};
+            coverageFreshFence = !simulation && source ? source->freshSampleFence() : std::nullopt;
             coverageActive = true;
             coverageClock.start();
         }
@@ -6556,6 +6560,7 @@ struct BrpTuWindow::Impl {
     unsigned commonGroups = 0, commonGaps = 0;
     int commonOrdinal = -1, commonGroup = 0, commonCycle = 0;
     M16PresenceWindow coverageWindow;
+    std::optional<uint64_t> coverageFreshFence;
     bool coverageActive = false;
     QElapsedTimer coverageClock;
     QVector<double> minimumTrace, maximumTrace;
