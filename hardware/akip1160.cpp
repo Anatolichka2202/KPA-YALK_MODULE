@@ -139,7 +139,6 @@ public:
     std::string identity() const { return exchange("*IDN?", true); }
     double voltageSetpoint() const { return number("VOLT?", "voltage setpoint"); }
     double overvoltageLimit() const { return number("VOLT:LIM?", "overvoltage limit"); }
-    double currentSetpoint() const { return number("CURR?", "current setpoint"); }
     double overcurrentProtection() const { return number("CURR:LIM?", "overcurrent protection"); }
     double measuredVoltage() const { return number("MEAS:VOLT?", "measured voltage"); }
     double measuredCurrent() const { return number("MEAS:CURR?", "measured current"); }
@@ -156,7 +155,6 @@ public:
     void setVoltage(double volts) const { exchange("VOLT " + fixed(volts), false); }
     void setOvervoltageLimit(double volts) const { exchange("VOLT:LIM " + fixed(volts), false); }
     void setOvercurrentProtection(double amperes) const { exchange("CURR:LIM " + fixed(amperes), false); }
-    void setCurrentLimit(double amperes) const { exchange("CURR " + fixed(amperes), false); }
     void setOutput(bool enabled) const { exchange(std::string("OUTP ") + (enabled ? "ON" : "OFF"), false); }
 
 private:
@@ -201,7 +199,6 @@ PowerState Akip1160::readState() const
     auto state = readOutput();
     state.voltageSetpointV = serial_->voltageSetpoint();
     state.overvoltageLimitV = serial_->overvoltageLimit();
-    state.currentSetpointA = serial_->currentSetpoint();
     return state;
 }
 
@@ -235,7 +232,7 @@ void Akip1160::configureProtectionOff(double ovpVolts, double ocpAmperes)
     if (serial_->outputEnabled())
         throw std::runtime_error("АКИП: изменение OVP/OCP запрещено при ON");
     voltageArmed_ = false;
-    currentArmed_ = false;
+    protectionArmed_ = false;
     const double oldOvp = serial_->overvoltageLimit();
     const double oldOcp = serial_->overcurrentProtection();
     const auto near = [](double actual, double expected, double tolerance) {
@@ -252,6 +249,7 @@ void Akip1160::configureProtectionOff(double ovpVolts, double ocpAmperes)
     verifyNear(serial_->overvoltageLimit(), ovpVolts, config_.voltageSetpointToleranceV, "OVP");
     verifyNear(serial_->overcurrentProtection(), ocpAmperes, config_.currentSetpointToleranceA, "OCP");
     if (serial_->outputEnabled()) throw std::runtime_error("АКИП: после настройки защиты не подтверждён OFF");
+    protectionArmed_ = true;
 }
 
 void Akip1160::verifyNear(double actual, double expected, double tolerance,
@@ -289,37 +287,6 @@ void Akip1160::setVoltage(double volts)
     }
 }
 
-void Akip1160::setCurrentLimit(double amperes)
-{
-    if (!std::isfinite(amperes) || amperes < 0.005 || amperes > config_.maximumCurrentA) {
-        throw std::invalid_argument("Ограничение тока АКИП вне разрешённого профилем диапазона");
-    }
-    currentArmed_ = false;
-    try {
-        serial_->setCurrentLimit(amperes);
-        // The write has no device acknowledgement. Allow a bounded interval
-        // for the new setpoint to become visible without relaxing verification.
-        constexpr unsigned readbackAttempts = 3;
-        for (unsigned attempt = 0; attempt < readbackAttempts; ++attempt) {
-            try {
-                const double actual = serial_->currentSetpoint();
-                if (actual <= 0.0)
-                    throw std::runtime_error("АКИП: прочитана нулевая уставка тока при задании "
-                        + std::to_string(amperes) + " А");
-                verifyNear(actual, amperes, config_.currentSetpointToleranceA, "ограничение тока");
-                currentArmed_ = true;
-                return;
-            } catch (const std::exception&) {
-                if (attempt + 1 == readbackAttempts) throw;
-                std::this_thread::sleep_for(std::chrono::milliseconds(150));
-            }
-        }
-    } catch (...) {
-        safeOff();
-        throw;
-    }
-}
-
 void Akip1160::confirmOutputOff()
 {
     const unsigned attempts = std::max(1u, config_.outputConfirmAttempts);
@@ -346,12 +313,12 @@ void Akip1160::setOutput(bool enabled)
         serial_->setOutput(false);
         confirmOutputOff();
         voltageArmed_ = false;
-        currentArmed_ = false;
+        protectionArmed_ = false;
         return;
     }
-    if (!voltageArmed_ || !currentArmed_) {
+    if (!voltageArmed_ || !protectionArmed_) {
         throw std::runtime_error(
-            "Включение АКИП запрещено: текущий запуск должен сначала задать напряжение и ограничение тока");
+            "Включение АКИП запрещено: текущий запуск должен сначала подтвердить OVP/OCP и задать напряжение");
     }
     try {
         serial_->setOutput(true);
@@ -367,7 +334,7 @@ void Akip1160::safeOff() noexcept
 {
     try { serial_->setOutput(false); } catch (...) {}
     voltageArmed_ = false;
-    currentArmed_ = false;
+    protectionArmed_ = false;
 }
 
 } // namespace tu::hardware
