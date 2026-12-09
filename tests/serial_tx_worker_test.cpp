@@ -84,6 +84,27 @@ int main(int argc, char** argv)
         QThread::msleep(30);
         require(packets.load() == completed, "packets generated after worker completion");
 
+        // Finite producer: normal completion must not need a stop signal.
+        stop.store(false);
+        unsigned remaining = 17;
+        SerialTxWorker finite(QString::fromLocal8Bit(slave), 500000, 10, stop, [&] {
+            if (!remaining) return QByteArray{};
+            --remaining;
+            return QByteArray("xyz");
+        }, 2000);
+        finite.start();
+        require(finite.wait(3000), "finite TX did not close");
+        require(!stop.load() && remaining == 0 && finite.lastError().isEmpty(),
+                "finite TX did not complete normally");
+        QByteArray finiteReceived;
+        char finiteBuffer[256];
+        for (;;) {
+            const auto n = read(master, finiteBuffer, sizeof(finiteBuffer));
+            if (n <= 0) break;
+            finiteReceived.append(finiteBuffer, static_cast<qsizetype>(n));
+        }
+        require(finiteReceived.count("xyz") == 17, "finite TX lost or duplicated packets");
+
         // An unresponsive UI or missing decoded reply must never leave TX endless.
         stop.store(false);
         std::atomic_int limitedPackets{0};
