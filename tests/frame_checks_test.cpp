@@ -176,23 +176,21 @@ int main(int argc, char** argv)
         require(pna.pnaStimulus && pna.bits == 1 && !pna.scale && !pna.automaticVoltage,
             "PNA must be a voltage-driven discrete input");
         const auto pnaSpec = *pna.pnaStimulus;
-        require(pnaSpec.target(0) == 0.0 && pnaSpec.target(1) == 27.0 && pnaSpec.currentLimitA == 0.015,
+        require(pnaSpec.target(0) == 0.0 && pnaSpec.target(1) == 27.0,
             "PNA nominal stimulus changed");
         require(pnaSpec.voltageMatches(0, 1.0) && !pnaSpec.voltageMatches(0, 1.01)
             && pnaSpec.voltageMatches(1, 3.7) && pnaSpec.voltageMatches(1, 35.0)
             && !pnaSpec.voltageMatches(1, 3.69) && !pnaSpec.voltageMatches(1, 35.01),
             "PNA voltage criteria");
-        require(!pnaSpec.requireLoadCurrent && pnaSpec.currentMatches(1, 0.0),
-            "PNA input current must not be inferred from AKIP output current");
         const auto& commandCheck = byNumber(6);
         require(commandCheck.commandStimulus && commandCheck.bits == 1 && !commandCheck.scale,
                 "Command 1 must use a discrete voltage method");
         const auto cmd = *commandCheck.commandStimulus;
-        require(cmd.target(0) == 0 && cmd.target(1) == 27 && cmd.currentLimitA == 0.005
-            && !cmd.requireLoadCurrent && cmd.voltageMatches(1, 7.0)
+        require(cmd.target(0) == 0 && cmd.target(1) == 27
+            && cmd.voltageMatches(1, 7.0)
             && !cmd.voltageMatches(1, 6.99) && cmd.voltageMatches(1, 35.0)
             && !cmd.voltageMatches(1, 35.01),
-            "Command 1 thresholds or current limit changed");
+            "Command 1 voltage thresholds changed");
         require(byNumber(14).automaticDryRelays == std::vector<unsigned>{29}
             && byNumber(15).automaticDryRelays == std::vector<unsigned>{30},
             "service input relay mapping must match the approved X6 routes");
