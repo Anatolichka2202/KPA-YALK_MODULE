@@ -402,7 +402,8 @@ std::string IsdRouter::probe()
 }
 
 unsigned IsdRouter::prepareYagr(unsigned type2Last, unsigned type3Last, unsigned dacLast,
-                               unsigned commandGapMs, IsdPreparationProgress* progress)
+                               unsigned commandGapMs, IsdPreparationProgress* progress,
+                               const std::function<void(unsigned, unsigned)>& onProgress)
 {
     if (!type2Last || type2Last > 64 || !type3Last || type3Last > 96
         || !dacLast || dacLast > 96 || commandGapMs < 20 || commandGapMs > 50)
@@ -431,6 +432,7 @@ unsigned IsdRouter::prepareYagr(unsigned type2Last, unsigned type3Last, unsigned
             throw;
         }
         ++state.acknowledged;
+        if (onProgress) onProgress(state.acknowledged, total);
         if (state.acknowledged < total)
             std::this_thread::sleep_for(std::chrono::milliseconds(commandGapMs));
     }
