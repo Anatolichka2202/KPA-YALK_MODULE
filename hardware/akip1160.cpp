@@ -242,12 +242,12 @@ void Akip1160::configureProtectionOff(double ovpVolts, double ocpAmperes)
         if (serial_->outputEnabled()) throw std::runtime_error("АКИП: выход включился перед настройкой OVP");
         serial_->setOvervoltageLimit(ovpVolts);
     }
-    if (!near(oldOcp, ocpAmperes, config_.currentSetpointToleranceA)) {
+    if (!near(oldOcp, ocpAmperes, config_.currentProtectionToleranceA)) {
         if (serial_->outputEnabled()) throw std::runtime_error("АКИП: выход включился перед настройкой OCP");
         serial_->setOvercurrentProtection(ocpAmperes);
     }
     verifyNear(serial_->overvoltageLimit(), ovpVolts, config_.voltageSetpointToleranceV, "OVP");
-    verifyNear(serial_->overcurrentProtection(), ocpAmperes, config_.currentSetpointToleranceA, "OCP");
+    verifyNear(serial_->overcurrentProtection(), ocpAmperes, config_.currentProtectionToleranceA, "OCP");
     if (serial_->outputEnabled()) throw std::runtime_error("АКИП: после настройки защиты не подтверждён OFF");
     protectionArmed_ = true;
 }
