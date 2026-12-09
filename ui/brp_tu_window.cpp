@@ -1562,10 +1562,10 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         result.mainChecked = true;
         // Основной управляемый источник включается только после запуска прогона,
         // не при открытии экрана готовности.
-        result.supplyDetail = QStringLiteral("АКИП основной · %1").arg(QString::fromStdString(power.device.portName));
+        result.supplyDetail = QStringLiteral("Генератор питания найден %1").arg(QString::fromStdString(power.device.portName));
         const YAML::Node stimulus = result.profile["stimulus_akip"];
         result.stimulusDetail = stimulus && stimulus["enabled"].as<bool>(true)
-            ? QStringLiteral("АКИП активный · %1").arg(QString::fromStdString(stimulus["port"].as<std::string>()))
+            ? QStringLiteral("Генератор тестового напряжения найден %1").arg(QString::fromStdString(stimulus["port"].as<std::string>()))
             : QStringLiteral("Активный АКИП отключён в профиле");
     } catch (const std::exception& exception) {
         if (result.errors[0].isEmpty() && result.errors[2].isEmpty() && result.errors[4].isEmpty())
@@ -2907,9 +2907,7 @@ struct BrpTuWindow::Impl {
                         root, result.profile, standDigest, result.replacementConfirmed);
                     discoveredStand = result.profile;
                     discoveredStandDigest = savedDigest;
-                    page->flow()->setEquipmentStatus(config, true,
-                        savedDigest == standDigest ? QStringLiteral("Профиль актуален")
-                                                   : QStringLiteral("Подтверждённые подключения сохранены"));
+                    page->flow()->setEquipmentStatus(config, true);
                 } catch (const std::exception& error) {
                     page->flow()->setEquipmentStatus(config, false, QString::fromUtf8(error.what()));
                 }
