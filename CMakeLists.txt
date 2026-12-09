@@ -116,10 +116,23 @@ if(BRP_ENABLE_MANUAL_TESTS)
     )
 endif()
 list(TRANSFORM brp_runtime_files PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+# The stand profile is mutable runtime configuration, not a generated resource.
+# Seed it only when absent. Rebuilding must not erase discovered connections.
+set(brp_refresh_files ${brp_runtime_files})
+list(REMOVE_ITEM brp_refresh_files "${CMAKE_CURRENT_SOURCE_DIR}/data/stand_brp.yaml")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/seed_brp_stand.cmake" CONTENT [=[
+if(NOT EXISTS "${destination}/stand_brp.yaml")
+    file(COPY "${source}" DESTINATION "${destination}")
+endif()
+]=] @ONLY)
 add_custom_target(brp_runtime_data ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:tu_app>/data"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${brp_runtime_files} "$<TARGET_FILE_DIR:tu_app>/data"
+        ${brp_refresh_files} "$<TARGET_FILE_DIR:tu_app>/data"
+    COMMAND ${CMAKE_COMMAND}
+        "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/data/stand_brp.yaml"
+        "-Ddestination=$<TARGET_FILE_DIR:tu_app>/data"
+        -P "${CMAKE_CURRENT_BINARY_DIR}/seed_brp_stand.cmake"
     DEPENDS tu_app
     VERBATIM
 )
