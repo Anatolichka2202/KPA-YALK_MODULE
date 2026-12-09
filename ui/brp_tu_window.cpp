@@ -1234,7 +1234,7 @@ QString stopBrpPower(const tu::hardware::AkipConfig& config)
 // Physically establish the roles of newly observed supplies before updating
 // their serials in the existing stand profile. Never infer wiring from COM order.
 YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discovered,
-                                    const QString& host, const QString& rs485,
+                                    const QString& rs485,
                                     const QHash<QString, QString>& observed,
                                     std::array<bool, 2>* replacementConfirmed,
                                     bool* identifyingActive,
@@ -1544,7 +1544,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         bool identifyingActive = false;
         announce(QStringLiteral("Проверка назначения источников питания"));
         try {
-            result.profile = identifyReplacementPower(root, result.profile, host, rs485,
+            result.profile = identifyReplacementPower(root, result.profile, rs485,
                 observedPower, &result.replacementConfirmed, &identifyingActive,
                 reportOperation, ensureIsdReset);
             // If identity was already known, readiness still establishes the
