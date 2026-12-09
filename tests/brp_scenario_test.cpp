@@ -532,7 +532,7 @@ void testAkipOutputStatusWithoutCurrentTelemetry()
     require(commands == QList<QByteArray>{"MEAS:VOLT?", "MEAS:CURR?", "OUTP?", "OUTP?"},
             "AKIP output confirmation queried voltage or current diagnostics");
 }
-void testAkipCurrentSetpointReadbackRetry()
+void testAkipProtectionAndVoltageWithoutWorkingCurrentSetpoint()
 {
     const int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
     require(master >= 0, "cannot create AKIP PTY");
@@ -544,21 +544,18 @@ void testAkipCurrentSetpointReadbackRetry()
     tu::hardware::AkipConfig config;
     config.portName = slave;
     config.timeoutMilliseconds = 300;
+    config.overvoltageLimitV = 42.0;
     auto verification = QtConcurrent::run([config] {
         tu::hardware::Akip1160 supply(config, true);
-        supply.setCurrentLimit(0.010);
-        try {
-            supply.setCurrentLimit(0.010);
-        } catch (const std::exception&) {
-            return true;
-        }
-        return false;
+        supply.configureProtectionOff(42.0, 0.005);
+        supply.setVoltage(1.0);
+        supply.setOutput(true);
+        return supply.outputEnabled();
     });
 
     QByteArray pending;
     QList<QByteArray> commands;
-    int writes = 0;
-    int reads = 0;
+    bool outputOn = false;
     require(waitUntil([&] {
         char buffer[128];
         const auto count = read(master, buffer, sizeof(buffer));
@@ -567,22 +564,24 @@ void testAkipCurrentSetpointReadbackRetry()
             const auto command = pending.left(newline).trimmed();
             pending.remove(0, newline + 1);
             commands.append(command);
-            if (command == "CURR 0.010") {
-                ++writes;
-                reads = 0;
-            } else if (command == "CURR?") {
-                ++reads;
-                const QByteArray reply = writes == 1 && reads >= 2 ? "0.010\n" : "0.000\n";
+            QByteArray reply;
+            if (command == "*IDN?") reply = "Vendor,AKIP-1160/6,TEST,FV:1.0\n";
+            else if (command == "OUTP?") reply = outputOn ? "ON\n" : "OFF\n";
+            else if (command == "VOLT:LIM?") reply = "42.000\n";
+            else if (command == "CURR:LIM?") reply = "0.005\n";
+            else if (command == "VOLT?") reply = "1.000\n";
+            else if (command == "OUTP ON") outputOn = true;
+            if (!reply.isEmpty())
                 require(write(master, reply.constData(), static_cast<std::size_t>(reply.size())) == reply.size(),
-                        "cannot send current setpoint reply");
-            }
+                        "cannot send AKIP PTY reply");
         }
         return verification.isFinished();
-    }, 5000), "AKIP current setpoint retry timed out");
-    require(verification.result(), "persistent zero was accepted as current setpoint");
-    require(commands == QList<QByteArray>{"CURR 0.010", "CURR?", "CURR?",
-                "CURR 0.010", "CURR?", "CURR?", "CURR?", "OUTP OFF"},
-            "setpoint retry did not preserve strict confirmation and safe shutdown");
+    }, 5000), "AKIP protection/voltage sequence timed out");
+    require(verification.result(), "AKIP did not enable after OVP/OCP and voltage confirmation");
+    require(std::none_of(commands.begin(), commands.end(), [](const QByteArray& command) {
+        return command == "CURR?" || (command.startsWith("CURR ") && !command.startsWith("CURR:LIM "));
+    }), "working-current CURR command must not be issued");
+    require(commands.contains("CURR:LIM?"), "OCP was not verified");
 }
 #endif
 
@@ -1884,7 +1883,7 @@ int main(int argc, char** argv)
         testStageSections();
 #ifdef Q_OS_LINUX
         testAkipOutputStatusWithoutCurrentTelemetry();
-        testAkipCurrentSetpointReadbackRetry();
+        testAkipProtectionAndVoltageWithoutWorkingCurrentSetpoint();
 #endif
         testIsdPreparation();
 #if BRP_ENABLE_MANUAL_TESTS
