@@ -158,6 +158,8 @@ void testProfileStorage()
         "confirmed serial replacement damaged the existing YAML line");
 }
 
+void saveHmiScreenshot(QWidget& window, const QString& name);
+
 void testReadinessPresentation()
 {
     TuFlowWidget flow;
@@ -216,6 +218,26 @@ void testReadinessPresentation()
     require(!start->isVisible() && !detail->text().contains(QStringLiteral("идентификатор A"))
         && !detail->text().contains(QStringLiteral(" · готово")),
         "previous equipment result leaked into repeat");
+
+    const QStringList equipment{QStringLiteral("Подключение"), QStringLiteral("ИСД"),
+        QStringLiteral("В7"), QStringLiteral("АКИП основной"), QStringLiteral("АКИП активный"),
+        QStringLiteral("Е20-10"), QStringLiteral("Конфигурация")};
+    flow.resize(1100, 700);
+    flow.beginStandCheck(QStringLiteral("TEST"), equipment);
+    for (const auto& code : equipment) {
+        const auto found = code == QStringLiteral("АКИП основной")
+            ? QStringLiteral("Генератор питания найден COM9")
+            : code == QStringLiteral("АКИП активный")
+                ? QStringLiteral("Генератор тестового напряжения найден COM14") : QString{};
+        flow.setEquipmentStatus(code, true, found);
+    }
+    require(detail->text() == QStringLiteral(
+        "АЦП найден\nВольтметр найден\nГенератор питания найден COM9\n"
+        "Генератор тестового напряжения найден COM14\nНастройки загружены"),
+        "successful BRP readiness must contain exactly five operator-facing lines");
+    require(start->isVisible() && !progressDetail->isVisible(),
+        "successful BRP readiness retained redundant progress text");
+    saveHmiScreenshot(flow, QStringLiteral("00_ready_fixture"));
 }
 
 void testIndependentAkipReadiness()
