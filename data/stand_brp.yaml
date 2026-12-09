@@ -1,6 +1,5 @@
 schema: 1
 # Профиль интерпретации ЯФК, а не идентификатор прошивки.
-.
 # УБРАТЬ ЛИШНИЕ ПОЛЯ. СДЕЛАТЬ ЕДИНЫЙ СТАНДАРТ
 yafk:
   interpretation_profile: astra-init-adaptive-dev-v1
