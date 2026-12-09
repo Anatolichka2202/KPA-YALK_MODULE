@@ -67,7 +67,8 @@ public:
 
     std::string probe();
     unsigned prepareYagr(unsigned type2Last, unsigned type3Last, unsigned dacLast,
-                         unsigned commandGapMs, IsdPreparationProgress* progress = nullptr);
+                         unsigned commandGapMs, IsdPreparationProgress* progress = nullptr,
+                         const std::function<void(unsigned, unsigned)>& onProgress = {});
     void setSwitch(unsigned type, unsigned channel, bool enabled);
     bool pulseSwitch(unsigned type, unsigned channel, unsigned milliseconds,
                      const std::atomic_bool& cancelled);
