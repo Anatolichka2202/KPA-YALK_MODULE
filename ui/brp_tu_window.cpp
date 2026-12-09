@@ -3014,7 +3014,7 @@ struct BrpTuWindow::Impl {
             yasmMode ? "ЯСМ · сверка внешнего теста" : "RS-485 · счётчик 0–1023", input->requirement});
         if (yasmMode) run.steps.back().equipmentGroup = "ЯСМ";
         run.steps.push_back({"isd_off", "Сброс ИСД · ЦАП OFF", {}});
-        run.steps.push_back({"m16_coverage", "M16 · наличие адресов БРП за два цикла",
+        run.steps.push_back({"m16_coverage", "M16 · наличие адресов БРП",
             "3.2.1.6–3.2.1.13"});
         voltagePoints.clear();
         pointTargets.clear();
