@@ -82,6 +82,12 @@ void SerialTxWorker::run()
                     loop.quit();
                     return;
                 }
+                // Empty packet is the finite producer's end-of-stream marker.
+                // bytesToWrite() was checked above; do not discard normal TX.
+                if (packet.isEmpty()) {
+                    loop.quit();
+                    return;
+                }
                 if (port.write(packet) != packet.size()) {
                     setError(QStringLiteral("Не удалось записать всю порцию в COM-порт: %1")
                                  .arg(port.errorString()));
@@ -100,7 +106,8 @@ void SerialTxWorker::run()
             loop.exec();
         }
         timer.stop();
-        port.clear(QSerialPort::Output);
+        if (stopRequested_.load() || !lastError().isEmpty())
+            port.clear(QSerialPort::Output);
         port.close();
     } catch (const std::exception& e) {
         setError(QStringLiteral("Ошибка потока COM: %1").arg(QString::fromUtf8(e.what())));
