@@ -224,7 +224,7 @@ double Akip1160::overcurrentProtection() const
 void Akip1160::configureProtectionOff(double ovpVolts, double ocpAmperes)
 {
     if (!std::isfinite(ovpVolts) || ovpVolts <= 0 || ovpVolts > config_.maximumVoltageV
-        || !std::isfinite(ocpAmperes) || ocpAmperes < 0.005 || ocpAmperes > config_.maximumCurrentA)
+        || !std::isfinite(ocpAmperes) || ocpAmperes < 0.5 || ocpAmperes > config_.maximumCurrentA)
         throw std::invalid_argument("АКИП: неверные уставки OVP/OCP в профиле");
     // Проверка идентичности и OFF перед записью. Не снимаем защиту и не
     // включаем выход из процедуры готовности.
