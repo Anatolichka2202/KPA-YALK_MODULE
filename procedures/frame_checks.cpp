@@ -80,13 +80,6 @@ bool PnaStimulus::voltageMatches(unsigned expected, double volts) const noexcept
         : expected == 1 && volts >= highMinVoltageV && volts <= 35.0);
 }
 
-bool PnaStimulus::currentMatches(unsigned expected, double amperes) const noexcept
-{
-    if (!requireLoadCurrent) return true;
-    return std::isfinite(amperes) && (expected == 0 ? std::abs(amperes) <= 0.015
-        : expected == 1 && amperes >= 0.007 && amperes <= 0.015);
-}
-
 bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
                           const std::atomic_bool& cancelled, unsigned timeoutMs,
                           unsigned pollMs, unsigned consecutiveSamples)
@@ -370,22 +363,19 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
             }
         }
         if (const auto pna = node["pna_stimulus"]) {
-            const PnaStimulus spec{pna["high_voltage_v"].as<double>(),
-                pna["current_limit_a"].as<double>(), 3.7, false};
+            const PnaStimulus spec{pna["high_voltage_v"].as<double>(), 3.7};
             if (check.number != 2 || check.bits != 1 || check.automaticVoltage || check.scale
                 || check.addresses != std::vector<std::string>{"M16P1A30B31T05P08"}
                 || check.relayRoutes.size() != 1
                 || check.relayRoutes.front().connector != 6
                 || check.relayRoutes.front().signalRelay != 34 || check.relayRoutes.front().returnRelay != 38
                 || check.relayRoutes.front().sourceBusRelay || check.relayRoutes.front().targetBusRelay
-                || !std::isfinite(spec.highVoltageV) || spec.highVoltageV < 3.7 || spec.highVoltageV > 35.0
-                || !std::isfinite(spec.currentLimitA) || spec.currentLimitA < 0.007 || spec.currentLimitA > 0.015)
+                || !std::isfinite(spec.highVoltageV) || spec.highVoltageV < 3.7 || spec.highVoltageV > 35.0)
                 throw std::runtime_error("Некорректная автоматическая методика ПНА.");
             check.pnaStimulus = spec;
         }
         if (const auto command = node["command_stimulus"]) {
-            const PnaStimulus spec{command["high_voltage_v"].as<double>(),
-                command["current_limit_a"].as<double>(), 7.0, false};
+            const PnaStimulus spec{command["high_voltage_v"].as<double>(), 7.0};
             if (check.number != 6 || check.bits != 1 || check.automaticVoltage || check.scale
                 || check.addresses != std::vector<std::string>{"M16P1A30B40C11T05P04"}
                 || check.relayRoutes.size() != 1
@@ -393,8 +383,7 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
                 || check.relayRoutes.front().signalRelay != 33
                 || check.relayRoutes.front().returnRelay != 37
                 || check.relayRoutes.front().sourceBusRelay || check.relayRoutes.front().targetBusRelay
-                || !std::isfinite(spec.highVoltageV) || spec.highVoltageV < 7.0 || spec.highVoltageV > 35.0
-                || !std::isfinite(spec.currentLimitA) || spec.currentLimitA < 0.005 || spec.currentLimitA > 0.015)
+                || !std::isfinite(spec.highVoltageV) || spec.highVoltageV < 7.0 || spec.highVoltageV > 35.0)
                 throw std::runtime_error("Некорректная автоматическая методика Команда 1.");
             check.commandStimulus = spec;
         }
