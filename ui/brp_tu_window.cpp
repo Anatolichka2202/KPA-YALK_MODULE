@@ -1236,7 +1236,8 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
                                     const QString& host, const QString& rs485,
                                     const QHash<QString, QString>& observed,
                                     std::array<bool, 2>* replacementConfirmed,
-                                    bool* identifyingActive)
+                                    bool* identifyingActive,
+                                    const std::function<void(const QString&)>& reportOperation)
 {
     auto resolved = YAML::Clone(discovered);
     const bool mainKnown = !canonicalComPort(QString::fromStdString(
@@ -1281,7 +1282,11 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
         const auto baseline = isdBaseline(resolved);
         tu::hardware::IsdRouter isd({host.toStdString()});
         tu::hardware::IsdPreparationProgress progress;
-        isd.prepareYagr(baseline[0], baseline[1], baseline[2], baseline[3], &progress);
+        isd.prepareYagr(baseline[0], baseline[1], baseline[2], baseline[3], &progress,
+            [&](unsigned acknowledged, unsigned total) {
+                if (reportOperation && (acknowledged == total || acknowledged % 4 == 0))
+                    reportOperation(QStringLiteral("Сброс ИСД: %1/%2").arg(acknowledged).arg(total));
+            });
     };
     const auto checkedOff = [](tu::hardware::Akip1160& supply,
                                const tu::hardware::AkipConfig& config) {
@@ -1291,8 +1296,7 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
         clearPendingPowerOff(config);
     };
     const auto checkActive = [&](const Candidate& candidate) {
-        // The fixture-specific baseline must be acknowledged before a 1 V stimulus.
-        resetIsd();
+        // The common ISD baseline was acknowledged once for this discovery cycle.
         auto config = akipDevice(activeNode);
         config.portName = candidate.port.toStdString();
         config.expectedSerial = candidate.serial.toStdString();
@@ -1350,7 +1354,6 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
         if (!offError.isEmpty())
             throw std::runtime_error(QStringLiteral("АКИП: OFF не подтверждён: %1").arg(offError).toStdString());
         clearPendingPowerOff(power.device);
-        resetIsd();
         if (!started.error.isEmpty()) throw std::runtime_error(started.error.toStdString());
         // The agreed functional discriminator is a load current above 300 mA.
         return started.state.outputEnabled && std::isfinite(started.state.measuredCurrentA)
@@ -1366,7 +1369,17 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
         std::optional<Candidate> match;
         for (const auto& candidate : candidates) {
             if (candidate.port.compare(skipPort, Qt::CaseInsensitive) == 0) continue;
-            if (!check(candidate)) continue;
+            bool passed = false;
+            for (unsigned attempt = 0; attempt < 2; ++attempt) {
+                try {
+                    passed = check(candidate);
+                    break;
+                } catch (const std::exception&) {
+                    if (attempt == 1) throw;
+                    if (reportOperation) reportOperation(QStringLiteral("Повтор проверки источника: попытка 2/2"));
+                }
+            }
+            if (!passed) continue;
             if (match) throw std::runtime_error("Несколько источников подтвердили одну роль. Автосохранение запрещено.");
             match = candidate;
         }
@@ -1377,6 +1390,8 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
     // Known main: only test the unknown active supply. Known active:
     // test the main load response, then reset the ISD.
     // Both unknown: reset the ISD, find active by 1 V/V7, then main by load.
+    // One acknowledged baseline for the entire functional identification pass.
+    resetIsd();
     QString assignedActivePort = activePort;
     if (!activeKnown) {
         const auto selected = uniquePassing(checkActive, mainPort);
@@ -1501,7 +1516,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         announce(QStringLiteral("Проверка назначения источников питания"));
         try {
             result.profile = identifyReplacementPower(root, result.profile, host, rs485,
-                observedPower, &result.replacementConfirmed, &identifyingActive);
+                observedPower, &result.replacementConfirmed, &identifyingActive, reportOperation);
         } catch (const std::exception& error) {
             if (identifyingActive) {
                 result.stimulusChecked = true;
