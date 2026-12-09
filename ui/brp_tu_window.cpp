@@ -683,9 +683,6 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
         const auto stimulus = profile["stimulus_akip"];
         auto config = akipDevice(stimulus);
         config.overvoltageLimitV = stimulus["ovp_v"].as<double>();
-        const auto limit = stimulus["analog_current_limit_a"].as<double>();
-        if (limit != 0.005)
-            throw std::runtime_error("Для автоматических аналоговых точек требуется ограничение тока 5 мА.");
         if (!std::isfinite(target) || target < 0 || target > 40)
             throw std::runtime_error("Уставка выходит за границы автоматической проверки 0–40 В.");
         const auto timeoutMs = stimulus["settle_timeout_ms"].as<unsigned>(18000);
@@ -758,9 +755,9 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                 result.cleanupPending = true;
             },
             [&] {
-                publish(result, QStringLiteral("Задаются напряжение и ограничение тока АКИП."));
+                publish(result, QStringLiteral("Задаётся напряжение АКИП; OVP/OCP проверяются перед включением."));
                 mark("akip_setpoint_started", target);
-                supply.setCurrentLimit(limit);
+                supply.configureProtectionOff(stimulus["ovp_v"].as<double>(), stimulus["ocp_a"].as<double>());
                 supply.setVoltage(target);
                 mark("akip_setpoint_sent", target);
             },
@@ -935,7 +932,7 @@ DrivenAnalogResult driveDiscreteVoltagePoint(const QDir& root, const YAML::Node&
                 result.cleanupPending = true;
             },
             [&] {
-                supply.setCurrentLimit(spec.currentLimitA);
+                supply.configureProtectionOff(stimulus["ovp_v"].as<double>(), stimulus["ocp_a"].as<double>());
                 supply.setVoltage(target);
             },
             [&](bool on) { isd.setSwitch(2, route.returnRelay, on); },
@@ -1107,7 +1104,6 @@ struct Readiness {
 struct BrpPowerProfile {
     tu::hardware::AkipConfig device;
     double voltage;
-    double currentLimit;
     double overcurrentProtection;
     double nominalWindow;
     unsigned settleMs;
@@ -1131,7 +1127,6 @@ BrpPowerProfile loadPowerProfile(const YAML::Node& stand, const QString& rs485)
     // этим выходом и не должна менять его уставки либо отключать при остановке.
     if (profile.external) return profile;
     profile.voltage = power["voltage_v"].as<double>(0.0);
-    profile.currentLimit = power["current_limit_a"].as<double>(0.0);
     profile.device.overvoltageLimitV = power["ovp_v"].as<double>(0.0);
     profile.overcurrentProtection = power["ocp_a"].as<double>(0.0);
     profile.nominalWindow = power["nominal_window_v"].as<double>(0.4);
@@ -1141,10 +1136,9 @@ BrpPowerProfile loadPowerProfile(const YAML::Node& stand, const QString& rs485)
     profile.device.maximumVoltageV = 40.0;
     profile.device.maximumCurrentA = 2.0;
     if (!(profile.voltage >= 24 && profile.voltage <= 35
-          && profile.currentLimit >= 0.005 && profile.currentLimit <= 1.5
           && profile.device.overvoltageLimitV >= profile.voltage
           && profile.device.overvoltageLimitV <= 40
-          && profile.overcurrentProtection >= profile.currentLimit
+          && profile.overcurrentProtection >= 0.005
           && profile.overcurrentProtection <= 2
           && profile.nominalWindow > 0 && profile.nominalWindow <= 1
           && profile.settleMs <= 5000))
@@ -1160,10 +1154,9 @@ struct PowerStartResult {
 
 void requireExternalPower(const tu::hardware::AkipConfig& device, const tu::hardware::PowerState& state)
 {
-    if (state.outputEnabled && state.measuredVoltageV >= 24 && state.measuredVoltageV <= 35
-        && state.measuredCurrentA >= 0 && state.measuredCurrentA <= 1.5)
+    if (state.outputEnabled && state.measuredVoltageV >= 24 && state.measuredVoltageV <= 35)
         return;
-    const auto reason = QStringLiteral("Основной АКИП %1: выход %2, %3 В, %4 А. Нужен включённый выход, 24–35 В и ток до 1,5 А.")
+    const auto reason = QStringLiteral("Основной АКИП %1: выход %2, %3 В, фактический ток %4 А. Нужен включённый выход и 24–35 В.")
         .arg(QString::fromStdString(device.portName), state.outputEnabled ? QStringLiteral("ON") : QStringLiteral("OFF"))
         .arg(state.measuredVoltageV, 0, 'f', 3).arg(state.measuredCurrentA, 0, 'f', 3);
     throw std::runtime_error(reason.toUtf8().toStdString());
@@ -1173,15 +1166,12 @@ void requireManagedPower(const BrpPowerProfile& profile, const tu::hardware::Pow
 {
     if (state.outputEnabled && std::isfinite(state.measuredVoltageV)
         && state.measuredVoltageV >= 24 && state.measuredVoltageV <= 35
-        && std::abs(state.measuredVoltageV - profile.voltage) <= profile.nominalWindow
-        && std::isfinite(state.measuredCurrentA) && state.measuredCurrentA >= 0
-        && state.measuredCurrentA <= profile.currentLimit + profile.device.currentSetpointToleranceA)
+        && std::abs(state.measuredVoltageV - profile.voltage) <= profile.nominalWindow)
         return;
-    throw std::runtime_error(QStringLiteral("Основной АКИП: выход %1, %2 В, %3 А; ожидается %4 ± %5 В, ток до %6 А.")
+    throw std::runtime_error(QStringLiteral("Основной АКИП: выход %1, %2 В, фактический ток %3 А; ожидается %4 ± %5 В.")
         .arg(state.outputEnabled ? QStringLiteral("ON") : QStringLiteral("OFF"))
         .arg(state.measuredVoltageV, 0, 'f', 3).arg(state.measuredCurrentA, 0, 'f', 3)
-        .arg(profile.voltage, 0, 'f', 3).arg(profile.nominalWindow, 0, 'f', 3)
-        .arg(profile.currentLimit, 0, 'f', 3).toUtf8().toStdString());
+        .arg(profile.voltage, 0, 'f', 3).arg(profile.nominalWindow, 0, 'f', 3).toUtf8().toStdString());
 }
 
 PowerStartResult startBrpPower(const BrpPowerProfile& profile, const std::atomic_bool& cancelled)
@@ -1196,13 +1186,12 @@ PowerStartResult startBrpPower(const BrpPowerProfile& profile, const std::atomic
             requireExternalPower(profile.device, result.state);
             return result;
         }
-        // Сначала выключаем и подтверждаем выход. Затем задаём обе уставки
-        // и включаем по той же последовательности, что в процедуре УБСИ.
+        // Сначала выключаем и подтверждаем выход. Затем подтверждаем OVP/OCP,
+        // задаём только напряжение и включаем источник.
         result.needsOff = true;
         supply.setOutput(false);
         if (cancelled.load()) return result;
         supply.configureProtectionOff(profile.device.overvoltageLimitV, profile.overcurrentProtection);
-        supply.setCurrentLimit(profile.currentLimit);
         supply.setVoltage(profile.voltage);
         if (cancelled.load()) return result;
         supply.setOutput(true);
@@ -1298,9 +1287,6 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
         supply.probe();
         if (supply.outputEnabled())
             throw std::runtime_error("При идентификации активного АКИП выход должен быть OFF.");
-        const auto currentLimit = activeNode["analog_current_limit_a"].as<double>();
-        if (currentLimit != 0.005)
-            throw std::runtime_error("Нет подтверждённого ограничения тока идентификации 5 мА.");
         supply.configureProtectionOff(activeNode["ovp_v"].as<double>(),
                                       activeNode["ocp_a"].as<double>());
         // Prepare a single clean VISA session while the stimulus is OFF.
@@ -1310,7 +1296,6 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
         tu::hardware::prepareV7Session(meterSession);
         rememberPendingPowerOff(config);
         try {
-            supply.setCurrentLimit(currentLimit);
             supply.setVoltage(1.0);
             supply.setOutput(true);
             const auto timeout = activeNode["settle_timeout_ms"].as<unsigned>(18000);
@@ -3275,8 +3260,8 @@ struct BrpTuWindow::Impl {
             || !discoveredStand.IsMap()) return false;
         const YAML::Node profile = discoveredStand;
         const auto stimulus = profile["stimulus_akip"];
-        return stimulus && stimulus["enabled"].as<bool>(true) && stimulus["analog_current_limit_a"] &&
-            stimulus["port"].as<std::string>("").size() != 0;
+        return stimulus && stimulus["enabled"].as<bool>(true)
+            && stimulus["port"].as<std::string>("").size() != 0;
     }
 
     QString digitalInstruction(std::size_t check, int expected) const
@@ -3669,7 +3654,6 @@ struct BrpTuWindow::Impl {
                 value.attributes = {{"min", std::to_string(result.codes.minimum)}, {"max", std::to_string(result.codes.maximum)},
                     {"samples", std::to_string(result.codes.count)}, {"target_v", std::to_string(spec.target(expected))},
                     {"v7_before_v", std::to_string(*result.before)}, {"v7_after_v", std::to_string(*result.after)},
-                    {"current_limit_a", std::to_string(spec.currentLimitA)},
                     {"verification_scope", "functional"}, {"input_current_verified", "no"},
                     {"stimulus_on_confirmed", "yes"}, {"route_off_confirmed", "yes"}};
 #if BRP_ENABLE_MANUAL_TESTS
