@@ -233,19 +233,12 @@ void Akip1160::configureProtectionOff(double ovpVolts, double ocpAmperes)
         throw std::runtime_error("АКИП: изменение OVP/OCP запрещено при ON");
     voltageArmed_ = false;
     protectionArmed_ = false;
-    const double oldOvp = serial_->overvoltageLimit();
-    const double oldOcp = serial_->overcurrentProtection();
-    const auto near = [](double actual, double expected, double tolerance) {
-        return std::isfinite(actual) && std::abs(actual - expected) <= tolerance;
-    };
-    if (!near(oldOvp, ovpVolts, config_.voltageSetpointToleranceV)) {
-        if (serial_->outputEnabled()) throw std::runtime_error("АКИП: выход включился перед настройкой OVP");
-        serial_->setOvervoltageLimit(ovpVolts);
-    }
-    if (!near(oldOcp, ocpAmperes, config_.currentProtectionToleranceA)) {
-        if (serial_->outputEnabled()) throw std::runtime_error("АКИП: выход включился перед настройкой OCP");
-        serial_->setOvercurrentProtection(ocpAmperes);
-    }
+    // Preparation owns these protection settings: always write the approved
+    // profile values. Readback is verification only, never the source of truth.
+    if (serial_->outputEnabled())
+        throw std::runtime_error("АКИП: выход включился перед настройкой OVP/OCP");
+    serial_->setOvervoltageLimit(ovpVolts);
+    serial_->setOvercurrentProtection(ocpAmperes);
     verifyNear(serial_->overvoltageLimit(), ovpVolts, config_.voltageSetpointToleranceV, "OVP");
     verifyNear(serial_->overcurrentProtection(), ocpAmperes, config_.currentProtectionToleranceA, "OCP");
     if (serial_->outputEnabled()) throw std::runtime_error("АКИП: после настройки защиты не подтверждён OFF");
