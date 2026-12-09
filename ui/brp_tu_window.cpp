@@ -5292,10 +5292,18 @@ struct BrpTuWindow::Impl {
         QVector<double> saw;
         QVector<TelemetryChannelReading> readings;
         QString summary;
+        // Copy a coherent presentation snapshot while holding the model lock.
+        // All QString formatting and widget calls are outside that critical section.
+        const int stage = currentStage;
+        bool fresh = false, gate = false;
+        int mode = 0, cycle = 0, group = 0;
+        unsigned groups = 0, gaps = 0;
+        std::size_t coverageCount = 0, present = 0;
+        M16PresenceWindow windowSnapshot;
         const auto now = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(dataMutex);
-            const bool fresh = commonOverviewActive
+            fresh = commonOverviewActive
                 && commonLastGroup != std::chrono::steady_clock::time_point{}
                 && now - commonLastGroup < std::chrono::seconds(1);
             const bool counterFresh = monitorCounterUpdatedAt != std::chrono::steady_clock::time_point{}
@@ -5308,29 +5316,18 @@ struct BrpTuWindow::Impl {
                     saw = QVector<double>(commonCounterTrace.begin(), commonCounterTrace.end());
                 }
             }
-            summary = QStringLiteral("<b>M16: %1</b> · цикл %2/4 · группа %3/32 · принято %4 · разрывов %5 · интерфейс: %6")
-                .arg(fresh ? QStringLiteral("свежие группы") : QStringLiteral("нет свежих данных"))
-                .arg(commonCycle).arg(commonGroup).arg(commonGroups).arg(commonGaps)
-                .arg(streamMode == 1
-                    ? (gatePassed ? QStringLiteral("ЯСМ: последовательность подтверждена") : QStringLiteral("ЯСМ: ожидание"))
-                    : gatePassed ? QStringLiteral("RS-485: два периода подтверждены, передача завершена")
-                        : QStringLiteral("RS-485: ожидание двух периодов"));
-            if (currentStage == 2) {
-                const auto present = std::count_if(coverage.begin(), coverage.end(), [](const auto& point) {
+            mode = streamMode;
+            gate = gatePassed;
+            cycle = commonCycle;
+            group = commonGroup;
+            groups = commonGroups;
+            gaps = commonGaps;
+            if (stage == 2) {
+                present = static_cast<std::size_t>(std::count_if(coverage.begin(), coverage.end(), [](const auto& point) {
                     return presentInBothWindows(point.samples);
-                });
-                summary += QStringLiteral("<br>Наличие адресов: %1/%2 · групп %3/%4 · пропусков %5 · разрывов %6")
-                    .arg(static_cast<qulonglong>(present)).arg(static_cast<qulonglong>(coverage.size()))
-                    .arg(coverageWindow.received()).arg(M16PresenceWindow::target)
-                    .arg(coverageWindow.missing()).arg(coverageWindow.interruptions());
-                if (coverageWindow.complete()) {
-                    const bool ok = coverageWindow.healthy() && fresh && !coverage.empty()
-                        && static_cast<std::size_t>(present) == coverage.size();
-                    summary += ok ? QStringLiteral(" · <b style='color:#65dba1'>НОРМА: все адреса присутствуют</b>")
-                        : QStringLiteral(" · <b style='color:#ef7474'>%1</b>").arg(
-                            brp::ui::coverageMessage(fresh, coverageWindow.healthy(),
-                                !coverage.empty() && static_cast<std::size_t>(present) == coverage.size()).toHtmlEscaped());
-                }
+                }));
+                coverageCount = coverage.size();
+                windowSnapshot = coverageWindow;
             }
             readings.resize(static_cast<qsizetype>(tuAddressChannels.size()));
             for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
@@ -5343,6 +5340,27 @@ struct BrpTuWindow::Impl {
                     const auto& windows = coverage[i].samples;
                     reading.presenceWindows = int(windows[0].count > 0) + int(windows[1].count > 0);
                 }
+            }
+        }
+        summary = QStringLiteral("<b>M16: %1</b> · цикл %2/4 · группа %3/32 · принято %4 · разрывов %5 · интерфейс: %6")
+            .arg(fresh ? QStringLiteral("свежие группы") : QStringLiteral("нет свежих данных"))
+            .arg(cycle).arg(group).arg(groups).arg(gaps)
+            .arg(mode == 1
+                ? (gate ? QStringLiteral("ЯСМ: последовательность подтверждена") : QStringLiteral("ЯСМ: ожидание"))
+                : gate ? QStringLiteral("RS-485: два периода подтверждены, передача завершена")
+                    : QStringLiteral("RS-485: ожидание двух периодов"));
+        if (stage == 2) {
+            summary += QStringLiteral("<br>Наличие адресов: %1/%2 · групп %3/%4 · пропусков %5 · разрывов %6")
+                .arg(static_cast<qulonglong>(present)).arg(static_cast<qulonglong>(coverageCount))
+                .arg(windowSnapshot.received()).arg(M16PresenceWindow::target)
+                .arg(windowSnapshot.missing()).arg(windowSnapshot.interruptions());
+            if (windowSnapshot.complete()) {
+                const bool ok = windowSnapshot.healthy() && fresh && coverageCount != 0
+                    && static_cast<std::size_t>(present) == coverageCount;
+                summary += ok ? QStringLiteral(" · <b style='color:#65dba1'>НОРМА: все адреса присутствуют</b>")
+                    : QStringLiteral(" · <b style='color:#ef7474'>%1</b>").arg(
+                        brp::ui::coverageMessage(fresh, windowSnapshot.healthy(),
+                            coverageCount != 0 && static_cast<std::size_t>(present) == coverageCount).toHtmlEscaped());
             }
         }
         page->setTelemetrySnapshot(summary, readings);

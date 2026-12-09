@@ -1,4 +1,6 @@
 #include "test_page.h"
+
+#include <algorithm>
 #include "history_plot.h"
 #include "run_journal_overlay.h"
 #include "tu_flow_widget.h"
@@ -534,6 +536,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
     HistoryPlot* telemetryHistogram = nullptr;
     QVector<TelemetryChannelDefinition> telemetryProfile;
     QVector<QLabel*> telemetryLabels;
+    std::optional<QVector<TelemetryChannelReading>> displayedTelemetry;
     QString voltagePlotTitle, displayedVoltageTitle;
     QLabel *runTitle = nullptr, *runSubtitle = nullptr, *contextCaption = nullptr, *context = nullptr,
            *progressCaption = nullptr, *progressText = nullptr, *tuTitle = nullptr, *tuSerial = nullptr,
@@ -744,6 +747,7 @@ void TestPage::setTelemetryProfile(const QVector<TelemetryChannelDefinition>& ch
     for (auto* label : std::as_const(impl_->telemetryLabels)) delete label;
     impl_->telemetryLabels.clear();
     impl_->telemetryProfile = channels;
+    impl_->displayedTelemetry.reset();
     int analog = 0, discrete = 0;
     for (int i = 0; i < channels.size(); ++i) {
         const auto& channel = channels.at(i);
@@ -762,6 +766,7 @@ void TestPage::setTelemetryProfile(const QVector<TelemetryChannelDefinition>& ch
             ++discrete;
         } else {
             label->setWordWrap(true);
+            label->setStyleSheet(QStringLiteral("font-size:10px;color:#92a5b0;"));
             impl_->analogGrid->addWidget(label, analog / 5, analog % 5);
             ++analog;
         }
@@ -773,11 +778,22 @@ void TestPage::setTelemetryProfile(const QVector<TelemetryChannelDefinition>& ch
 void TestPage::setTelemetrySnapshot(const QString& summary, const QVector<TelemetryChannelReading>& readings)
 {
     if (impl_->commonOverview->text() != summary) impl_->commonOverview->setText(summary);
-    const bool matching = readings.size() == impl_->telemetryProfile.size();
+    // Presentation cache only: status text and readings are independent.
+    // An identical snapshot must not rebuild the widgets or histogram.
+    const auto normalized = readings.size() == impl_->telemetryProfile.size()
+        ? readings : QVector<TelemetryChannelReading>(impl_->telemetryProfile.size());
+    const auto equalReading = [](const auto& lhs, const auto& rhs) {
+        return lhs.minimum == rhs.minimum && lhs.maximum == rhs.maximum
+            && lhs.presenceWindows == rhs.presenceWindows;
+    };
+    if (impl_->displayedTelemetry && impl_->displayedTelemetry->size() == normalized.size()
+        && std::equal(normalized.cbegin(), normalized.cend(),
+                      impl_->displayedTelemetry->cbegin(), equalReading)) return;
+    impl_->displayedTelemetry = normalized;
     QVector<HistoryPlot::BarValue> bars;
     for (int i = 0; i < impl_->telemetryProfile.size(); ++i) {
         const auto& channel = impl_->telemetryProfile.at(i);
-        const auto reading = matching ? readings.at(i) : TelemetryChannelReading{};
+        const auto& reading = normalized.at(i);
         const bool available = reading.minimum.has_value() && reading.maximum.has_value();
         auto* label = impl_->telemetryLabels.at(i);
         const auto value = !available ? QStringLiteral("—")
@@ -800,7 +816,6 @@ void TestPage::setTelemetrySnapshot(const QString& summary, const QVector<Teleme
             // coverage detail only when it adds information.
             label->setVisible(reading.presenceWindows.has_value()
                 || (available && *reading.minimum != *reading.maximum));
-            label->setStyleSheet(QStringLiteral("font-size:10px;color:#92a5b0;"));
         } else {
             // Mixed state is shown explicitly; never infer a stable bit from a range.
             const auto background = !available ? "#26353e" : *reading.minimum != *reading.maximum

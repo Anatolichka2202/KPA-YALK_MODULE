@@ -339,6 +339,12 @@ void testTelemetryProfilePresentation()
         "real zero and unavailable readings were conflated");
     require(histogram->bars().front().valid && histogram->bars().front().value == 0,
             "histogram lost a real zero");
+    // Repeating an identical presentation snapshot or changing only its summary
+    // must preserve the displayed values, including a real zero.
+    page.setTelemetrySnapshot(QStringLiteral("new summary"), values);
+    require(histogram->bars().front().valid && histogram->bars().front().value == 0
+        && cells[0]->property("telemetryAvailable").toBool(),
+        "unchanged presentation snapshot lost its reading");
     page.setStage(1, QStringLiteral("Second"), QStringLiteral("Graph"), QStringLiteral("В"));
     require(histogram->isVisible() && histogram->bars().front().valid
         && cells[1]->isVisible() && cells[0]->text() == QStringLiteral("A · 0"),
