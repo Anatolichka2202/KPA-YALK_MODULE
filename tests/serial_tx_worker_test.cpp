@@ -4,6 +4,8 @@
 #include <QTemporaryDir>
 #include <QElapsedTimer>
 #include <QThread>
+#include <QSerialPort>
+#include <algorithm>
 
 #include <atomic>
 #include <iostream>
@@ -104,6 +106,52 @@ int main(int argc, char** argv)
             finiteReceived.append(finiteBuffer, static_cast<qsizetype>(n));
         }
         require(finiteReceived.count("xyz") == 17, "finite TX lost or duplicated packets");
+
+        // Model a slow receiver with a deliberately tiny software FIFO.
+        // The sender must still stop at the exact burst boundary.
+        stop.store(false);
+        unsigned sent = 0;
+        SerialTxWorker burst(QString::fromLocal8Bit(slave), 500000, 10, stop, [&] {
+            QByteArray packet;
+            for (unsigned i = 0; i < 128 && sent < 2049; ++i, ++sent) {
+                const unsigned value = sent % 1024;
+                packet.append(static_cast<char>(0x40 | (value & 31)));
+                packet.append(static_cast<char>(0x80 | (value >> 5)));
+            }
+            return packet;
+        }, 3000);
+        burst.start();
+        QByteArray wire;
+        unsigned fifoUsed = 0, dropped = 0;
+        QElapsedTimer burstClock;
+        burstClock.start();
+        while (burstClock.elapsed() < 4000) {
+            char buffer[256];
+            const auto n = read(master, buffer, sizeof(buffer));
+            if (n > 0) {
+                wire.append(buffer, static_cast<qsizetype>(n));
+                for (int i = 0; i < n; ++i) {
+                    if (fifoUsed == 64) ++dropped;
+                    else ++fifoUsed;
+                }
+                fifoUsed -= std::min(fifoUsed, 8u);
+            } else if (burst.isFinished()) break;
+            QThread::msleep(20);
+        }
+        require(burst.wait(1000), "burst did not release COM");
+        require(burst.lastError().isEmpty() && !stop.load(), "burst required cancellation");
+        require(dropped > 0, "slow receiver did not simulate FIFO overflow");
+        require(sent == 2049 && wire.size() == 4098, "wrong finite burst length");
+        for (unsigned i = 0; i < 2049; ++i) {
+            const unsigned value = i % 1024;
+            require(static_cast<unsigned char>(wire.at(2*i)) == (0x40 | (value & 31))
+                && static_cast<unsigned char>(wire.at(2*i+1)) == (0x80 | (value >> 5)),
+                "wrong counter sequence");
+        }
+        QSerialPort reopened;
+        reopened.setPortName(QString::fromLocal8Bit(slave));
+        require(reopened.open(QIODevice::WriteOnly), "COM remained locked after burst");
+        reopened.close();
 
         // An unresponsive UI or missing decoded reply must never leave TX endless.
         stop.store(false);
