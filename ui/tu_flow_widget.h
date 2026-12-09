@@ -82,6 +82,7 @@ private:
     QLabel* serialTitle_ = nullptr;
     QLabel* readinessState_ = nullptr;
     QProgressBar* readinessProgress_ = nullptr;
+    QProgressBar* isdResetProgress_ = nullptr;
     QLabel* readinessProgressDetail_ = nullptr;
     QLabel* failureDetail_ = nullptr;
     QPushButton* start_ = nullptr;
