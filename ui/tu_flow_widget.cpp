@@ -673,7 +673,7 @@ void TuFlowWidget::setCurrentPreparationOperation(const QString& operation)
     if (activeSerial_.isEmpty() || pages_->currentWidget() != readinessPage_
         || isReady_ || isNotReady_) return;
     currentPreparationOperation_ = operation.trimmed();
-    const QRegularExpression progressPattern(QStringLiteral(R"(^Сброс ИСД: (\\d+)/(\\d+)$)"));
+    const QRegularExpression progressPattern(QStringLiteral(R"(^Сброс ИСД: (\d+)/(\d+)$)"));
     const auto progressMatch = progressPattern.match(currentPreparationOperation_);
     if (progressMatch.hasMatch()) {
         const int done = progressMatch.captured(1).toInt();
