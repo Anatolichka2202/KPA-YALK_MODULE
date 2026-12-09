@@ -1100,6 +1100,7 @@ struct Readiness {
     bool stimulusChecked = false;
     bool mainChecked = false;
     std::array<bool, 2> replacementConfirmed{false, false};
+    std::optional<tu::hardware::IsdPreparedState::Baseline> confirmedIsdBaseline;
 };
 
 struct BrpPowerProfile {
@@ -1237,7 +1238,8 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
                                     const QHash<QString, QString>& observed,
                                     std::array<bool, 2>* replacementConfirmed,
                                     bool* identifyingActive,
-                                    const std::function<void(const QString&)>& reportOperation)
+                                    const std::function<void(const QString&)>& reportOperation,
+                                    const std::function<void()>& ensureIsdReset)
 {
     auto resolved = YAML::Clone(discovered);
     const bool mainKnown = !canonicalComPort(QString::fromStdString(
@@ -1278,16 +1280,6 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
     }
     if (candidates.empty()) throw std::runtime_error("Не обнаружен новый АКИП для определения роли.");
 
-    const auto resetIsd = [&] {
-        const auto baseline = isdBaseline(resolved);
-        tu::hardware::IsdRouter isd({host.toStdString()});
-        tu::hardware::IsdPreparationProgress progress;
-        isd.prepareYagr(baseline[0], baseline[1], baseline[2], baseline[3], &progress,
-            [&](unsigned acknowledged, unsigned total) {
-                if (reportOperation && (acknowledged == total || acknowledged % 4 == 0))
-                    reportOperation(QStringLiteral("Сброс ИСД: %1/%2").arg(acknowledged).arg(total));
-            });
-    };
     const auto checkedOff = [](tu::hardware::Akip1160& supply,
                                const tu::hardware::AkipConfig& config) {
         supply.setOutput(false);
@@ -1394,17 +1386,9 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
     // Known main: only test the unknown active supply. Known active:
     // test the main load response, then reset the ISD.
     // Both unknown: reset the ISD, find active by 1 V/V7, then main by load.
-    // Perform the baseline once per identification cycle, at the right
-    // position: before the 1 V test, or after main power if active is known.
-    bool baselineConfirmed = false;
-    const auto resetOnce = [&] {
-        if (baselineConfirmed) return;
-        resetIsd();
-        baselineConfirmed = true;
-    };
     QString assignedActivePort = activePort;
     if (!activeKnown) {
-        resetOnce();
+        ensureIsdReset();
         const auto selected = uniquePassing(checkActive, mainPort);
         assignRole("stimulus_akip", selected, 1);
         assignedActivePort = selected.port;
@@ -1415,10 +1399,12 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
         try {
             selected = uniquePassing(checkMain, assignedActivePort);
         } catch (...) {
-            if (activeKnown) resetOnce();
+            // Never issue an ISD reset while a supply has an unresolved OFF.
+            if (activeKnown && readPendingPowerOffs().empty() && !readPendingPowerOff()
+                && !QFile::exists(pendingDryOffPath())) ensureIsdReset();
             throw;
         }
-        if (activeKnown) resetOnce();
+        if (activeKnown) ensureIsdReset();
         assignRole("akip", *selected, 0);
     }
     return resolved;
@@ -1461,6 +1447,7 @@ PowerTelemetry readPowerTelemetry(const YAML::Node& profile, const QString& rs48
 
 Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString& host, const QString& rs485,
                      const std::optional<tu::hardware::AkipConfig>& unconfirmedDevice,
+                     bool baselineAlreadyConfirmed,
                      const std::function<void(const QString&)>& reportOperation)
 {
     Readiness result;
@@ -1527,6 +1514,25 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
             }
             clearPendingPowerOff(previousDevice);
         }
+        // This is a process-local acknowledgement, not a persisted setting.
+        // Rechecking readiness or starting another TU run must not repeat a
+        // fully acknowledged OFF baseline for the same controller/profile.
+        const auto baseline = isdBaseline(profile);
+        bool baselineConfirmed = baselineAlreadyConfirmed;
+        if (baselineConfirmed) result.confirmedIsdBaseline = baseline;
+        const auto ensureIsdReset = [&] {
+            if (baselineConfirmed) return;
+            tu::hardware::IsdRouter isd({host.toStdString()});
+            tu::hardware::IsdPreparationProgress progress;
+            isd.prepareYagr(baseline[0], baseline[1], baseline[2], baseline[3], &progress,
+                [&](unsigned acknowledged, unsigned total) {
+                    if (acknowledged == total || acknowledged % 4 == 0)
+                        announce(QStringLiteral("Сброс ИСД: %1/%2").arg(acknowledged).arg(total));
+                });
+            baselineConfirmed = true;
+            result.confirmedIsdBaseline = baseline;
+            announce(QStringLiteral("Сброс ИСД подтверждён"));
+        };
         QHash<QString, QString> observedPower;
         announce(QStringLiteral("Обнаружение источников питания"));
         result.profile = discoverPowerPorts(profile, rs485, &powerDiscoveryDiagnostic, &observedPower);
@@ -1534,7 +1540,11 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         announce(QStringLiteral("Проверка назначения источников питания"));
         try {
             result.profile = identifyReplacementPower(root, result.profile, host, rs485,
-                observedPower, &result.replacementConfirmed, &identifyingActive, reportOperation);
+                observedPower, &result.replacementConfirmed, &identifyingActive,
+                reportOperation, ensureIsdReset);
+            // If identity was already known, readiness still establishes the
+            // baseline once. Unknown active is checked only after this step.
+            ensureIsdReset();
         } catch (const std::exception& error) {
             if (identifyingActive) {
                 result.stimulusChecked = true;
