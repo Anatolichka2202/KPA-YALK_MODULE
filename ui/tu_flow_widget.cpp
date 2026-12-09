@@ -756,6 +756,24 @@ void TuFlowWidget::updateReadiness()
         if (!detail.isEmpty()) line += QStringLiteral("\n    ") + detail;
         status.append(line);
     }
+    // The BRP operator needs only the five useful results after a successful
+    // preparation. Keep every internal check and its diagnostics on failure.
+    if (!pending && !failed
+        && equipmentState_.contains(QStringLiteral("Е20-10"))
+        && equipmentState_.contains(QStringLiteral("В7"))
+        && equipmentState_.contains(QStringLiteral("АКИП основной"))
+        && equipmentState_.contains(QStringLiteral("АКИП активный"))
+        && equipmentState_.contains(QStringLiteral("Конфигурация"))) {
+        status = {
+            QStringLiteral("АЦП найден"),
+            QStringLiteral("Вольтметр найден"),
+            equipmentDetail_.value(QStringLiteral("АКИП основной"),
+                                   QStringLiteral("Генератор питания найден")),
+            equipmentDetail_.value(QStringLiteral("АКИП активный"),
+                                   QStringLiteral("Генератор тестового напряжения найден")),
+            QStringLiteral("Настройки загружены")
+        };
+    }
     const auto summary = status.join(QLatin1Char('\n'));
     if (failed) {
         showNotReady(summary);
