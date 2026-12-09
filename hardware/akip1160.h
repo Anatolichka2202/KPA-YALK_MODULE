@@ -14,7 +14,6 @@ struct PowerState {
     double measuredCurrentA = 0.0;
     double voltageSetpointV = 0.0;
     double overvoltageLimitV = 0.0;
-    double currentSetpointA = 0.0;
     bool outputEnabled = false;
 };
 
@@ -35,7 +34,6 @@ public:
     void configureProtectionOff(double ovpVolts, double ocpAmperes);
 
     void setVoltage(double volts);
-    void setCurrentLimit(double amperes);
     void setOutput(bool enabled);
     void safeOff() noexcept;
 
@@ -50,7 +48,7 @@ private:
     AkipConfig config_;
     std::unique_ptr<Serial> serial_;
     bool voltageArmed_ = false;
-    bool currentArmed_ = false;
+    bool protectionArmed_ = false;
 };
 
 } // namespace tu::hardware
