@@ -741,6 +741,7 @@ void TuFlowWidget::updateReadiness()
     if (pending && !failed && !currentPreparationOperation_.isEmpty())
         progressText += QStringLiteral("\nВыполняется: %1").arg(currentPreparationOperation_);
     readinessProgressDetail_->setText(progressText);
+    readinessProgressDetail_->show();
     readinessProgress_->setAccessibleDescription(readinessProgressDetail_->text());
 
     // Always retain all observed statuses, even when another device failed.
@@ -764,15 +765,17 @@ void TuFlowWidget::updateReadiness()
         && equipmentState_.contains(QStringLiteral("АКИП основной"))
         && equipmentState_.contains(QStringLiteral("АКИП активный"))
         && equipmentState_.contains(QStringLiteral("Конфигурация"))) {
-        status = {
-            QStringLiteral("АЦП найден"),
-            QStringLiteral("Вольтметр найден"),
-            equipmentDetail_.value(QStringLiteral("АКИП основной"),
-                                   QStringLiteral("Генератор питания найден")),
-            equipmentDetail_.value(QStringLiteral("АКИП активный"),
-                                   QStringLiteral("Генератор тестового напряжения найден")),
-            QStringLiteral("Настройки загружены")
+        const auto main = equipmentDetail_.value(QStringLiteral("АКИП основной"));
+        const auto active = equipmentDetail_.value(QStringLiteral("АКИП активный"));
+        const bool simulated = main.isEmpty() && active.isEmpty();
+        status = QStringList{
+            simulated ? QStringLiteral("АЦП — имитация") : QStringLiteral("АЦП найден"),
+            simulated ? QStringLiteral("Вольтметр — имитация") : QStringLiteral("Вольтметр найден"),
+            main.isEmpty() ? QStringLiteral("Генератор питания — имитация") : main,
+            active.isEmpty() ? QStringLiteral("Генератор тестового напряжения — имитация") : active,
+            simulated ? QStringLiteral("Настройки — имитация") : QStringLiteral("Настройки загружены")
         };
+        readinessProgressDetail_->hide();
     }
     const auto summary = status.join(QLatin1Char('\n'));
     if (failed) {
