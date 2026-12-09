@@ -228,6 +228,15 @@ void testIndependentAkipReadiness()
     auto* state = flow.findChild<QLabel*>("tuReadyState");
     require(detail && state, "AKIP readiness widgets missing");
     flow.beginStandCheck(QStringLiteral("TEST"), {main, active});
+    auto* isdProgress = flow.findChild<QProgressBar*>("tuIsdResetProgress");
+    require(isdProgress && !isdProgress->isVisible(),
+        "ISD reset progress must be initially hidden");
+    flow.setCurrentPreparationOperation(QStringLiteral("Сброс ИСД: 48/240"));
+    require(isdProgress->isVisible() && isdProgress->maximum() == 240
+        && isdProgress->value() == 48,
+        "ISD reset bar must follow actual acknowledged commands");
+    flow.setCurrentPreparationOperation(QStringLiteral("Сброс ИСД завершён"));
+    require(!isdProgress->isVisible(), "completed ISD reset bar must disappear");
     flow.setEquipmentStatus(main, true, QStringLiteral("Основной источник подтверждён"));
     require(detail->text().contains(main + QStringLiteral(" · готово"))
         && detail->text().contains(active + QStringLiteral(" · ожидание")),
