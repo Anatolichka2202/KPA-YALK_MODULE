@@ -126,12 +126,9 @@ bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
 
 struct PnaStimulus {
     double highVoltageV;
-    double currentLimitA;
     double highMinVoltageV = 3.7;
-    bool requireLoadCurrent = true;
     double target(unsigned expected) const noexcept { return expected ? highVoltageV : 0.0; }
     bool voltageMatches(unsigned expected, double volts) const noexcept;
-    bool currentMatches(unsigned expected, double amperes) const noexcept;
 };
 
 struct FrameCheck {
