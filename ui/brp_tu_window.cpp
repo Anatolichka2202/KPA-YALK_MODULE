@@ -2870,6 +2870,13 @@ struct BrpTuWindow::Impl {
             return;
         }
         const auto host = scenarioIsdHost;
+        bool baselineAlreadyConfirmed = false;
+        try {
+            baselineAlreadyConfirmed = preparedIsdState.matches(host.toStdString(), isdBaseline(profile));
+        } catch (const std::exception& error) {
+            flow->setEquipmentStatus(isd, false, QString::fromUtf8(error.what()));
+            return;
+        }
         probing = true;
         updateCaptureControls();
         auto* watcher = new QFutureWatcher<Readiness>(&window);
@@ -2878,12 +2885,16 @@ struct BrpTuWindow::Impl {
             if (!watcher->isFinished()) page->flow()->setCurrentPreparationOperation(operation);
         });
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
-                         [this, watcher, isd, meter, supply, stimulus, adc, config, standDigest] {
+                         [this, watcher, host, isd, meter, supply, stimulus, adc, config, standDigest] {
             const auto result = watcher->result();
             watcher->deleteLater();
             probing = false;
             page->flow()->setCurrentPreparationOperation({});
             if (!result.errors[0].isEmpty()) invalidateIsdPreparation();
+            else if (result.confirmedIsdBaseline) {
+                preparedIsdState.confirm(host.toStdString(), *result.confirmedIsdBaseline);
+                isdReady = true;
+            }
             if (result.mainChecked && result.errors[2].isEmpty()) unconfirmedPowerDevice.reset();
             const std::array codes{isd, meter, supply, adc};
             for (std::size_t i = 0; i < codes.size(); ++i) {
@@ -2916,13 +2927,15 @@ struct BrpTuWindow::Impl {
             updateCaptureControls();
         });
         watcher->setFuture(QtConcurrent::run([host, root = root, profile, rs485 = flow->rs485Port(),
-                                             unconfirmedDevice = unconfirmedPowerDevice](QPromise<Readiness>& promise) {
+                                             unconfirmedDevice = unconfirmedPowerDevice,
+                                             baselineAlreadyConfirmed](QPromise<Readiness>& promise) {
             promise.setProgressRange(0, 256);
             int stage = 0;
             const auto reportOperation = [&promise, &stage](const QString& operation) {
                 promise.setProgressValueAndText(++stage, operation);
             };
-            promise.addResult(probeStand(root, profile, host, rs485, unconfirmedDevice, reportOperation));
+            promise.addResult(probeStand(root, profile, host, rs485, unconfirmedDevice,
+                                        baselineAlreadyConfirmed, reportOperation));
         }));
     }
 
