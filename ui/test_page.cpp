@@ -234,6 +234,7 @@ struct TestPage::Impl {
         auto* stepScroll = new QScrollArea(tuSidebar);
         stepScroll->setObjectName(QStringLiteral("brpStepScroll"));
         stepScroll->setWidgetResizable(true);
+        stepScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         stepScroll->setFrameShape(QFrame::NoFrame);
         stepScroll->setStyleSheet(QStringLiteral(R"QSS(
 QScrollArea, QWidget#brpStepContent { background:#0e1e2c; border:0; }
@@ -426,13 +427,21 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
             ? QStringLiteral("Наличие адресов M16") : id, row.frame);
         if (key == QStringLiteral("m16_coverage")) point->setToolTip(id + QStringLiteral(" · только наличие данных"));
         point->setProperty("tuId", true);
-        top->addWidget(point);
-        top->addStretch();
+        point->setWordWrap(true);
+        point->setMinimumWidth(0);
+        point->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        row.status->setWordWrap(true);
+        row.status->setMinimumWidth(0);
+        row.status->setMaximumWidth(100);
+        top->addWidget(point, 1);
         top->addWidget(row.status);
         layout->addLayout(top);
         row.description = muted(name, row.frame);
         row.description->setObjectName(QStringLiteral("tuRequirementDescription_%1").arg(key));
         row.description->setProperty("tuTitle", true);
+        row.description->setWordWrap(true);
+        row.description->setMinimumWidth(0);
+        row.description->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         row.names.append(name);
         layout->addWidget(row.description);
         row.frame->setToolTip(id);
@@ -752,6 +761,7 @@ void TestPage::setTelemetryProfile(const QVector<TelemetryChannelDefinition>& ch
             impl_->telemetryGrid->addWidget(label, discrete / 4, discrete % 4);
             ++discrete;
         } else {
+            label->setWordWrap(true);
             impl_->analogGrid->addWidget(label, analog / 5, analog % 5);
             ++analog;
         }
