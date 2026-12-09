@@ -294,11 +294,26 @@ void Akip1160::setCurrentLimit(double amperes)
     if (!std::isfinite(amperes) || amperes < 0.005 || amperes > config_.maximumCurrentA) {
         throw std::invalid_argument("Ограничение тока АКИП вне разрешённого профилем диапазона");
     }
+    currentArmed_ = false;
     try {
         serial_->setCurrentLimit(amperes);
-        verifyNear(serial_->currentSetpoint(), amperes,
-                   config_.currentSetpointToleranceA, "ограничение тока");
-        currentArmed_ = true;
+        // The write has no device acknowledgement. Allow a bounded interval
+        // for the new setpoint to become visible without relaxing verification.
+        constexpr unsigned readbackAttempts = 3;
+        for (unsigned attempt = 0; attempt < readbackAttempts; ++attempt) {
+            try {
+                const double actual = serial_->currentSetpoint();
+                if (actual <= 0.0)
+                    throw std::runtime_error("АКИП: прочитана нулевая уставка тока при задании "
+                        + std::to_string(amperes) + " А");
+                verifyNear(actual, amperes, config_.currentSetpointToleranceA, "ограничение тока");
+                currentArmed_ = true;
+                return;
+            } catch (const std::exception&) {
+                if (attempt + 1 == readbackAttempts) throw;
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            }
+        }
     } catch (...) {
         safeOff();
         throw;
