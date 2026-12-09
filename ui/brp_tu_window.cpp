@@ -1100,6 +1100,7 @@ struct Readiness {
     bool stimulusChecked = false;
     bool mainChecked = false;
     std::array<bool, 2> replacementConfirmed{false, false};
+    bool powerIdentitiesResolved = false;
     std::optional<tu::hardware::IsdPreparedState::Baseline> confirmedIsdBaseline;
 };
 
@@ -1547,6 +1548,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
             result.profile = identifyReplacementPower(root, result.profile, rs485,
                 observedPower, &result.replacementConfirmed, &identifyingActive,
                 reportOperation, ensureIsdReset);
+            result.powerIdentitiesResolved = true;
             // If identity was already known, readiness still establishes the
             // baseline once. Unknown active is checked only after this step.
             ensureIsdReset();
@@ -2912,10 +2914,9 @@ struct BrpTuWindow::Impl {
             if (result.stimulusChecked)
                 page->flow()->setEquipmentStatus(stimulus, result.errors[4].isEmpty(),
                     result.errors[4].isEmpty() ? result.stimulusDetail : result.errors[4]);
-            // Persist confirmed equipment identities independently of an
-            // unrelated ADC or meter readiness failure.
-            if (result.stimulusChecked && result.errors[2].isEmpty()
-                && result.errors[4].isEmpty()) {
+            // Persist verified identities independently of subsequent readiness
+            // or setpoint errors. A saved identity does not mean stand ready.
+            if (result.powerIdentitiesResolved) {
                 try {
                     const auto savedDigest = persistConfirmedConnections(
                         root, result.profile, standDigest, result.replacementConfirmed);
