@@ -47,7 +47,9 @@ void SerialTxWorker::run()
             || !port.setParity(QSerialPort::NoParity) || !port.setStopBits(QSerialPort::OneStop)
             || !port.setFlowControl(QSerialPort::NoFlowControl)
             || !port.open(QIODevice::WriteOnly)) {
-            setError(QStringLiteral("Ошибка открытия COM-порта: %1").arg(port.errorString()));
+            setError(QStringLiteral("Ошибка открытия COM-порта %1: %2 (QSerialPort error %3)")
+                         .arg(portName_, port.errorString())
+                         .arg(static_cast<int>(port.error())));
             return;
         }
 
