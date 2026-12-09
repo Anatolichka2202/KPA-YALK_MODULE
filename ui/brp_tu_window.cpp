@@ -1524,11 +1524,16 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
             if (baselineConfirmed) return;
             tu::hardware::IsdRouter isd({host.toStdString()});
             tu::hardware::IsdPreparationProgress progress;
-            isd.prepareYagr(baseline[0], baseline[1], baseline[2], baseline[3], &progress,
-                [&](unsigned acknowledged, unsigned total) {
-                    if (acknowledged == total || acknowledged % 4 == 0)
-                        announce(QStringLiteral("Сброс ИСД: %1/%2").arg(acknowledged).arg(total));
-                });
+            try {
+                isd.prepareYagr(baseline[0], baseline[1], baseline[2], baseline[3], &progress,
+                    [&](unsigned acknowledged, unsigned total) {
+                        if (acknowledged == total || acknowledged % 4 == 0)
+                            announce(QStringLiteral("Сброс ИСД: %1/%2").arg(acknowledged).arg(total));
+                    });
+            } catch (const std::exception& error) {
+                result.errors[0] = QString::fromUtf8(error.what());
+                throw;
+            }
             baselineConfirmed = true;
             result.confirmedIsdBaseline = baseline;
             announce(QStringLiteral("Сброс ИСД подтверждён"));
@@ -1576,7 +1581,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
             ? QStringLiteral("АКИП активный · %1").arg(QString::fromStdString(stimulus["port"].as<std::string>()))
             : QStringLiteral("Активный АКИП отключён в профиле");
     } catch (const std::exception& exception) {
-        if (result.errors[2].isEmpty() && result.errors[4].isEmpty())
+        if (result.errors[0].isEmpty() && result.errors[2].isEmpty() && result.errors[4].isEmpty())
             result.errors[2] = QString::fromUtf8(exception.what());
         if (!powerDiscoveryDiagnostic.isEmpty()) {
             if (!result.errors[2].isEmpty()) result.errors[2] += QLatin1Char('\n') + powerDiscoveryDiagnostic;
