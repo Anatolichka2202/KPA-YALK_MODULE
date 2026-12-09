@@ -14,7 +14,7 @@ struct AkipConfig {
     double overvoltageLimitV = 40.0;
     double maximumCurrentA = 10.0;
     double voltageSetpointToleranceV = 0.011;
-    double currentSetpointToleranceA = 0.002;
+    double currentProtectionToleranceA = 0.002;
     unsigned outputConfirmAttempts = 4;
     unsigned outputConfirmSettleMilliseconds = 150;
     std::string expectedSerial;
