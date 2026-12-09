@@ -21,6 +21,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSet>
 #include <QStackedWidget>
 #include <QTableWidget>
@@ -362,6 +363,14 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
         "QProgressBar { background:#294053; border:0; border-radius:4px; }"
         "QProgressBar::chunk { background:#58a5ff; border-radius:4px; }"));
     readyLayout->addWidget(readinessProgress_);
+    isdResetProgress_ = new QProgressBar(readyCard);
+    isdResetProgress_->setObjectName(QStringLiteral("tuIsdResetProgress"));
+    isdResetProgress_->setAccessibleName(QStringLiteral("Сброс ИСД, подтверждённые команды"));
+    isdResetProgress_->setTextVisible(true);
+    isdResetProgress_->setFixedHeight(19);
+    isdResetProgress_->setRange(0, 1);
+    isdResetProgress_->hide();
+    readyLayout->addWidget(isdResetProgress_);
     failureDetail_ = muted(QString(), readyCard);
     failureDetail_->setObjectName(QStringLiteral("tuReadyDetail"));
     failureDetail_->setTextFormat(Qt::PlainText);
@@ -635,6 +644,7 @@ void TuFlowWidget::beginStandCheck(const QString& serial,
     equipmentState_.clear();
     equipmentDetail_.clear();
     currentPreparationOperation_.clear();
+    if (isdResetProgress_) isdResetProgress_->hide();
     isReady_ = false;
     isNotReady_ = false;
     for (const auto& code : requiredEquipment_) equipmentState_[code] = -1;
@@ -663,6 +673,19 @@ void TuFlowWidget::setCurrentPreparationOperation(const QString& operation)
     if (activeSerial_.isEmpty() || pages_->currentWidget() != readinessPage_
         || isReady_ || isNotReady_) return;
     currentPreparationOperation_ = operation.trimmed();
+    const QRegularExpression progressPattern(QStringLiteral(R"(^Сброс ИСД: (\\d+)/(\\d+)$)"));
+    const auto progressMatch = progressPattern.match(currentPreparationOperation_);
+    if (progressMatch.hasMatch()) {
+        const int done = progressMatch.captured(1).toInt();
+        const int total = progressMatch.captured(2).toInt();
+        if (total > 0 && done >= 0 && done <= total) {
+            isdResetProgress_->setRange(0, total);
+            isdResetProgress_->setValue(done);
+            isdResetProgress_->show();
+        }
+    } else {
+        isdResetProgress_->hide();
+    }
     updateReadiness();
 }
 
