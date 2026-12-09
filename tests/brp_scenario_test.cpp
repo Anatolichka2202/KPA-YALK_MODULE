@@ -547,7 +547,7 @@ void testAkipProtectionAndVoltageWithoutWorkingCurrentSetpoint()
     config.overvoltageLimitV = 42.0;
     auto verification = QtConcurrent::run([config] {
         tu::hardware::Akip1160 supply(config, true);
-        supply.configureProtectionOff(42.0, 0.005);
+        supply.configureProtectionOff(42.0, 0.500);
         supply.setVoltage(1.0);
         supply.setOutput(true);
         return supply.outputEnabled();
@@ -568,7 +568,7 @@ void testAkipProtectionAndVoltageWithoutWorkingCurrentSetpoint()
             if (command == "*IDN?") reply = "Vendor,AKIP-1160/6,TEST,FV:1.0\n";
             else if (command == "OUTP?") reply = outputOn ? "ON\n" : "OFF\n";
             else if (command == "VOLT:LIM?") reply = "42.000\n";
-            else if (command == "CURR:LIM?") reply = "0.005\n";
+            else if (command == "CURR:LIM?") reply = "0.500\n";
             else if (command == "VOLT?") reply = "1.000\n";
             else if (command == "OUTP ON") outputOn = true;
             if (!reply.isEmpty())
@@ -582,7 +582,7 @@ void testAkipProtectionAndVoltageWithoutWorkingCurrentSetpoint()
         return command == "CURR?" || (command.startsWith("CURR ") && !command.startsWith("CURR:LIM "));
     }), "working-current CURR command must not be issued");
     const auto ovpWrite = commands.indexOf("VOLT:LIM 42.000");
-    const auto ocpWrite = commands.indexOf("CURR:LIM 0.005");
+    const auto ocpWrite = commands.indexOf("CURR:LIM 0.500");
     const auto ovpRead = commands.indexOf("VOLT:LIM?");
     const auto ocpRead = commands.indexOf("CURR:LIM?");
     require(ovpWrite >= 0 && ocpWrite >= 0 && ovpRead > ovpWrite && ocpRead > ocpWrite,
