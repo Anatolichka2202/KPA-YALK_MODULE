@@ -1375,8 +1375,12 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
                     passed = check(candidate);
                     break;
                 } catch (const std::exception&) {
-                    if (attempt == 1) throw;
-                    if (reportOperation) reportOperation(QStringLiteral("Повтор проверки источника: попытка 2/2"));
+                    // Never retry an energizing operation while OFF recovery
+                    // remains unresolved after the previous attempt.
+                    if (!readPendingPowerOffs().empty() || readPendingPowerOff()
+                        || QFile::exists(pendingDryOffPath()) || attempt == 1) throw;
+                    if (reportOperation)
+                        reportOperation(QStringLiteral("Повтор проверки источника: попытка 2/2"));
                 }
             }
             if (!passed) continue;
