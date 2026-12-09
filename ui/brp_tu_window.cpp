@@ -5040,8 +5040,11 @@ struct BrpTuWindow::Impl {
                     .arg(counterPort));
                 counterTxWorker = std::make_unique<tu::hardware::SerialTxWorker>(
                     counterPort, counterBaud, 10, counterTxStopRequested,
-                    [next = 0u]() mutable {
-                        const auto bytes = counterBytes(next, 128);
+                    [next = 0u, remaining = 2049u]() mutable {
+                        if (!remaining) return QByteArray{};
+                        const auto count = std::min(remaining, 128u);
+                        const auto bytes = counterBytes(next, count);
+                        remaining -= count;
                         return QByteArray(reinterpret_cast<const char*>(bytes.data()),
                                           static_cast<qsizetype>(bytes.size()));
                     }, counterTimeoutMs + 2000);
@@ -5087,8 +5090,7 @@ struct BrpTuWindow::Impl {
             }
             if (counter.passed()) {
                 observeCounter = false;
-                // Только атомарный сигнал: никаких вызовов COM или Qt GUI из декодера.
-                counterTxStopRequested.store(true);
+                // RX verdict is independent of the finite TX producer.
             }
         }
         if (commonOverviewActive && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4
@@ -5369,6 +5371,8 @@ struct BrpTuWindow::Impl {
             && !analogWatcher && !manualHoldWatcher && !bbPrBusy && !powerWatcher
             && !preparingIsd && !probing && !pointActive && !meterBusy && !manualIsdBusy
             && !checkingRecovery && !pendingDecision;
+        // A stress test is one finite burst; never retransmit automatically.
+        if (formal || manual) return false;
         if (!standIdle) return false;
         bool standAllowsRetry = false;
         try {
