@@ -29,7 +29,7 @@ checks:
     addresses: [M16P1A30B31T05P08]
     # Выбранные испытательные точки 0 и 27 В; не проверка всех порогов ТУ.
     isd_relay_routes: [{connector: 6, signal: 34, return: 38}]
-    pna_stimulus: {high_voltage_v: 27.0, current_limit_a: 0.015}
+    pna_stimulus: {high_voltage_v: 27.0}
     state_instructions:
       - "ПНА: состояние 0, автоматически задаётся 0 В."
       - "ПНА: состояние 1, автоматически задаётся 27 В."
@@ -86,7 +86,7 @@ checks:
     bits: 1
     addresses: [M16P1A30B40C11T05P04]
     isd_relay_routes: [{connector: 6, signal: 33, return: 37}]
-    command_stimulus: {high_voltage_v: 27.0, current_limit_a: 0.005}
+    command_stimulus: {high_voltage_v: 27.0}
     state_instructions:
       - "Команда 1: 0 В через ИСД, проверка бита 0."
       - "Команда 1: 27 В через ИСД, проверка бита 1."
