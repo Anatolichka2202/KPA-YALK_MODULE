@@ -581,7 +581,12 @@ void testAkipProtectionAndVoltageWithoutWorkingCurrentSetpoint()
     require(std::none_of(commands.begin(), commands.end(), [](const QByteArray& command) {
         return command == "CURR?" || (command.startsWith("CURR ") && !command.startsWith("CURR:LIM "));
     }), "working-current CURR command must not be issued");
-    require(commands.contains("CURR:LIM?"), "OCP was not verified");
+    const auto ovpWrite = commands.indexOf("VOLT:LIM 42.000");
+    const auto ocpWrite = commands.indexOf("CURR:LIM 0.005");
+    const auto ovpRead = commands.indexOf("VOLT:LIM?");
+    const auto ocpRead = commands.indexOf("CURR:LIM?");
+    require(ovpWrite >= 0 && ocpWrite >= 0 && ovpRead > ovpWrite && ocpRead > ocpWrite,
+            "stand preparation must write OVP/OCP before readback verification");
 }
 #endif
 
