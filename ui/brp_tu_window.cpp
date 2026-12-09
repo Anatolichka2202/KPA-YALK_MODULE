@@ -1138,7 +1138,7 @@ BrpPowerProfile loadPowerProfile(const YAML::Node& stand, const QString& rs485)
     if (!(profile.voltage >= 24 && profile.voltage <= 35
           && profile.device.overvoltageLimitV >= profile.voltage
           && profile.device.overvoltageLimitV <= 40
-          && profile.overcurrentProtection >= 0.005
+          && profile.overcurrentProtection >= 0.5
           && profile.overcurrentProtection <= 2
           && profile.nominalWindow > 0 && profile.nominalWindow <= 1
           && profile.settleMs <= 5000))
