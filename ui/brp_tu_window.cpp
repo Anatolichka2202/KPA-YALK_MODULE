@@ -1995,9 +1995,8 @@ struct BrpTuWindow::Impl {
         QObject::connect(plotEnabled, &QCheckBox::toggled, monitorPlot, &QWidget::setVisible);
         interfaceLayout->addStretch();
         QObject::connect(interfaceMode, &QComboBox::currentIndexChanged, &window, [this, columns, interfaceBox](int index) {
-            port->setVisible(!this->simulation && (index == 0
-                || (index == 3 && counterToCom->isChecked())));
-            counterToCom->setVisible(index == 3 && !this->simulation);
+            port->setVisible(!this->simulation && index == 0);
+            counterToCom->setVisible(false);
             experimentPanel->setVisible(index == 3);
             experimentText->setText(QStringLiteral("Ожидание пассивного приёма. Не формирует вердикты ТУ."));
             yasmCodes->setVisible(index == 1);
@@ -3202,22 +3201,7 @@ struct BrpTuWindow::Impl {
             page->appendPowerSample(main, tu::hardware::PowerState{});
             return;
         }
-        // Сброс ИСД отдельно проверяет активный источник. Исключаем
-        // одновременное открытие COM-порта опросом графика.
-        if (currentStage < 2 || powerWatcher || preparingIsd || probing) return;
-        auto* watcher = new QFutureWatcher<PowerTelemetry>(&window);
-        powerTelemetryWatcher = watcher;
-        const auto session = interfaceSessionId;
-        QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, session] {
-            const auto sample = watcher->result();
-            powerTelemetryWatcher = nullptr;
-            watcher->deleteLater();
-            if (session == interfaceSessionId && currentStage >= 0) {
-                lastMainPowerSample = sample.values[0];
-                page->appendPowerSample(sample.values[0], sample.values[1], sample.errors[0], sample.errors[1]);
-            }
-        });
-        watcher->setFuture(QtConcurrent::run(readPowerTelemetry, discoveredStand, page->flow()->rs485Port()));
+        // Real instruments are owned by the scenario; no background hardware polling.
     }
 
     bool recordStageEvent(const char* action, const QString& message)
@@ -4848,8 +4832,9 @@ struct BrpTuWindow::Impl {
             const bool yasmMode = streamMode == 1;
             const bool m8Mode = streamMode == 2;
             const bool monitor = streamMode >= 2;
-            const bool monitorCounter = streamMode == 3 && counterToCom && counterToCom->isChecked();
-            const bool sendCounter = !simulation && (streamMode == 0 || monitorCounter);
+            // Passive monitoring must never transmit on RS-485.
+            const bool monitorCounter = false;
+            const bool sendCounter = !simulation && streamMode == 0;
             if (stoppingStream) throw std::runtime_error("Орбита завершает предыдущий сеанс. Повторный запуск пока заблокирован.");
             if (probing) throw std::runtime_error("Дождитесь проверки приборов.");
 #if BRP_ENABLE_MANUAL_TESTS
@@ -5577,7 +5562,7 @@ struct BrpTuWindow::Impl {
                             : QStringLiteral("два периода 0–1023 ПОДТВЕРЖДЕНЫ · завершение передачи"))
                         : QStringLiteral("пока не подтверждено"));
             }
-            if (counterConfirmed) stopCounterTransmission();
+            // TX lifetime is controlled by the counter consumer and dedicated test.
             if (plotEnabled->isChecked()) {
                 monitorPlot->setBars(std::move(bars));
                 if (plotView->currentIndex() == 1) {
