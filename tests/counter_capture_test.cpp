@@ -23,7 +23,7 @@ void require(bool condition, const char* message)
 
 void checkSingleRetry()
 {
-    for (const auto* error : {overrun, timeout, partial}) {
+    for (const auto* error : {overrun, "E2010: ADC buffer overrun; completed_words=1048576", timeout, partial}) {
         CounterCaptureRecovery retry;
         require(retry.schedule(error, true, false, false), "recoverable failure did not arm retry");
         require(retry.pending(), "capture reopened without waiting for stop");

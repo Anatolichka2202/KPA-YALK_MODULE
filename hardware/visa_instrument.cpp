@@ -56,9 +56,7 @@ struct VisaInstrument::Impl
     HMODULE library = nullptr;
     ViSession resourceManager = 0;
     ViSession instrument = 0;
-    ViFindList findList = 0;
     OpenDefaultRmFn viOpenDefaultRM = nullptr;
-    FindRsrcFn viFindRsrc = nullptr;
     OpenFn viOpen = nullptr;
     CloseFn viClose = nullptr;
     SetAttributeFn viSetAttribute = nullptr;
@@ -80,13 +78,13 @@ struct VisaInstrument::Impl
 
     void open()
     {
-        if (config.resources.empty()) throw std::invalid_argument("VISA resource list is empty");
+        if (config.exactResource.empty() && config.resources.empty())
+            throw std::invalid_argument("VISA resource list is empty");
         library = LoadLibraryExW(L"visa64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!library) library = LoadLibraryExW(L"visa32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!library) throw std::runtime_error("NI-VISA runtime DLL не найден в System32");
         try {
             viOpenDefaultRM = load<OpenDefaultRmFn>("viOpenDefaultRM");
-            viFindRsrc = load<FindRsrcFn>("viFindRsrc");
             viOpen = load<OpenFn>("viOpen");
             viClose = load<CloseFn>("viClose");
             viSetAttribute = load<SetAttributeFn>("viSetAttribute");
@@ -94,25 +92,32 @@ struct VisaInstrument::Impl
             viRead = load<ReadFn>("viRead");
             ok(viOpenDefaultRM(&resourceManager), "viOpenDefaultRM");
 
-            char descriptor[256]{};
-            for (const auto& expression : config.resources) {
-                if (expression.empty()) continue;
-                ViUInt32 count = 0;
-                findList = 0;
-                const auto status = viFindRsrc(resourceManager, expression.c_str(),
-                    &findList, &count, descriptor);
-                if (status == ResourceNotFound) continue;
-                ok(status, "viFindRsrc");
-                if (count && descriptor[0]) break;
-                if (findList) { viClose(findList); findList = 0; }
-                descriptor[0] = '\0';
+            // Повтор открывает тот же ресурс напрямую. Список поиска нужен
+            // только при первичном обнаружении прибора по маскам профиля.
+            auto address = config.exactResource;
+            if (address.empty()) {
+                const auto viFindRsrc = load<FindRsrcFn>("viFindRsrc");
+                for (const auto& expression : config.resources) {
+                    if (expression.empty()) continue;
+                    char descriptor[256]{};
+                    ViUInt32 count = 0;
+                    ViFindList findList = 0;
+                    const auto status = viFindRsrc(resourceManager, expression.c_str(),
+                        &findList, &count, descriptor);
+                    if (status >= 0 && findList) ok(viClose(findList), "viClose(findList)");
+                    if (status == ResourceNotFound) continue;
+                    ok(status, "viFindRsrc");
+                    if (count && descriptor[0]) {
+                        address = descriptor;
+                        break;
+                    }
+                }
             }
-            if (!descriptor[0]) throw std::runtime_error("VISA прибор не найден");
-            resource = descriptor;
-            ok(viOpen(resourceManager, resource.c_str(), 0, 0, &instrument), "viOpen");
+            if (address.empty()) throw std::runtime_error("VISA прибор не найден");
+            ok(viOpen(resourceManager, address.c_str(), 0, 0, &instrument), "viOpen");
             ok(viSetAttribute(instrument, TimeoutAttribute, config.timeoutMilliseconds),
                "viSetAttribute(VI_ATTR_TMO_VALUE)");
-            if (findList) { viClose(findList); findList = 0; }
+            resource = std::move(address);
         } catch (...) {
             close();
             throw;
@@ -123,16 +128,17 @@ struct VisaInstrument::Impl
     {
         if (viClose) {
             if (instrument) viClose(instrument);
-            if (findList) viClose(findList);
             if (resourceManager) viClose(resourceManager);
         }
-        instrument = resourceManager = findList = 0;
+        instrument = resourceManager = 0;
         if (library) FreeLibrary(library);
         library = nullptr;
+        viClose = nullptr;
     }
 
     void write(const std::string& command)
     {
+        if (!instrument) throw std::runtime_error("VISA сессия закрыта");
         ViUInt32 written = 0;
         ok(viWrite(instrument, reinterpret_cast<const unsigned char*>(command.data()),
                    static_cast<ViUInt32>(command.size()), &written), "viWrite");
@@ -180,6 +186,7 @@ std::string VisaInstrument::query(const std::string& command, unsigned delayMill
 void VisaInstrument::clear()
 {
 #ifdef _WIN32
+    if (!impl_->instrument) throw std::runtime_error("VISA сессия закрыта");
     // Не требуем viClear на обычном пути, только при восстановлении.
     Impl::ok(impl_->load<Impl::ClearFn>("viClear")(impl_->instrument), "viClear");
 #else
@@ -190,6 +197,8 @@ void VisaInstrument::clear()
 void VisaInstrument::reconnect()
 {
 #ifdef _WIN32
+    // После сбоя открытия сохраняется адрес для следующей попытки.
+    impl_->config.exactResource = impl_->resource;
     impl_->close();
     impl_->open();
 #else

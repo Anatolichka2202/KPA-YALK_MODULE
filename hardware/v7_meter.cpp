@@ -3,33 +3,39 @@
 
 #include <cmath>
 #include <map>
-#include <mutex>
 #include <stdexcept>
 
 namespace tu::hardware {
 namespace {
-// Один последовательный обмен на В7. После неуспешного запроса нельзя
-// принимать следующий ответ, пока прибор не подтвердил очистку обмена.
-std::mutex exchangeMutex;
+std::mutex sessionMutex;
+// Неуспешный обмен остаётся отмеченным и после закрытия сессии.
 std::map<std::string, bool> needsClear;
 }
 
-void prepareV7Session(VisaInstrument& instrument)
+V7Session::V7Session(const V7Config& config)
+    : ownership_(sessionMutex), instrument_(config.visa), voltageCommand_(config.dcVoltageCommand)
 {
-    std::lock_guard<std::mutex> lock(exchangeMutex);
-    auto& dirty = needsClear[instrument.resourceName()];
+}
+
+const std::string& V7Session::resourceName() const
+{
+    return instrument_.resourceName();
+}
+
+void V7Session::prepare()
+{
+    auto& dirty = needsClear[resourceName()];
     if (dirty) {
-        instrument.clear();
+        instrument_.clear();
         dirty = false;
     }
 }
 
-double readV7Voltage(VisaInstrument& instrument, const std::string& command)
+double V7Session::readVoltage()
 {
-    std::lock_guard<std::mutex> lock(exchangeMutex);
-    auto& dirty = needsClear[instrument.resourceName()];
-    return readV7Exchange(dirty, [&] { instrument.clear(); }, [&] {
-        const auto response = instrument.query(command);
+    auto& dirty = needsClear[resourceName()];
+    return readV7Exchange(dirty, [&] { instrument_.clear(); }, [&] {
+        const auto response = instrument_.query(voltageCommand_);
         std::size_t parsed = 0;
         const double result = std::stod(response, &parsed);
         if (response.find_first_not_of(" \t\r\n", parsed) != std::string::npos
@@ -45,10 +51,10 @@ double readV7Voltage(const V7Config& config)
     std::string firstFailure;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         try {
-            VisaInstrument instrument(retry.visa);
+            V7Session session(retry);
             // Повтор адресуется тому же прибору, а не другому совпадению маски.
-            retry.visa.resources = {instrument.resourceName()};
-            return readV7Voltage(instrument, retry.dcVoltageCommand);
+            retry.visa.exactResource = session.resourceName();
+            return session.readVoltage();
         } catch (const std::exception& error) {
             if (attempt)
                 throw std::runtime_error("В7: первый отказ: " + firstFailure

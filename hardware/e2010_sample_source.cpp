@@ -1,7 +1,9 @@
 #include "e2010_sample_source.h"
 #include "capture_freshness.h"
 
+#include <algorithm>
 #include <chrono>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -384,6 +386,8 @@ void E2010SampleSource::readerLoop()
     std::size_t index = 0;
     using Clock = std::chrono::steady_clock;
     auto nextStateCheck = Clock::now();
+    auto lastSubmission = Clock::now();
+    std::chrono::microseconds longestSubmissionGap{};
 
     try {
         while (!stopRequested_.load()) {
@@ -428,6 +432,10 @@ void E2010SampleSource::readerLoop()
                 notifyError("E2010: ReadData failed");
                 break;
             }
+            const auto submitted = Clock::now();
+            longestSubmissionGap = (std::max)(longestSubmissionGap,
+                std::chrono::duration_cast<std::chrono::microseconds>(submitted - lastSubmission));
+            lastSubmission = submitted;
             // Порядок доставки совпадает с порядком постановки запросов.
             index = (index + 1) % requestCount_;
             // Не выполняем запрос состояния из второго потока и не задерживаем
@@ -439,7 +447,13 @@ void E2010SampleSource::readerLoop()
                     break;
                 }
                 if (state.BufferOverrun & (1u << BUFFER_OVERRUN_E2010)) {
-                    notifyError("E2010: ADC buffer overrun");
+                    std::ostringstream detail;
+                    detail << "E2010: ADC buffer overrun; completed_words=" << completedWords_.load()
+                           << "; max_read_gap_us=" << longestSubmissionGap.count()
+                           << "; fifo_bytes=" << state.CurBufferFilling
+                           << "; fifo_max_bytes=" << state.MaxOfBufferFilling
+                           << "; fifo_capacity_bytes=" << state.BufferSize;
+                    notifyError(detail.str());
                     break;
                 }
                 nextStateCheck = Clock::now() + std::chrono::milliseconds(fifoPollMs_);

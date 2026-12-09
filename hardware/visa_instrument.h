@@ -11,6 +11,7 @@ namespace tu::hardware {
 struct VisaConfig {
     std::vector<std::string> resources;
     unsigned timeoutMilliseconds = 2000;
+    std::string exactResource;
 };
 
 class VisaInstrument final

@@ -13,7 +13,10 @@ public:
     {
         if (state_ != State::Available || !standAllowsRetry || captureBusy || counterConfirmed)
             return false;
-        if (error != "E2010: ADC buffer overrun" && error != "E2010: data wait timeout"
+        const bool overrun = error == "E2010: ADC buffer overrun"
+            || error.compare(0, sizeof("E2010: ADC buffer overrun; ") - 1,
+                             "E2010: ADC buffer overrun; ") == 0;
+        if (!overrun && error != "E2010: data wait timeout"
             && error != "E2010: incomplete or invalid ADC read")
             return false;
         state_ = State::Pending;

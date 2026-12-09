@@ -700,7 +700,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
         tu::hardware::IsdRouter isd({host.toStdString()});
         auto meter = loadV7(root);
         result.v7VoltageCommand = QString::fromStdString(meter.dcVoltageCommand).simplified();
-        if (!v7Resource.empty()) meter.visa.resources = {v7Resource};
+        meter.visa.exactResource = v7Resource;
         // Ограничиваем ожидание ответа В7 при включённом воздействии.
         meter.visa.timeoutMilliseconds = std::min(meter.visa.timeoutMilliseconds, 3000u);
         if (cancelled.load()) {
@@ -711,19 +711,24 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
         // Поиск ресурса и открытие VISA выполняем при подтверждённом OFF,
         // а не между включением воздействия и снятием результата.
         publish(result, QStringLiteral("Подключение В7 (VISA) до включения воздействия."));
-        std::unique_ptr<tu::hardware::VisaInstrument> meterSession;
+        std::unique_ptr<tu::hardware::V7Session> meterSession;
         try {
             mark("v7_session_open_started");
-            meterSession = std::make_unique<tu::hardware::VisaInstrument>(meter.visa);
+            meterSession = std::make_unique<tu::hardware::V7Session>(meter);
             result.v7Resource = meterSession->resourceName();
+            if (cancelled.load()) {
+                mark("point_cancelled");
+                result.timeline = std::move(timeline);
+                return result;
+            }
             // При подтверждённом OFF очистить незавершённый обмен до любых
             // воздействий; при повторе дополнительно получить новый ответ В7.
-            tu::hardware::prepareV7Session(*meterSession);
+            meterSession->prepare();
             mark("v7_session_ready");
-            if (verifyV7BeforeRetry) {
+            if (verifyV7BeforeRetry && !cancelled.load()) {
                 publish(result, QStringLiteral("В7: проверка связи при выключенном воздействии."));
                 mark("v7_retry_read_started");
-                mark("v7_retry_read", tu::hardware::readV7Voltage(*meterSession, meter.dcVoltageCommand));
+                mark("v7_retry_read", meterSession->readVoltage());
             }
         } catch (const std::exception& error) {
             result.v7Failed = true;
@@ -731,7 +736,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
         }
         const auto measureV7 = [&](const char* phase) {
             try {
-                return tu::hardware::readV7Voltage(*meterSession, meter.dcVoltageCommand);
+                return meterSession->readVoltage();
             } catch (const std::exception& error) {
                 result.v7Failed = true;
                 throw std::runtime_error(std::string("В7: ") + phase + ": " + error.what());
@@ -834,11 +839,13 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                         : QStringLiteral("В7 вне окна уставки. Записывается одна выборка M16, затем OFF."));
                     captureM16();
                     if (cancelled.load()) return;
+                    // После отказа В7 следующий запрос требует очистки обмена.
+                    // Сохраняем выборку M16 и снимаем воздействие до нового опроса.
+                    if (!meterError.isEmpty())
+                        throw std::runtime_error(QStringLiteral("В7 не ответил: %1").arg(meterError).toStdString());
                     if (result.before) measureAfterCapture("после диагностического захвата M16");
                     if (!result.codes.count)
                         throw std::runtime_error("Нет целостной выборки M16 при удержании.");
-                    if (!meterError.isEmpty())
-                        throw std::runtime_error(QStringLiteral("В7 не ответил: %1").arg(meterError).toStdString());
                     if (!v7AtTarget)
                         throw std::runtime_error("В7 вне окна уставки. Длительное удержание отменено.");
                     if (!std::isfinite(*result.after) || std::abs(*result.after - target) > targetWindow)
@@ -908,10 +915,11 @@ DrivenAnalogResult driveDiscreteVoltagePoint(const QDir& root, const YAML::Node&
         tu::hardware::IsdRouter isd({host.toStdString()});
         auto meter = loadV7(root);
         meter.visa.timeoutMilliseconds = std::min(meter.visa.timeoutMilliseconds, 3000u);
-        tu::hardware::VisaInstrument meterSession(meter.visa);
-        tu::hardware::prepareV7Session(meterSession);
+        tu::hardware::V7Session meterSession(meter);
+        if (cancelled.load()) return result;
+        meterSession.prepare();
         const auto target = spec.target(expected);
-        const auto readVoltage = [&] { return tu::hardware::readV7Voltage(meterSession, meter.dcVoltageCommand); };
+        const auto readVoltage = [&] { return meterSession.readVoltage(); };
         const auto requireOutputOn = [&] {
             // Для подтверждения воздействия достаточно статуса выхода и показаний В7.
             // Диагностические запросы напряжения и тока АКИП выполняет фоновый опрос.
@@ -1292,8 +1300,8 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
         // Prepare a single clean VISA session while the stimulus is OFF.
         auto meter = loadV7(root);
         meter.visa.timeoutMilliseconds = std::min(meter.visa.timeoutMilliseconds, 3000u);
-        tu::hardware::VisaInstrument meterSession(meter.visa);
-        tu::hardware::prepareV7Session(meterSession);
+        tu::hardware::V7Session meterSession(meter);
+        meterSession.prepare();
         rememberPendingPowerOff(config);
         try {
             supply.setVoltage(1.0);
@@ -1306,7 +1314,7 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
                 throw std::runtime_error("Недопустимые параметры стабилизации В7.");
             std::atomic_bool cancelled{false};
             const bool matched = waitForStableVoltage([&] {
-                const double volts = tu::hardware::readV7Voltage(meterSession, meter.dcVoltageCommand);
+                const double volts = meterSession.readVoltage();
                 return std::isfinite(volts) && std::abs(volts - 1.0) <= 0.1;
             }, cancelled, timeout, poll, stable);
             checkedOff(supply, config);
