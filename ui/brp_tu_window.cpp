@@ -1390,18 +1390,32 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
     // Known main: only test the unknown active supply. Known active:
     // test the main load response, then reset the ISD.
     // Both unknown: reset the ISD, find active by 1 V/V7, then main by load.
-    // One acknowledged baseline for the entire functional identification pass.
-    resetIsd();
+    // Perform the baseline once per identification cycle, at the right
+    // position: before the 1 V test, or after main power if active is known.
+    bool baselineConfirmed = false;
+    const auto resetOnce = [&] {
+        if (baselineConfirmed) return;
+        resetIsd();
+        baselineConfirmed = true;
+    };
     QString assignedActivePort = activePort;
     if (!activeKnown) {
+        resetOnce();
         const auto selected = uniquePassing(checkActive, mainPort);
         assignRole("stimulus_akip", selected, 1);
         assignedActivePort = selected.port;
     }
     *identifyingActive = false;
     if (!mainKnown) {
-        const auto selected = uniquePassing(checkMain, assignedActivePort);
-        assignRole("akip", selected, 0);
+        std::optional<Candidate> selected;
+        try {
+            selected = uniquePassing(checkMain, assignedActivePort);
+        } catch (...) {
+            if (activeKnown) resetOnce();
+            throw;
+        }
+        if (activeKnown) resetOnce();
+        assignRole("akip", *selected, 0);
     }
     return resolved;
 }
@@ -2889,7 +2903,7 @@ struct BrpTuWindow::Impl {
         });
         watcher->setFuture(QtConcurrent::run([host, root = root, profile, rs485 = flow->rs485Port(),
                                              unconfirmedDevice = unconfirmedPowerDevice](QPromise<Readiness>& promise) {
-            promise.setProgressRange(0, 7);
+            promise.setProgressRange(0, 256);
             int stage = 0;
             const auto reportOperation = [&promise, &stage](const QString& operation) {
                 promise.setProgressValueAndText(++stage, operation);
