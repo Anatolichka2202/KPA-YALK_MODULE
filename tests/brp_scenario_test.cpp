@@ -532,6 +532,58 @@ void testAkipOutputStatusWithoutCurrentTelemetry()
     require(commands == QList<QByteArray>{"MEAS:VOLT?", "MEAS:CURR?", "OUTP?", "OUTP?"},
             "AKIP output confirmation queried voltage or current diagnostics");
 }
+void testAkipCurrentSetpointReadbackRetry()
+{
+    const int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+    require(master >= 0, "cannot create AKIP PTY");
+    struct FdGuard { int fd; ~FdGuard() { close(fd); } } guard{master};
+    require(grantpt(master) == 0 && unlockpt(master) == 0, "cannot unlock AKIP PTY");
+    const char* slave = ptsname(master);
+    require(slave != nullptr, "cannot resolve AKIP PTY");
+
+    tu::hardware::AkipConfig config;
+    config.portName = slave;
+    config.timeoutMilliseconds = 300;
+    auto verification = QtConcurrent::run([config] {
+        tu::hardware::Akip1160 supply(config, true);
+        supply.setCurrentLimit(0.010);
+        try {
+            supply.setCurrentLimit(0.010);
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    });
+
+    QByteArray pending;
+    QList<QByteArray> commands;
+    int writes = 0;
+    int reads = 0;
+    require(waitUntil([&] {
+        char buffer[128];
+        const auto count = read(master, buffer, sizeof(buffer));
+        if (count > 0) pending.append(buffer, static_cast<qsizetype>(count));
+        for (auto newline = pending.indexOf('\n'); newline >= 0; newline = pending.indexOf('\n')) {
+            const auto command = pending.left(newline).trimmed();
+            pending.remove(0, newline + 1);
+            commands.append(command);
+            if (command == "CURR 0.010") {
+                ++writes;
+                reads = 0;
+            } else if (command == "CURR?") {
+                ++reads;
+                const QByteArray reply = writes == 1 && reads >= 2 ? "0.010\n" : "0.000\n";
+                require(write(master, reply.constData(), static_cast<std::size_t>(reply.size())) == reply.size(),
+                        "cannot send current setpoint reply");
+            }
+        }
+        return verification.isFinished();
+    }, 5000), "AKIP current setpoint retry timed out");
+    require(verification.result(), "persistent zero was accepted as current setpoint");
+    require(commands == QList<QByteArray>{"CURR 0.010", "CURR?", "CURR?",
+                "CURR 0.010", "CURR?", "CURR?", "CURR?", "OUTP OFF"},
+            "setpoint retry did not preserve strict confirmation and safe shutdown");
+}
 #endif
 
 void testIsdPreparation()
@@ -1832,6 +1884,7 @@ int main(int argc, char** argv)
         testStageSections();
 #ifdef Q_OS_LINUX
         testAkipOutputStatusWithoutCurrentTelemetry();
+        testAkipCurrentSetpointReadbackRetry();
 #endif
         testIsdPreparation();
 #if BRP_ENABLE_MANUAL_TESTS
