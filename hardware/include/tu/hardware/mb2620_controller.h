@@ -21,10 +21,10 @@ struct Mb2620DeviceInfo {
 };
 
 struct Mb2620MessageRequest {
-    int remoteTerminal = 1;      // 0..30; 31 is broadcast and is not accepted here.
-    int subaddress = 1;          // 1..30; 0 and 31 are mode-code fields.
+    int remoteTerminal = -1;      // 0..30; 31 is broadcast and is not accepted here.
+    int subaddress = 0;          // 1..30; 0 and 31 are mode-code fields.
     QVector<quint16> dataWords;  // 1..32 words.
-    bool channelA = true;
+    bool channelA = false;
 };
 
 struct Mb2620TraceRecord {
