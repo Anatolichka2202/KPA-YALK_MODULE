@@ -29,7 +29,7 @@ std::optional<Profile> parseProfile(std::string_view id) noexcept
 WordObservation DataProcessor::observe(std::uint16_t word) const noexcept
 {
     const auto payload = static_cast<std::uint16_t>(word & payloadMask);
-    const bool match = payload == initializationPattern;
+    const bool match = word == initializationPattern;
     auto quality = Quality::UnverifiedProfile;
     if (profile_ == Profile::AstraInitObservationV1 || adaptiveDev(profile_))
         quality = match ? Quality::Ambiguous : Quality::NoKnownAmbiguity;

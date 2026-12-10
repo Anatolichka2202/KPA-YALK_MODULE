@@ -447,7 +447,7 @@ void CodeRange::consume(const std::vector<uint16_t>& words,
     const auto mask = (1u << check.bits) - 1;
     for (std::size_t word = layout.firstWord; word < words.size(); word += layout.stride) {
         const auto payload = words[word] & 0x7FF;
-        if (skipMissing && payload == 0x2AA) continue;
+        if (skipMissing && words[word] == 0x2AA) continue;
         const auto value = (payload >> check.shifts[channel]) & mask;
         if (collectRaw)
             raw.push_back({static_cast<uint16_t>(payload), value, static_cast<unsigned>(word),
@@ -516,6 +516,30 @@ bool presentInBothWindows(const std::array<CodeRange, 2>& samples)
 bool CodeRange::matches(unsigned expectedMin, unsigned expectedMax) const
 {
     return count && minimum >= expectedMin && maximum <= expectedMax;
+}
+
+std::optional<V7Reference> referenceDuringCapture(const CodeRange& codes,
+    const std::vector<V7Reading>& readings, std::optional<double> settledBefore)
+{
+    V7Reference reference{};
+    if (codes.firstGroupAt && codes.lastGroupAt) {
+        for (const auto& reading : readings) {
+            if (reading.startedAt < *codes.firstGroupAt || reading.finishedAt > *codes.lastGroupAt
+                || !std::isfinite(reading.volts)) continue;
+            if (!reference.readings) reference.minimum = reference.maximum = reading.volts;
+            reference.minimum = std::min(reference.minimum, reading.volts);
+            reference.maximum = std::max(reference.maximum, reading.volts);
+            reference.volts += reading.volts;
+            ++reference.readings;
+        }
+    }
+    if (reference.readings) {
+        reference.volts /= reference.readings;
+        return reference;
+    }
+    if (settledBefore && std::isfinite(*settledBefore))
+        return V7Reference{*settledBefore, *settledBefore, *settledBefore, 0};
+    return std::nullopt;
 }
 
 double VoltageScale::volts(unsigned code) const

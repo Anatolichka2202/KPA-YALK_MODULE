@@ -1129,13 +1129,41 @@ void testProtocolPresentation()
     first.children.push_back(attempt);
     run.configuration["test_provenance"] = "fixture";
 
+    tu::MeasurementResult analogMeasurement;
+    analogMeasurement.measured = 0.54;
+    analogMeasurement.verdict = tu::RunVerdict::Ok;
+    analogMeasurement.attributes = {{"nominal_target_v", "40.000"}, {"v7_reference_v", "39.97"},
+        {"v7_before_v", "39.95"}, {"v7_after_v", "39.99"}, {"yagr_min_v", "39.200"},
+        {"yagr_max_v", "39.700"}, {"scale_span_v", "40"}, {"tolerance_band", "working_only"}};
+    first.measurements.push_back(analogMeasurement);
     const QDir output(reports.path());
     const auto txtPath = output.filePath(QStringLiteral("TU_report-format-fixture.txt"));
     const auto jsonPath = output.filePath(QStringLiteral("TU_report-format-fixture.json"));
+#if BRP_ENABLE_MANUAL_TESTS
+    const QDir records(output.filePath(QStringLiteral("diagnostics")));
+    require(output.mkpath(QStringLiteral("diagnostics")), "cannot create diagnostics fixture");
+    const auto saveDiagnostic = [&](const QString& name, const QByteArray& contents) {
+        QFile file(records.filePath(name));
+        require(file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size(),
+            "cannot save diagnostic fixture");
+        return file.fileName();
+    };
+    const auto firstCsv = QStringLiteral("report-format-fixture_point1_a.csv");
+    const auto secondCsv = QStringLiteral("report-format-fixture_point1_b_acquisition.csv");
+    first.children.front().measurements.push_back(measurement);
+    first.children.front().measurements.front().attributes["diagnostic_csv"] =
+        saveDiagnostic(firstCsv, "# failed\r\n1,2\r\n").toStdString();
+#endif
     writeTuProgress(run);
     auto txt = readText(txtPath);
     require(txt.contains(QStringLiteral("TEST.1"))
         && txt.contains(QStringLiteral("1,250 В"))
+        && txt.count(QStringLiteral("УСТАНОВКА ГЕНЕРАТОРА:")) == 1
+        && txt.contains(QStringLiteral("ВОЛЬТМЕТР: 39,97 В"))
+        && txt.contains(QStringLiteral("Расхождение: 1,350000 %"))
+        && txt.contains(QStringLiteral("Предел ТУ 1 % превышен"))
+        && !txt.contains(QStringLiteral("ПРОЙДЕНО · 1,5 %"))
+        && !txt.contains(QStringLiteral("39,95"))
         && txt.contains(QStringLiteral("ВЫПОЛНЯЕТСЯ"))
         && !txt.contains(QStringLiteral("TEST.2"))
         && !txt.contains(QStringLiteral("МЕТОДИКА_НЕ_НАЧАТА"))
@@ -1152,6 +1180,11 @@ void testProtocolPresentation()
     run.steps[1].message = "Недостаточно данных";
     run.verdict = tu::RunVerdict::Incomplete;
     run.finishedAt = std::chrono::system_clock::now();
+#if BRP_ENABLE_MANUAL_TESTS
+    first.children.back().measurements.front().attributes["diagnostic_csv"] =
+        saveDiagnostic(secondCsv, "# replay\n3,4\n").toStdString();
+    const auto foreignCsv = saveDiagnostic(QStringLiteral("another-run_diagnostic.csv"), "# foreign\n");
+#endif
     require(writeTuReport(run, QStringLiteral("Испытатель")) == txtPath,
         "report action did not return the TXT path");
     txt = readText(txtPath);
@@ -1164,6 +1197,21 @@ void testProtocolPresentation()
     const auto document = QJsonDocument::fromJson(readText(jsonPath).toUtf8());
     const auto data = document.object();
     const auto steps = data.value(QStringLiteral("steps")).toArray();
+#if BRP_ENABLE_MANUAL_TESTS
+    const auto archive = data.value(QStringLiteral("diagnostics")).toString();
+    const auto packed = QJsonDocument::fromJson(readText(output.filePath(archive)).toUtf8())
+        .object().value(QStringLiteral("csv")).toObject();
+    const auto attempts = steps.first().toObject().value(QStringLiteral("attempts")).toArray();
+    const auto locator = [&](qsizetype index) {
+        return attempts.at(index).toObject().value(QStringLiteral("measurements")).toArray().first()
+            .toObject().value(QStringLiteral("attributes")).toObject().value(QStringLiteral("diagnostic_csv")).toString();
+    };
+    require(packed.size() == 2 && packed.value(firstCsv).toString() == QStringLiteral("# failed\r\n1,2\r\n")
+        && packed.value(secondCsv).toString() == QStringLiteral("# replay\n3,4\n")
+        && locator(0) == archive + QLatin1Char('#') + firstCsv && locator(1) == archive + QLatin1Char('#') + secondCsv
+        && !records.exists(firstCsv) && !records.exists(secondCsv) && QFileInfo::exists(foreignCsv),
+        "diagnostics did not preserve attempts, raw contents or the unrelated CSV");
+#endif
     require(!document.isNull() && steps.size() == 4
         && steps.at(0).toObject().value(QStringLiteral("attempts")).toArray().size() == 2
         && data.value(QStringLiteral("operator")).toString() == QStringLiteral("Испытатель")
@@ -1308,8 +1356,11 @@ void testScenarioAndReport()
     saveHmiScreenshot(window, QStringLiteral("03_analog_result_simulation"));
     const auto firstVoltageTxt = readText(readLatestTranscript());
     const auto firstVoltageJson = readText(listTuCheckpoints().first().absoluteFilePath());
-    require(firstVoltageTxt.contains(QStringLiteral("В7:"))
-        && firstVoltageTxt.contains(QStringLiteral("Макс. расхождение"))
+    require(firstVoltageTxt.contains(QStringLiteral("УСТАНОВКА ГЕНЕРАТОРА:"))
+        && firstVoltageTxt.contains(QStringLiteral("ВОЛЬТМЕТР:"))
+        && firstVoltageTxt.contains(QStringLiteral("Расхождение:"))
+        && !firstVoltageTxt.contains(QStringLiteral("Макс. расхождение"))
+        && !firstVoltageTxt.contains(QStringLiteral("В7 до/после"))
         && !firstVoltageTxt.contains(QStringLiteral("Выборка:"))
         && firstVoltageJson.contains(QStringLiteral("max_error_raw_v"))
         && firstVoltageJson.contains(QStringLiteral("max_error_avg16_v"))

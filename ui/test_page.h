@@ -51,7 +51,7 @@ public:
     void setTelemetryProfile(const QVector<TelemetryChannelDefinition>& channels);
     void setTelemetrySnapshot(const QString& summary, const QVector<TelemetryChannelReading>& readings);
     void clearTelemetrySnapshot();
-    void setVoltage(const QString& before, const QString& after, const QString& error);
+    void setVoltage(const QString& before, const QString& after, const QString& error, const QString& source = {});
     void appendPowerSample(const std::optional<tu::hardware::PowerState>& main,
                           const std::optional<tu::hardware::PowerState>& stimulus,
                           const QString& mainError = {}, const QString& stimulusError = {});

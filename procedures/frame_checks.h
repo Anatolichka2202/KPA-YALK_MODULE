@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <deque>
@@ -210,6 +211,7 @@ struct CodeRange {
     bool linkOutage = false;
     bool linkMostlyMissing = false;
     bool incomplete = false;
+    std::optional<std::chrono::steady_clock::time_point> firstGroupAt, lastGroupAt;
     std::vector<RawAnalogSample> raw;
     std::shared_ptr<const AcquisitionEvidence> acquisition;
     void consume(const std::vector<uint16_t>& words, const FrameCheck& check, std::size_t channel,
@@ -219,6 +221,19 @@ struct CodeRange {
     void merge(const CodeRange& group);
     bool matches(unsigned expectedMin, unsigned expectedMax) const;
 };
+
+struct V7Reading {
+    std::chrono::steady_clock::time_point startedAt, finishedAt;
+    double volts;
+};
+
+struct V7Reference {
+    double volts, minimum, maximum;
+    std::size_t readings;
+};
+
+std::optional<V7Reference> referenceDuringCapture(const CodeRange& codes,
+    const std::vector<V7Reading>& readings, std::optional<double> settledBefore);
 
 // Два окна по 128 реально принятых групп. Допускается один краткий разрыв.
 // Повторная группа считается разрывом и не добавляет новый отсчёт.

@@ -16,7 +16,7 @@ int main()
         const auto a = unknown.observe(static_cast<std::uint16_t>(word));
         const auto b = candidate.observe(static_cast<std::uint16_t>(word));
         const auto payload = word & 0x07ffu;
-        const bool match = payload == 0x02aau;
+        const bool match = word == 0x02aau;
         if (a.rawWord != word || b.rawWord != word ||
             a.payload != payload || b.payload != payload ||
             a.matchesInitializationPattern != match || b.matchesInitializationPattern != match ||
@@ -35,8 +35,8 @@ int main()
         const auto obs = view.observeAt(i);
         stats.add(obs, obs.payload >> 1);
     }
-    if (stats.all.count != 4 || stats.all.sum != 1193 || stats.matches != 2 ||
-        stats.ambiguous != 2 || stats.outsidePattern.count != 2 ||
+    if (stats.all.count != 4 || stats.all.sum != 1193 || stats.matches != 1 ||
+        stats.ambiguous != 1 || stats.outsidePattern.count != 3 ||
         stats.outsidePattern.minimum != 0 || stats.outsidePattern.maximum != 511) return 4;
     DiagnosticComparison onlyPattern;
     onlyPattern.add(candidate.observe(0x2aa), 341);
@@ -68,13 +68,15 @@ int main()
     add(lost, 0x002, 63);
     if (lost.currentMissingRun() || lost.recoveredRuns() != 1 ||
         lost.incompleteWindowSamples() != 0 || lost.accepted().size() != 1 || lost.complete()) return 11;
-    AdaptiveCapture unverified(Profile::Unverified, 2, 1);
+    AdaptiveCapture unverified(Profile::Unverified, 3, 1);
     add(unverified, 0x2aa, 0);
     add(unverified, 0x2ab, 1);
-    add(unverified, 0x002, 2);
+    add(unverified, 0x82aa, 2);
+    add(unverified, 0x002, 3);
     if (!unverified.complete() || unverified.missing() != 1 ||
         unverified.accepted()[0].rawWord != 0x2ab ||
-        unverified.accepted()[1].rawWord != 0x002) return 12;
+        unverified.accepted()[1].rawWord != 0x82aa ||
+        unverified.accepted()[2].rawWord != 0x002) return 12;
     LinkQualityWindow quality;
     for (std::size_t i = 0; i < LinkQualityWindow::groupLimit - 1; ++i) quality.appendGroup(10, 10);
     if (quality.complete() || quality.continuousOutage()) return 13;

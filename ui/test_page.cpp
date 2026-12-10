@@ -430,9 +430,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         point->setWordWrap(true);
         point->setMinimumWidth(0);
         point->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-        row.status->setWordWrap(true);
-        row.status->setMinimumWidth(0);
-        row.status->setMaximumWidth(100);
+        row.status->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Preferred);
         top->addWidget(point, 1);
         top->addWidget(row.status);
         layout->addLayout(top);
@@ -857,12 +855,13 @@ void TestPage::appendPowerSample(const std::optional<tu::hardware::PowerState>& 
     present(stimulus, stimulusError, impl_->stimulusVoltageValue, impl_->stimulusCurrentValue, impl_->stimulusOutput);
 }
 
-void TestPage::setVoltage(const QString& before, const QString& after, const QString& error)
+void TestPage::setVoltage(const QString& before, const QString& after, const QString& error, const QString& source)
 {
     impl_->maximumError->setText(error.isEmpty() ? QStringLiteral("—") : error);
     impl_->meterValue->setText(!after.isEmpty() ? after : !before.isEmpty() ? before : QStringLiteral("—"));
-    impl_->meterValue->setToolTip(!after.isEmpty() || !before.isEmpty()
-        ? QStringLiteral("Показание В7") : QStringLiteral("Нет измерений В7"));
+    impl_->meterValue->setToolTip(!source.isEmpty() ? source
+        : after.isEmpty() && before.isEmpty() ? QStringLiteral("Нет измерений В7")
+                                              : QStringLiteral("Показание В7"));
 }
 
 void TestPage::appendRunEvent(const tu::RunEvent& event)

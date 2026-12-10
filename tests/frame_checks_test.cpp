@@ -402,6 +402,25 @@ int main(int argc, char** argv)
         const auto drift = compareVoltage(*byNumber(3).scale, codes, 20.02, 20.51);
         require(drift.maximumErrorVolts > *drift.toleranceVolts,
                 "V7 drift must affect the comparison");
+        const auto start = std::chrono::steady_clock::time_point{};
+        const auto at = [&](int ms) { return start + std::chrono::milliseconds(ms); };
+        CodeRange timed;
+        timed.firstGroupAt = at(10);
+        timed.lastGroupAt = at(90);
+        std::vector<V7Reading> readings{{at(0), at(20), 90}, {at(80), at(100), 80}};
+        const auto fallback = referenceDuringCapture(timed, readings, 1.25);
+        require(fallback && fallback->volts == 1.25 && fallback->readings == 0,
+                "V7 readings crossing either capture boundary must not be used");
+        require(!referenceDuringCapture(timed, readings, std::nullopt),
+                "missing V7 reference must not become a fabricated value");
+        for (int count = 1; count <= 4; ++count) {
+            readings.push_back({at(10 * count), at(10 * count + 2), static_cast<double>(count)});
+            const auto reference = referenceDuringCapture(timed, readings, 1.25);
+            require(reference && reference->readings == static_cast<std::size_t>(count)
+                && reference->volts == (count + 1) * 0.5
+                && reference->minimum == 1 && reference->maximum == count,
+                "V7 must use every in-window reading without a fixed minimum");
+        }
         const auto scale = *byNumber(3).scale;
         auto rawWindow = codes;
         rawWindow.raw.resize(voltageCaptureSamples, rawWindow.raw.front());
