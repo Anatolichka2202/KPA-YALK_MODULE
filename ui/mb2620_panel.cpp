@@ -34,7 +34,7 @@ bool parseWords(const QString& text, QVector<quint16>* words, QString* error)
 {
     if (!words) return false;
     words->clear();
-    const auto tokens = text.split(QRegularExpression(QStringLiteral("[\\\\s,;]+")),
+    const auto tokens = text.split(QRegularExpression(QStringLiteral("[\\s,;]+")),
                                    Qt::SkipEmptyParts);
     if (tokens.isEmpty()) {
         if (error) *error = QStringLiteral("Введите хотя бы одно 16-битное слово в HEX.");
@@ -292,6 +292,7 @@ void Mb2620Panel::onOperationFinished()
     }
     case OperationResult::Kind::Open:
         connected_ = result.success;
+        setBusy(false);
         if (connected_) {
             status_->setText(QStringLiteral("Подключено: %1 · режим КШ").arg(result.description));
             firmware_->setText(QStringLiteral("Регистр версии USB-микропрограммы: %1").arg(result.firmware));
