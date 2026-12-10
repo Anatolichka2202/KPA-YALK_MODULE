@@ -40,6 +40,9 @@ int main()
     request.dataWords.clear();
     require(!Mb2620Controller::isValidRequest(request), "empty data payload must not be accepted");
 
+    request.dataWords = {0x0001};
+    require(Mb2620Controller::isValidRequest(request), "one-word payload must be accepted");
+
     request.dataWords.clear();
     for (int i = 0; i < 32; ++i) request.dataWords.push_back(static_cast<quint16>(i));
     require(Mb2620Controller::isValidRequest(request), "32-word payload must be accepted");
