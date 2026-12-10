@@ -642,16 +642,16 @@ void verifyStimulusSupplyOff(const YAML::Node& profile, const QString& rs485, bo
     const auto mainPort = portFor(profile["akip"]);
     const auto identity = stimulus["expected_idn"].as<std::string>();
     if (port.isEmpty() && !stimulus["serial"].as<std::string>("").empty())
-        throw std::runtime_error("Активный АКИП не найден по модели и серийному номеру.");
+        throw std::runtime_error("Генератор тестового напряжения не найден по модели и серийному номеру.");
     if (port.isEmpty() || identity.empty() || port.compare(mainPort, Qt::CaseInsensitive) == 0
         || port.compare(canonicalComPort(rs485), Qt::CaseInsensitive) == 0)
-        throw std::runtime_error("Для активного АКИП требуется отдельный COM-порт и модель прибора.");
+        throw std::runtime_error("Для генератора тестового напряжения требуется отдельный COM-порт и модель прибора.");
 
     tu::hardware::Akip1160 supply(akipDevice(stimulus), true);
     if (!configureProtection) {
         supply.probe();
         if (supply.outputEnabled())
-            throw std::runtime_error("Перед коммутацией выключите выход активного АКИП.");
+            throw std::runtime_error("Перед коммутацией выключите выход генератора тестового напряжения.");
         return;
     }
     // При выключенном выходе автоматически применяем уже утверждённые
@@ -857,7 +857,7 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                         result.stimulus.reset();
                     }
                     if (result.stimulus && !result.stimulus->outputEnabled)
-                        throw std::runtime_error("Активный АКИП потерял состояние ON.");
+                        throw std::runtime_error("Генератор тестового напряжения потерял состояние ON.");
                 };
                 QString meterError;
                 bool v7AtTarget = false;
@@ -968,7 +968,7 @@ DrivenAnalogResult driveDiscreteVoltagePoint(const QDir& root, const YAML::Node&
         if (cancelled.load()) return result;
         const auto stimulus = profile["stimulus_akip"];
         if (!stimulus || !stimulus["enabled"].as<bool>(true))
-            throw std::runtime_error((signalName + QStringLiteral(": активный АКИП недоступен.")).toStdString());
+            throw std::runtime_error((signalName + QStringLiteral(": генератор тестового напряжения недоступен.")).toStdString());
         verifyStimulusSupplyOff(profile, rs485);
         auto config = akipDevice(stimulus);
         config.overvoltageLimitV = stimulus["ovp_v"].as<double>();
@@ -985,7 +985,7 @@ DrivenAnalogResult driveDiscreteVoltagePoint(const QDir& root, const YAML::Node&
             // Для подтверждения воздействия достаточно статуса выхода и показаний В7.
             // Диагностические запросы напряжения и тока АКИП выполняет фоновый опрос.
             if (!supply.outputEnabled())
-                throw std::runtime_error((signalName + QStringLiteral(": активный АКИП потерял ON.")).toStdString());
+                throw std::runtime_error((signalName + QStringLiteral(": генератор тестового напряжения потерял ON.")).toStdString());
         };
         const auto timeout = stimulus["settle_timeout_ms"].as<unsigned>(18000);
         const auto poll = stimulus["settle_poll_ms"].as<unsigned>(150);
@@ -1089,7 +1089,7 @@ BbPrCommandResult issueBbPrPulse(const QDir& root, const QString& host, const QS
             if (!localLock->tryLock() || readPendingPowerOff())
                 throw std::runtime_error("Стенд занят или требуется восстановление OFF");
         }
-        // Реле импульса можно переключать только с подтверждённым OFF активного АКИП.
+        // Реле импульса можно переключать только с подтверждённым OFF генератора тестового напряжения.
         verifyStimulusSupplyOff(discoverPowerPorts(profile, rs485), rs485);
         router = std::make_unique<tu::hardware::IsdRouter>(tu::hardware::IsdConfig{host.toStdString()});
         if (!router->pulseSwitch(type, channel, milliseconds, cancelled))
@@ -1185,7 +1185,7 @@ BrpPowerProfile loadPowerProfile(const YAML::Node& stand, const QString& rs485)
     BrpPowerProfile profile{};
     const auto port = canonicalComPort(QString::fromStdString(power["port"].as<std::string>("")));
     if (port.isEmpty() && !power["serial"].as<std::string>("").empty())
-        throw std::runtime_error("Основной АКИП не найден по модели и серийному номеру.");
+        throw std::runtime_error("Генератор питания не найден по модели и серийному номеру.");
     if (port.isEmpty()) throw std::runtime_error("Укажите COM-порт АКИП в профиле БРП.");
     if (canonicalComPort(rs485).compare(port, Qt::CaseInsensitive) == 0)
         throw std::runtime_error("АКИП и RS-485 требуют разных COM-портов.");
@@ -1211,7 +1211,7 @@ BrpPowerProfile loadPowerProfile(const YAML::Node& stand, const QString& rs485)
           && profile.overcurrentProtection <= 2
           && profile.nominalWindow > 0 && profile.nominalWindow <= 1
           && profile.settleMs <= 5000))
-        throw std::runtime_error("Некорректные рабочие уставки или защитные пределы основного АКИП.");
+        throw std::runtime_error("Некорректные рабочие уставки или защитные пределы генератора питания.");
     return profile;
 }
 
@@ -1225,7 +1225,7 @@ void requireExternalPower(const tu::hardware::AkipConfig& device, const tu::hard
 {
     if (state.outputEnabled && state.measuredVoltageV >= 24 && state.measuredVoltageV <= 35)
         return;
-    const auto reason = QStringLiteral("Основной АКИП %1: выход %2, %3 В, фактический ток %4 А. Нужен включённый выход и 24–35 В.")
+    const auto reason = QStringLiteral("Генератор питания %1: выход %2, %3 В, фактический ток %4 А. Нужен включённый выход и 24–35 В.")
         .arg(QString::fromStdString(device.portName), state.outputEnabled ? QStringLiteral("ON") : QStringLiteral("OFF"))
         .arg(state.measuredVoltageV, 0, 'f', 3).arg(state.measuredCurrentA, 0, 'f', 3);
     throw std::runtime_error(reason.toUtf8().toStdString());
@@ -1237,7 +1237,7 @@ void requireManagedPower(const BrpPowerProfile& profile, const tu::hardware::Pow
         && state.measuredVoltageV >= 24 && state.measuredVoltageV <= 35
         && std::abs(state.measuredVoltageV - profile.voltage) <= profile.nominalWindow)
         return;
-    throw std::runtime_error(QStringLiteral("Основной АКИП: выход %1, %2 В, фактический ток %3 А; ожидается %4 ± %5 В.")
+    throw std::runtime_error(QStringLiteral("Генератор питания: выход %1, %2 В, фактический ток %3 А; ожидается %4 ± %5 В.")
         .arg(state.outputEnabled ? QStringLiteral("ON") : QStringLiteral("OFF"))
         .arg(state.measuredVoltageV, 0, 'f', 3).arg(state.measuredCurrentA, 0, 'f', 3)
         .arg(profile.voltage, 0, 'f', 3).arg(profile.nominalWindow, 0, 'f', 3).toUtf8().toStdString());
@@ -1313,7 +1313,7 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
     if (!readPendingPowerOffs().empty() || readPendingPowerOff()
         || QFile::exists(pendingDryOffPath()))
         throw std::runtime_error("Сначала завершите восстановление OFF после предыдущего воздействия.");
-    if (!activeRequired) throw std::runtime_error("Нельзя определить роль основного АКИП без активного источника.");
+    if (!activeRequired) throw std::runtime_error("Нельзя определить роль генератора питания без активного источника.");
 
     struct Candidate { QString port; QString serial; };
     std::vector<Candidate> candidates;
@@ -1355,7 +1355,7 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
         tu::hardware::Akip1160 supply(config, true);
         supply.probe();
         if (supply.outputEnabled())
-            throw std::runtime_error("При идентификации активного АКИП выход должен быть OFF.");
+            throw std::runtime_error("При идентификации генератора тестового напряжения выход должен быть OFF.");
         supply.configureProtectionOff(activeNode["ovp_v"].as<double>(),
                                       activeNode["ocp_a"].as<double>());
         // Prepare a single clean VISA session while the stimulus is OFF.
@@ -1516,7 +1516,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
     } catch (const std::exception& exception) {
         result.errors[0] = QString::fromUtf8(exception.what());
     }
-    announce(QStringLiteral("Проверка измерителя В7"));
+    announce(QStringLiteral("Проверка вольтметра"));
     try {
         const auto reading = readMeter(root);
         if (!reading.error.isEmpty()) result.errors[1] = reading.error;
@@ -1635,7 +1635,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
         const YAML::Node stimulus = result.profile["stimulus_akip"];
         result.stimulusDetail = stimulus && stimulus["enabled"].as<bool>(true)
             ? QStringLiteral("Генератор тестового напряжения найден %1").arg(QString::fromStdString(stimulus["port"].as<std::string>()))
-            : QStringLiteral("Активный АКИП отключён в профиле");
+            : QStringLiteral("Генератор тестового напряжения отключён в профиле");
     } catch (const std::exception& exception) {
         if (result.errors[0].isEmpty() && result.errors[2].isEmpty() && result.errors[4].isEmpty())
             result.errors[2] = QString::fromUtf8(exception.what());
@@ -1705,11 +1705,10 @@ struct BrpTuWindow::Impl {
         });
 
         QString defaultPort;
-        bool showCounterPort = !simulation;
+        bool showCounterPort = false;
         if (!simulation) {
             try {
                 const auto profile = loadStand(root);
-                showCounterPort = readCounterProfile(profile).source == CounterSource::Manual;
                 if (const auto rs485 = profile["rs485"])
                     defaultPort = QString::fromStdString(rs485["port"].as<std::string>(""));
             } catch (const std::exception&) {
@@ -1719,6 +1718,10 @@ struct BrpTuWindow::Impl {
         flow->setRs485Selection(showCounterPort, defaultPort);
         if (!showCounterPort && !simulation) flow->setRs485Port(defaultPort);
 #if BRP_ENABLE_MANUAL_TESTS
+        for (const auto* name : {"brpVoltageMethodLabel", "brpVoltageMethod", "brpTestScopeLabel",
+                                 "brpTestScope", "brpEditTestScope"}) {
+            if (auto* control = flow->findChild<QWidget*>(QString::fromLatin1(name))) control->hide();
+        }
         auto* manual = page->manualPage();
         manual->setObjectName(QStringLiteral("brpManualPage"));
         manual->setStyleSheet(QStringLiteral(R"QSS(
@@ -2219,7 +2222,7 @@ struct BrpTuWindow::Impl {
             dryChannel->setObjectName(QStringLiteral("brpDryContactChannel"));
             dryTest = new QPushButton(QStringLiteral("Проверить сухой контакт по M16"), instruments);
             dryTest->setObjectName(QStringLiteral("brpDryContactTest"));
-            dryTest->setToolTip(QStringLiteral("ИСД переключает одно реле. Активный АКИП остаётся выключен. "
+            dryTest->setToolTip(QStringLiteral("ИСД переключает одно реле. Генератор тестового напряжения остаётся выключен. "
                 "Ожидаемый переход M16: 1 → 0 → 1."));
             instrumentsLayout->addRow(QStringLiteral("ЯГР‑4 · сухой контакт"), dryChannel);
             instrumentsLayout->addRow(dryTest);
@@ -2751,7 +2754,7 @@ struct BrpTuWindow::Impl {
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher] {
             const auto sample = watcher->result();
             watcher->deleteLater();
-            const std::array names{QStringLiteral("Основной АКИП"), QStringLiteral("Активный АКИП")};
+            const std::array names{QStringLiteral("Генератор питания"), QStringLiteral("Генератор тестового напряжения")};
             for (std::size_t i = 0; i < names.size(); ++i) {
                 const auto& state = sample.values[i];
                 appendLog(state ? QStringLiteral("%1 · %2 · %3 В · %4 А").arg(names[i],
@@ -2894,24 +2897,15 @@ struct BrpTuWindow::Impl {
         auto* flow = page->flow();
         const auto connection = QStringLiteral("Подключение");
         const auto isd = QStringLiteral("ИСД");
-        const auto meter = QStringLiteral("В7");
-        const auto supply = QStringLiteral("АКИП основной");
-        const auto stimulus = QStringLiteral("АКИП активный");
+        const auto meter = QStringLiteral("Вольтметр");
+        const auto supply = QStringLiteral("Генератор питания");
+        const auto stimulus = QStringLiteral("Генератор тестового напряжения");
         const auto adc = QStringLiteral("Е20-10");
         const auto config = QStringLiteral("Конфигурация");
         flow->beginStandCheck(serialNumber, {connection, isd, meter, supply, stimulus, adc, config});
         QString error;
         const int mode = formalInterfaceMode();
-        CounterProfile counterProfile;
-        if (!simulation && mode == 0) {
-            try {
-                counterProfile = readCounterProfile(loadStand(root));
-            } catch (const std::exception& exception) {
-                flow->setEquipmentStatus(config, false, QString::fromUtf8(exception.what()));
-                return;
-            }
-        }
-        if (!simulation && mode == 0 && counterProfile.source == CounterSource::Manual) {
+        if (!simulation && mode == 0 && !BRP_COUNTER_BAREMETAL) {
             const auto selected = canonicalComPort(page->flow()->rs485Port());
             error = counterPortError(selected);
         }
@@ -3215,7 +3209,7 @@ struct BrpTuWindow::Impl {
             return;
         }
         const auto powerAction = runPowerProfile->external
-            ? QStringLiteral("Запрошен замер уже включённого основного АКИП.")
+            ? QStringLiteral("Запрошен замер уже включённого генератора питания.")
             : QStringLiteral("Запрошена подготовка выхода АКИП.");
         if (!recordPower("POWER_PREPARE", powerAction, RunVerdict::NotRun)) {
             endSession(QStringLiteral("Не удалось сохранить запрос на подготовку питания БРП."), RunVerdict::Error);
@@ -3395,7 +3389,7 @@ struct BrpTuWindow::Impl {
         checkingRecovery = true;
         page->setRetryAvailable(false);
         setProgress(dryRetry ? QStringLiteral("Проверяется связь с ИСД и отсутствие неподтверждённого OFF реле.")
-            : QStringLiteral("Проверяются OFF активного АКИП и ответ В7. Подключение кабеля проверьте отдельно."));
+            : QStringLiteral("Проверяются OFF генератора тестового напряжения и ответ В7. Подключение кабеля проверьте отдельно."));
         auto* watcher = new QFutureWatcher<MeterReading>(&window);
         const auto session = interfaceSessionId;
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, session, dryRetry] {
@@ -3406,7 +3400,7 @@ struct BrpTuWindow::Impl {
             if (meter.error.isEmpty()) {
                 const auto message = dryRetry
                     ? QStringLiteral("Повтор сухого контакта: ИСД отвечает, неподтверждённых OFF нет.")
-                    : QStringLiteral("Повтор: активный АКИП OFF, В7 ответил %1 В.")
+                    : QStringLiteral("Повтор: генератор тестового напряжения OFF, В7 ответил %1 В.")
                         .arg(meter.volts, 0, 'f', 3);
                 if (recordStageEvent("INSTRUMENTS_RECHECKED", message)) retryCurrentStage();
             } else {
@@ -4016,7 +4010,7 @@ struct BrpTuWindow::Impl {
         ++pointId;
         const auto id = pointId;
         cancelAnalog.store(false);
-        setProgress(QStringLiteral("Уставка %1 В. Проверяется отключение активного АКИП.")
+        setProgress(QStringLiteral("Уставка %1 В. Проверяется отключение генератора тестового напряжения.")
             .arg(target, 0, 'f', 2));
         auto* watcher = new QFutureWatcher<DrivenAnalogResult>(&window);
         analogWatcher = watcher;
@@ -4048,7 +4042,7 @@ struct BrpTuWindow::Impl {
             if (tu::hardware::canRetryV7Point(result.v7Failed, result.cleanupPending,
                     v7Retry, stopRequest.has_value() || cancelAnalog.load(), captureHealthy)
                 && currentStage >= 3) {
-                const auto failure = pointName() + QStringLiteral(" Ошибка В7, первая попытка: %1.")
+                const auto failure = pointName() + QStringLiteral(" Ошибка вольтметра, первая попытка: %1.")
                     .arg(result.error) + receivedVoltages(result);
                 appendLog(failure);
                 if (!recordStage(RunVerdict::Error, failure)) {
@@ -4232,7 +4226,7 @@ struct BrpTuWindow::Impl {
             ? QStringLiteral("Перед измерениями подтвердите адресные OFF ИСД и ЦАП.")
             : QString());
         if (noiseButton) noiseButton->setEnabled(currentStage < 0 && bridge && streamMode == 3
-            && manualFramesReady && !monitorCounterActive && !pointActive && !manualIsdBusy
+            && manualFramesReady && !pointActive && !manualIsdBusy
             && !meterBusy && !preparingIsd && !probing);
         if (prepare) {
             const bool free = !preparingIsd && !manualIsdBusy && !pointActive
@@ -4257,7 +4251,7 @@ struct BrpTuWindow::Impl {
             const bool serviceDry = dryIndex >= 0 && static_cast<std::size_t>(dryIndex) < dryRoutes.size()
                 && dryRoutes[dryIndex].relay >= 29;
             const bool dryCaptureReady = !simulation && !meterBusy && !stoppingStream && bridge && streamMode == 3
-                && manualFramesReady && !monitorCounterActive && !isdHost->text().trimmed().isEmpty();
+                && manualFramesReady && !isdHost->text().trimmed().isEmpty();
             if (manualIsdArm)
                 manualIsdArm->setEnabled(free && (isdReady || (serviceDry && dryCaptureReady)));
             if (manualHoldTarget) manualHoldTarget->setEnabled(free);
@@ -4325,7 +4319,7 @@ struct BrpTuWindow::Impl {
         const auto refreshButtons = [&] {
             const auto& selected = channels.at(static_cast<std::size_t>(channel->currentIndex()));
             const bool ready = !timer.isActive() && bridge && bridge->isRunning()
-                && bridge->lastError().empty() && streamMode == 3 && !monitorCounterActive;
+                && bridge->lastError().empty() && streamMode == 3;
             channel->setEnabled(!timer.isActive());
             background->setEnabled(ready);
             supplied->setEnabled(ready && !selected.pins.isEmpty());
@@ -4699,7 +4693,7 @@ struct BrpTuWindow::Impl {
                 && !profile["isd"]["x5_cable_verified"].as<bool>(false))
                 throw std::runtime_error("X5: сначала подтвердите редакцию физического кабеля в профиле стенда.");
             if (!profile["stimulus_akip"]["enabled"].as<bool>(false))
-                throw std::runtime_error("Активный АКИП отключён в профиле.");
+                throw std::runtime_error("Генератор тестового напряжения отключён в профиле.");
             holdMs = profile["stimulus_akip"]["manual_hold_ms"].as<unsigned>(20000);
             if (holdMs < 1000 || holdMs > 30000) throw std::runtime_error("Недопустимое время удержания.");
             auto lock = std::make_unique<QLockFile>(brpPowerLockPath());
@@ -4986,8 +4980,7 @@ struct BrpTuWindow::Impl {
             if (probing) throw std::runtime_error("Дождитесь проверки приборов.");
             const auto config = !simulation
                 ? (interfaceForScenario && discoveredStand.IsMap() ? discoveredStand : loadStand(root)) : YAML::Node{};
-            const auto counterProfile = !simulation && !yasmMode && !m8Mode ? readCounterProfile(config) : CounterProfile{};
-            passiveCounter = counterProfile.source == CounterSource::Baremetal
+            passiveCounter = (!simulation && BRP_COUNTER_BAREMETAL && !yasmMode && !m8Mode)
                 || (simulateBaremetal && streamMode == 0);
             const bool monitorCounter = passiveCounter && streamMode == 3;
             const bool sendCounter = !simulation && streamMode == 0 && !passiveCounter;
@@ -5011,7 +5004,6 @@ struct BrpTuWindow::Impl {
                 const auto error = counterPortError(canonicalComPort(counterPort));
                 if (!error.isEmpty()) throw std::runtime_error(error.toStdString());
             }
-            if (counterProfile.legacy) appendLog(QStringLiteral("В профиле нет rs485.counter_source. Используется manual."));
             if (passiveCounter) appendLog(QStringLiteral("RS-485 baremetal · M16P2 · только приём, COM TX не открывается."));
             if (interfaceForScenario && !yasmMode)
                 run.configuration["rs485_counter_source"] = passiveCounter ? "baremetal" : "manual";
@@ -5051,7 +5043,7 @@ struct BrpTuWindow::Impl {
             appendLog(QStringLiteral("DEV: профиль наблюдения ЯФК %1; исходные слова без изменений.")
                 .arg(QString::fromLatin1(miltech::yafk::profileId(sessionProfile))));
 #endif
-            counter = CounterCheck(passiveCounter, passiveCounter);
+            counter = CounterCheck(false, passiveCounter);
             counterExpired = false;
             commonOverviewActive = interfaceForScenario;
             commonLatest.assign(tuAddressChannels.size(), {});
@@ -5996,8 +5988,15 @@ struct BrpTuWindow::Impl {
                 } else if (currentStage == 0) completeStage(RunVerdict::Ok, message);
                 updateCaptureControls();
             } else if (gateClock.elapsed() >= counterTimeoutMs) {
+                QString counterDetail;
+                if (!yasmMode) {
+                    std::lock_guard<std::mutex> lock(dataMutex);
+                    counterDetail = QStringLiteral(" Групп M16: %1, байтов: %2, значений: %3, подряд: %4, разрывов: %5.")
+                        .arg(counter.groupsReceived()).arg(counter.markedWords()).arg(counter.decodedValues())
+                        .arg(counter.contiguous()).arg(counter.breaks());
+                }
                 endSession(yasmMode ? QStringLiteral("Последовательность ЯСМ за 5 с не найдена.")
-                                    : QStringLiteral("RS-485: за 5 с не получены два непрерывных периода."),
+                                    : QStringLiteral("RS-485: за 5 с не получены два непрерывных периода.") + counterDetail,
                     RunVerdict::Fail);
             }
             return;
@@ -6482,7 +6481,7 @@ struct BrpTuWindow::Impl {
     void meterResult(const MeterReading& result, bool after, const DrivenAnalogResult* driven = nullptr)
     {
         if (!result.error.isEmpty()) {
-            finishPoint(pointName() + QStringLiteral(" Ошибка В7. %1").arg(result.error), RunVerdict::Error);
+            finishPoint(pointName() + QStringLiteral(" Ошибка вольтметра. %1").arg(result.error), RunVerdict::Error);
             return;
         }
         if (!after) {

@@ -204,21 +204,6 @@ void YasmCheck::consume(const std::vector<uint16_t>& words, int group, int cycle
     }
 }
 
-CounterProfile readCounterProfile(const YAML::Node& stand)
-{
-    const auto rs485 = stand["rs485"];
-    if (!rs485) return {CounterSource::Manual, true};
-    if (!rs485.IsMap()) throw std::runtime_error("rs485: ожидается раздел профиля.");
-    const auto source = rs485["counter_source"];
-    if (!source) return {CounterSource::Manual, true};
-    if (source.IsScalar()) {
-        const auto value = source.Scalar();
-        if (value == "manual") return {CounterSource::Manual, false};
-        if (value == "baremetal") return {CounterSource::Baremetal, false};
-    }
-    throw std::runtime_error("rs485.counter_source: укажите manual или baremetal.");
-}
-
 void CounterCheck::interrupt()
 {
     ++breaks_;

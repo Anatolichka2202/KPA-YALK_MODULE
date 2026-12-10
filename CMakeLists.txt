@@ -7,6 +7,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(CTest)
 option(BRP_ENABLE_MANUAL_TESTS "Включить инженерный режим, историю и диагностику БРП" OFF)
+set(BRP_COUNTER_SOURCE "baremetal" CACHE STRING "Источник счётчика RS-485: baremetal или manual")
+set_property(CACHE BRP_COUNTER_SOURCE PROPERTY STRINGS baremetal manual)
+if(NOT BRP_COUNTER_SOURCE STREQUAL "baremetal" AND NOT BRP_COUNTER_SOURCE STREQUAL "manual")
+    message(FATAL_ERROR "BRP_COUNTER_SOURCE должен быть baremetal или manual")
+endif()
 find_package(Qt6 6.8 REQUIRED COMPONENTS Core Widgets SerialPort Network Concurrent)
 if(BRP_ENABLE_MANUAL_TESTS)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Sql)
@@ -80,7 +85,8 @@ qt_add_library(brp_ui STATIC
     ui/encoding_utils.cpp
 )
 add_dependencies(brp_ui brp_build_revision)
-target_compile_definitions(brp_ui PUBLIC BRP_ENABLE_MANUAL_TESTS=$<BOOL:${BRP_ENABLE_MANUAL_TESTS}>)
+target_compile_definitions(brp_ui PUBLIC BRP_ENABLE_MANUAL_TESTS=$<BOOL:${BRP_ENABLE_MANUAL_TESTS}>
+    BRP_COUNTER_BAREMETAL=$<STREQUAL:${BRP_COUNTER_SOURCE},baremetal>)
 target_include_directories(brp_ui
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ui"
     PRIVATE "${CMAKE_CURRENT_BINARY_DIR}"

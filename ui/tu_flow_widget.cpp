@@ -258,6 +258,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     serialLayout->addWidget(rs485_);
 #if BRP_ENABLE_MANUAL_TESTS
     auto* methodLabel = new QLabel(QStringLiteral("Оценка в ручной диагностике"), serialCard);
+    methodLabel->setObjectName(QStringLiteral("brpVoltageMethodLabel"));
     voltageMethod_ = new QComboBox(serialCard);
     voltageMethod_->setObjectName(QStringLiteral("brpVoltageMethod"));
     voltageMethod_->addItem(QStringLiteral("Среднее по 16 отсчётам"), true);
@@ -266,6 +267,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     serialLayout->addWidget(methodLabel);
     serialLayout->addWidget(voltageMethod_);
     auto* scopeLabel = new QLabel(QStringLiteral("Объём инженерного прогона"), serialCard);
+    scopeLabel->setObjectName(QStringLiteral("brpTestScopeLabel"));
     testScope_ = new QComboBox(serialCard);
     testScope_->setObjectName(QStringLiteral("brpTestScope"));
     testScope_->addItem(QStringLiteral("Весь БРП"), 0);
@@ -763,12 +765,12 @@ void TuFlowWidget::updateReadiness()
     // preparation. Keep every internal check and its diagnostics on failure.
     if (!pending && !failed
         && equipmentState_.contains(QStringLiteral("Е20-10"))
-        && equipmentState_.contains(QStringLiteral("В7"))
-        && equipmentState_.contains(QStringLiteral("АКИП основной"))
-        && equipmentState_.contains(QStringLiteral("АКИП активный"))
+        && equipmentState_.contains(QStringLiteral("Вольтметр"))
+        && equipmentState_.contains(QStringLiteral("Генератор питания"))
+        && equipmentState_.contains(QStringLiteral("Генератор тестового напряжения"))
         && equipmentState_.contains(QStringLiteral("Конфигурация"))) {
-        const auto main = equipmentDetail_.value(QStringLiteral("АКИП основной"));
-        const auto active = equipmentDetail_.value(QStringLiteral("АКИП активный"));
+        const auto main = equipmentDetail_.value(QStringLiteral("Генератор питания"));
+        const auto active = equipmentDetail_.value(QStringLiteral("Генератор тестового напряжения"));
         const bool simulated = main.isEmpty() && active.isEmpty();
         status = QStringList{
             simulated ? QStringLiteral("АЦП — имитация") : QStringLiteral("АЦП найден"),

@@ -220,14 +220,14 @@ void testReadinessPresentation()
         "previous equipment result leaked into repeat");
 
     const QStringList equipment{QStringLiteral("Подключение"), QStringLiteral("ИСД"),
-        QStringLiteral("В7"), QStringLiteral("АКИП основной"), QStringLiteral("АКИП активный"),
+        QStringLiteral("Вольтметр"), QStringLiteral("Генератор питания"), QStringLiteral("Генератор тестового напряжения"),
         QStringLiteral("Е20-10"), QStringLiteral("Конфигурация")};
     flow.resize(1100, 700);
     flow.beginStandCheck(QStringLiteral("TEST"), equipment);
     for (const auto& code : equipment) {
-        const auto found = code == QStringLiteral("АКИП основной")
+        const auto found = code == QStringLiteral("Генератор питания")
             ? QStringLiteral("Генератор питания найден COM9")
-            : code == QStringLiteral("АКИП активный")
+            : code == QStringLiteral("Генератор тестового напряжения")
                 ? QStringLiteral("Генератор тестового напряжения найден COM14") : QString{};
         flow.setEquipmentStatus(code, true, found);
     }
@@ -244,8 +244,8 @@ void testIndependentAkipReadiness()
 {
     TuFlowWidget flow;
     flow.show();
-    const auto main = QStringLiteral("АКИП основной");
-    const auto active = QStringLiteral("АКИП активный");
+    const auto main = QStringLiteral("Генератор питания");
+    const auto active = QStringLiteral("Генератор тестового напряжения");
     auto* detail = flow.findChild<QLabel*>("tuReadyDetail");
     auto* state = flow.findChild<QLabel*>("tuReadyState");
     require(detail && state, "AKIP readiness widgets missing");
@@ -782,6 +782,10 @@ void testManualIsdConfiguration()
     // Тест не открывает сетевых соединений и не управляет реле и питанием.
     BrpTuWindow real(false);
     real.show();
+    for (const auto* name : {"brpRs485Port", "brpVoltageMethod", "brpTestScope", "brpEditTestScope"}) {
+        auto* control = real.findChild<QWidget*>(name);
+        require(control && control->isHidden(), "TU setup must not offer runtime test or counter selections");
+    }
     auto* manual = real.findChild<QPushButton*>("brpManualOpen");
     require(manual, "manual engineering mode is missing");
     manual->click();
@@ -1541,7 +1545,7 @@ void testOperatorBuild()
     BrpTuWindow stand(false);
     stand.show();
     auto* rs485Port = stand.findChild<QComboBox*>("brpRs485Port");
-    require(rs485Port && rs485Port->isVisible(), "RS-485 port is missing");
+    require(rs485Port && rs485Port->isHidden(), "TU must not offer a runtime RS-485 port selection");
     require(!stand.findChild<QComboBox*>("brpTestScope") && !stand.findChild<QComboBox*>("brpVoltageMethod")
         && !stand.findChild<QPushButton*>("brpEditTestScope"),
             "engineering scope or evaluation method leaked into production");
@@ -1553,9 +1557,11 @@ void testOperatorBuild()
         require(!stand.findChild<QPushButton*>(name), "engineering controls leaked into production");
     auto* serial = stand.findChild<QLineEdit*>("tuManualSerial");
     serial->setText(QStringLiteral("BRP-01"));
+#if !BRP_COUNTER_BAREMETAL
     action(stand, "tuStandAction")->click();
     require(stand.findChild<QLabel*>("tuReadyDetail")->text().contains(QStringLiteral("COM-порт RS-485")),
             "missing port did not block stand readiness");
+#endif
 
     BrpTuWindow simulation(true);
     simulation.show();
@@ -1867,7 +1873,7 @@ void testPosVoltageSweep()
     action(failure, "tuStopAction")->click();
     require(waitUntil([&] { return failure.findChild<QPushButton*>("brpCompletionBack")->isVisible(); }, 20000),
             "operator could not end the paused scenario");
-    require(failure.findChild<QLabel*>("brpCompletionCause")->text().contains(QStringLiteral("Ошибка В7")),
+    require(failure.findChild<QLabel*>("brpCompletionCause")->text().contains(QStringLiteral("Ошибка вольтметра")),
             "operator completion screen hid the concrete equipment failure");
     QJsonObject faultRun;
     for (const auto& file : listTuCheckpoints()) {

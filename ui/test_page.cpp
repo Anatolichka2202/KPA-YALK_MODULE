@@ -355,7 +355,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
             instruments->addWidget(frame, 1);
             return layout;
         };
-        auto* main = instrument(QStringLiteral("Питание БРП · АКИП"), QStringLiteral("brpMainInstrument"), mainVoltageValue);
+        auto* main = instrument(QStringLiteral("Генератор питания"), QStringLiteral("brpMainInstrument"), mainVoltageValue);
         mainVoltageValue->setObjectName(QStringLiteral("brpMainVoltage"));
         mainCurrentValue = muted(QStringLiteral("Ток: —"), mainVoltageValue->parentWidget());
         mainCurrentValue->setObjectName(QStringLiteral("brpMainCurrent"));
@@ -364,7 +364,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         main->addWidget(mainCurrentValue);
         main->addWidget(mainOutput);
 
-        auto* stimulus = instrument(QStringLiteral("Тестовое напряжение · АКИП"), QStringLiteral("brpStimulusInstrument"), stimulusVoltageValue);
+        auto* stimulus = instrument(QStringLiteral("Генератор тестового напряжения"), QStringLiteral("brpStimulusInstrument"), stimulusVoltageValue);
         stimulusVoltageValue->setObjectName(QStringLiteral("brpStimulusVoltage"));
         stimulusVoltageValue->parentWidget()->setToolTip(QStringLiteral("Источник тестового напряжения"));
         stimulusCurrentValue = muted(QStringLiteral("Ток: —"), stimulusVoltageValue->parentWidget());
@@ -374,7 +374,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         stimulus->addWidget(stimulusCurrentValue);
         stimulus->addWidget(stimulusOutput);
 
-        auto* meter = instrument(QStringLiteral("Вольтметр В7"), QStringLiteral("brpV7Instrument"), meterValue);
+        auto* meter = instrument(QStringLiteral("Вольтметр"), QStringLiteral("brpV7Instrument"), meterValue);
         meterValue->setObjectName(QStringLiteral("brpV7Latest"));
         const auto meterLine = [&](const QString& title, const char* id, QLabel*& value) {
             auto* line = new QHBoxLayout;

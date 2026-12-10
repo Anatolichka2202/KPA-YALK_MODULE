@@ -19,12 +19,6 @@ namespace miltech::brp {
 
 constexpr unsigned counterLimit = 1023;
 constexpr int counterBaud = 500000;
-enum class CounterSource { Manual, Baremetal };
-struct CounterProfile {
-    CounterSource source = CounterSource::Manual;
-    bool legacy = false;
-};
-CounterProfile readCounterProfile(const YAML::Node& stand);
 constexpr std::size_t groupWords = 2048;
 constexpr std::array<unsigned, 4> simulatedYasmPattern{0x12, 0x1B2, 0x15C, 0x67};
 

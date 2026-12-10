@@ -9,6 +9,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "BRP_ENABLE_MANUAL_TESTS": "OFF",
+        "BRP_COUNTER_SOURCE": "baremetal",
         "BUILD_TESTING": "OFF"
       }
     },
@@ -20,7 +21,17 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "BRP_ENABLE_MANUAL_TESTS": "ON",
+        "BRP_COUNTER_SOURCE": "baremetal",
         "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "engineering-debug-manual-counter",
+      "displayName": "БРП · инженерная отладка · передатчик ПК",
+      "inherits": "engineering-debug",
+      "binaryDir": "${sourceDir}/build/engineering-debug-manual-counter",
+      "cacheVariables": {
+        "BRP_COUNTER_SOURCE": "manual"
       }
     }
   ],
@@ -33,6 +44,11 @@
     {
       "name": "engineering-debug",
       "configurePreset": "engineering-debug",
+      "jobs": 8
+    },
+    {
+      "name": "engineering-debug-manual-counter",
+      "configurePreset": "engineering-debug-manual-counter",
       "jobs": 8
     }
   ]
