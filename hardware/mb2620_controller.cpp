@@ -219,7 +219,7 @@ bool Mb2620Controller::open(int deviceIndex, QString* error)
     result = cash_WriteLatch(impl_->device);
     if (result != msp_NOERROR) {
         if (error) *error = QStringLiteral("cash_WriteLatch после конфигурации: RTL2 error %1.").arg(result);
-        close();
+        releaseOpenedDevice();
         return false;
     }
 
