@@ -96,6 +96,7 @@ qt_add_library(brp_ui STATIC
     app/tu_report_writer.cpp
     model/run_types.cpp
     ui/brp_tu_window.cpp
+    ui/mb2620_panel.cpp
     ui/address_set_model.cpp
     ui/test_page.cpp
     ui/tu_flow_widget.cpp
