@@ -131,8 +131,8 @@ Mb2620Panel::Mb2620Panel(QWidget* parent)
     root->addWidget(requestBox);
 
     auto* notice = new QLabel(QStringLiteral(
-        "Автоповтор отключён. Адрес ОУ, подадрес и формат DATA пока задаются вручную; "
-        "передача не запускается автоматически при подключении."), this);
+        "Автоповтор отключён. Адрес ОУ, подадрес, канал и DATA задаются вручную; "
+        "передача не запускается автоматически при подключении. Приём аналоговой телеметрии Орбиты через Е20-10 запускается отдельно."), this);
     notice->setWordWrap(true);
     notice->setProperty("muted", true);
     root->addWidget(notice);
