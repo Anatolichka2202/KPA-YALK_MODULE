@@ -8,6 +8,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSpinBox>
@@ -246,6 +247,17 @@ void Mb2620Panel::sendOnce()
         status_->setText(parseError);
         return;
     }
+    const auto confirmation = QMessageBox::question(
+        this, QStringLiteral("Подтверждение передачи MB26.20"),
+        QStringLiteral("Передать одно сообщение MIL-STD-1553B?\\n\\n"
+                       "ОУ: %1\\nПодадрес: %2\\nКанал: %3\\nСлова: %4\\n"
+                       "Интервал: %5 мкс\\n\\nАвтоповтор выключен.")
+            .arg(request.remoteTerminal).arg(request.subaddress)
+            .arg(request.channelA ? QStringLiteral("A") : QStringLiteral("B"))
+            .arg(formatWords(request.dataWords)).arg(request.messageGapUs),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (confirmation != QMessageBox::Yes)
+        return;
 
     setBusy(true);
     status_->setText(QStringLiteral("MB26.20 выполняет однократный обмен…"));
