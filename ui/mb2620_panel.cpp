@@ -12,6 +12,7 @@
 #include <QRegularExpression>
 #include <QSpinBox>
 #include <QStandardItemModel>
+#include <QStringList>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
 
@@ -60,17 +61,6 @@ bool parseWords(const QString& text, QVector<quint16>* words, QString* error)
 }
 
 } // namespace
-
-struct Mb2620Panel::OperationResult {
-    enum class Kind { Enumerate, Open, Close, Send };
-    Kind kind = Kind::Enumerate;
-    bool success = false;
-    QString error;
-    QString description;
-    QString firmware;
-    QVector<tu::hardware::Mb2620DeviceInfo> devices;
-    tu::hardware::Mb2620TraceRecord trace;
-};
 
 Mb2620Panel::Mb2620Panel(QWidget* parent)
     : QWidget(parent), controller_(std::make_shared<tu::hardware::Mb2620Controller>())
@@ -219,11 +209,11 @@ void Mb2620Panel::toggleConnection()
         return;
     }
 
-    const int index = deviceList_->currentData(Qt::UserRole).toInt();
-    if (index < 0) {
+    if (deviceList_->currentIndex() < 0) {
         status_->setText(QStringLiteral("Сначала найдите и выберите MB26.20."));
         return;
     }
+    const int index = deviceList_->currentData(Qt::UserRole).toInt();
     setBusy(true);
     status_->setText(QStringLiteral("Открытие MB26.20 и конфигурирование КШ…"));
     const auto controller = controller_;
@@ -314,6 +304,7 @@ void Mb2620Panel::onOperationFinished()
         break;
     case OperationResult::Kind::Close:
         connected_ = false;
+        setBusy(false);
         firmware_->setText(QStringLiteral("Микропрограмма: не считана"));
         status_->setText(QStringLiteral("MB26.20 отключён; ресурсы RTL2 освобождены."));
         trace_->appendPlainText(QStringLiteral("[%1] CLOSE")
