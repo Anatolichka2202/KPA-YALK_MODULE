@@ -1,7 +1,10 @@
 #include "mb2620_panel.h"
+#include "tu/hardware/mb2620_profile.h"
 
 #include <QComboBox>
 #include <QDateTime>
+#include <QFile>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -11,6 +14,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QStringList>
@@ -102,6 +106,19 @@ Mb2620Panel::Mb2620Panel(QWidget* parent)
 
     auto* requestBox = new QGroupBox(QStringLiteral("Однократная команда КШ → ОУ"), this);
     auto* form = new QFormLayout(requestBox);
+
+    auto* profileRow = new QHBoxLayout;
+    profileName_ = new QLineEdit(requestBox);
+    profileName_->setObjectName(QStringLiteral("brpMb2620ProfileName"));
+    profileName_->setPlaceholderText(QStringLiteral("Имя профиля обмена"));
+    loadProfileButton_ = new QPushButton(QStringLiteral("Загрузить…"), requestBox);
+    loadProfileButton_->setObjectName(QStringLiteral("brpMb2620LoadProfile"));
+    saveProfileButton_ = new QPushButton(QStringLiteral("Сохранить…"), requestBox);
+    saveProfileButton_->setObjectName(QStringLiteral("brpMb2620SaveProfile"));
+    profileRow->addWidget(profileName_, 1);
+    profileRow->addWidget(loadProfileButton_);
+    profileRow->addWidget(saveProfileButton_);
+    form->addRow(QStringLiteral("Профиль"), profileRow);
     rtAddress_ = new QSpinBox(requestBox);
     rtAddress_->setRange(-1, 30);
     rtAddress_->setValue(-1);
@@ -148,6 +165,8 @@ Mb2620Panel::Mb2620Panel(QWidget* parent)
     QObject::connect(discoverButton_, &QPushButton::clicked, this, [this] { enumerate(); });
     QObject::connect(connectButton_, &QPushButton::clicked, this, [this] { toggleConnection(); });
     QObject::connect(sendButton_, &QPushButton::clicked, this, [this] { sendOnce(); });
+    QObject::connect(loadProfileButton_, &QPushButton::clicked, this, [this] { loadProfile(); });
+    QObject::connect(saveProfileButton_, &QPushButton::clicked, this, [this] { saveProfile(); });
     QObject::connect(&watcher_, &QFutureWatcher<OperationResult>::finished,
                      this, [this] { onOperationFinished(); });
     setBusy(false);
@@ -169,10 +188,13 @@ void Mb2620Panel::setBusy(bool busy)
     connectButton_->setEnabled(!busy);
     connectButton_->setText(connected_ ? QStringLiteral("Отключить") : QStringLiteral("Подключить"));
     sendButton_->setEnabled(!busy && connected_);
-    rtAddress_->setEnabled(!busy && connected_);
-    subaddress_->setEnabled(!busy && connected_);
-    channel_->setEnabled(!busy && connected_);
-    dataWords_->setEnabled(!busy && connected_);
+    profileName_->setEnabled(!busy);
+    loadProfileButton_->setEnabled(!busy);
+    saveProfileButton_->setEnabled(!busy);
+    rtAddress_->setEnabled(!busy);
+    subaddress_->setEnabled(!busy);
+    channel_->setEnabled(!busy);
+    dataWords_->setEnabled(!busy);
 }
 
 void Mb2620Panel::enumerate()
@@ -267,6 +289,85 @@ void Mb2620Panel::sendOnce()
         result.success = controller->sendOnce(request, &result.trace, 1500, &result.error);
         return result;
     }));
+}
+
+void Mb2620Panel::loadProfile()
+{
+    if (busy_) return;
+    const auto path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("Загрузить профиль MB26.20"), QString{},
+        QStringLiteral("Профили MB26.20 (*.json);;Все файлы (*.*)"));
+    if (path.isEmpty()) return;
+
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        status_->setText(QStringLiteral("Не удалось открыть профиль: %1").arg(file.errorString()));
+        return;
+    }
+
+    tu::hardware::Mb2620MessageProfile profile;
+    QString error;
+    if (!tu::hardware::Mb2620MessageProfile::fromJson(file.readAll(), &profile, &error)) {
+        status_->setText(QStringLiteral("Профиль отклонён: %1").arg(error));
+        return;
+    }
+
+    profileName_->setText(profile.name);
+    rtAddress_->setValue(profile.request.remoteTerminal);
+    subaddress_->setValue(profile.request.subaddress);
+    channel_->setCurrentIndex(profile.request.channelA ? 0 : 1);
+    dataWords_->setText(formatWords(profile.request.dataWords));
+    status_->setText(QStringLiteral("Загружен профиль «%1». Передача не запускалась.")
+                         .arg(profile.name));
+    trace_->appendPlainText(QStringLiteral("[%1] PROFILE LOAD · %2")
+        .arg(QDateTime::currentDateTime().toString(Qt::ISODateWithMs), profile.name));
+}
+
+void Mb2620Panel::saveProfile()
+{
+    if (busy_) return;
+
+    tu::hardware::Mb2620MessageProfile profile;
+    profile.name = profileName_->text().trimmed();
+    profile.request.remoteTerminal = rtAddress_->value();
+    profile.request.subaddress = subaddress_->value();
+    if (channel_->currentIndex() < 0) {
+        status_->setText(QStringLiteral("Для сохранения профиля выберите канал A или B."));
+        return;
+    }
+    profile.request.channelA = channel_->currentIndex() == 0;
+
+    QString error;
+    if (!parseWords(dataWords_->text(), &profile.request.dataWords, &error)
+        || !profile.isValid(&error)) {
+        status_->setText(QStringLiteral("Профиль не сохранён: %1").arg(error));
+        return;
+    }
+
+    QByteArray json;
+    if (!profile.toJson(&json, &error)) {
+        status_->setText(QStringLiteral("Профиль не сохранён: %1").arg(error));
+        return;
+    }
+
+    auto path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Сохранить профиль MB26.20"), profile.name + QStringLiteral(".json"),
+        QStringLiteral("Профили MB26.20 (*.json);;Все файлы (*.*)"));
+    if (path.isEmpty()) return;
+    if (!path.endsWith(QStringLiteral(".json"), Qt::CaseInsensitive))
+        path += QStringLiteral(".json");
+
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly) || file.write(json) != json.size()
+        || !file.commit()) {
+        status_->setText(QStringLiteral("Не удалось сохранить профиль: %1").arg(file.errorString()));
+        return;
+    }
+
+    status_->setText(QStringLiteral("Профиль «%1» сохранён.").arg(profile.name));
+    trace_->appendPlainText(QStringLiteral("[%1] PROFILE SAVE · %2 · %3")
+        .arg(QDateTime::currentDateTime().toString(Qt::ISODateWithMs), profile.name, path));
 }
 
 void Mb2620Panel::onOperationFinished()
