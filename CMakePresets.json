@@ -11,12 +11,29 @@
         "BRP_ENABLE_MANUAL_TESTS": "OFF",
         "BUILD_TESTING": "OFF"
       }
+    },
+    {
+      "name": "engineering-debug",
+      "displayName": "БРП · инженерная отладка",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/engineering-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BRP_ENABLE_MANUAL_TESTS": "ON",
+        "BUILD_TESTING": "ON"
+      }
     }
   ],
   "buildPresets": [
     {
       "name": "tu-release",
-      "configurePreset": "tu-release"
+      "configurePreset": "tu-release",
+      "jobs": 8
+    },
+    {
+      "name": "engineering-debug",
+      "configurePreset": "engineering-debug",
+      "jobs": 8
     }
   ]
 }
