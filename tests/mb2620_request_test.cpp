@@ -66,6 +66,10 @@ int main()
     require(decoded.request.dataWords == profile.request.dataWords,
             "DATA words did not round-trip");
 
+    const QByteArray invalidEmptyName = R"({"schemaVersion":1,"name":" ","transport":"MIL-STD-1553B","direction":"BC_TO_RT","mode":"one_shot","rtAddress":1,"subaddress":1,"channel":"A","dataWords":["0000"]})";
+    require(!Mb2620MessageProfile::fromJson(invalidEmptyName, &decoded, &reason),
+            "empty profile name must be rejected");
+
     const QByteArray invalidVersion = R"({"schemaVersion":2,"name":"x","transport":"MIL-STD-1553B","direction":"BC_TO_RT","mode":"one_shot","rtAddress":1,"subaddress":1,"channel":"A","dataWords":["0000"]})";
     require(!Mb2620MessageProfile::fromJson(invalidVersion, &decoded, &reason),
             "unknown profile schema version must be rejected");
