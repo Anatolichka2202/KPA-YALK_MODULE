@@ -33,6 +33,8 @@ private:
     void enumerate();
     void toggleConnection();
     void sendOnce();
+    void loadProfile();
+    void saveProfile();
     void setBusy(bool busy);
     void onOperationFinished();
 
@@ -46,6 +48,9 @@ private:
     QSpinBox* rtAddress_ = nullptr;
     QSpinBox* subaddress_ = nullptr;
     QComboBox* channel_ = nullptr;
+    QLineEdit* profileName_ = nullptr;
+    QPushButton* loadProfileButton_ = nullptr;
+    QPushButton* saveProfileButton_ = nullptr;
     QLineEdit* dataWords_ = nullptr;
     QPushButton* sendButton_ = nullptr;
     QPlainTextEdit* trace_ = nullptr;
