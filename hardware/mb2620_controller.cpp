@@ -429,6 +429,11 @@ bool Mb2620Controller::sendOnce(const Mb2620MessageRequest& request,
         && !dataMismatch && !wrongStatusAddress && !rtRejectedOrBusy;
     if (trace->success) {
         trace->resultText = QStringLiteral("КШ завершил сообщение; ответное слово состояния ОУ получено, запись DATA совпадает с запросом.");
+    } else if (noResponse) {
+        trace->resultText = QStringLiteral("ОУ не ответило на команду в установленное окно ответа.");
+    } else if (hasError) {
+        trace->resultText = QStringLiteral("КШ зафиксировал ошибку BSW=0x%1.")
+            .arg(trace->blockStatusWord, 4, 16, QLatin1Char('0')).toUpper();
     } else if (dataMismatch) {
         trace->resultText = QStringLiteral("Полученный образ DATA не совпал с переданным запросом.");
     } else if (wrongStatusAddress) {
@@ -436,8 +441,7 @@ bool Mb2620Controller::sendOnce(const Mb2620MessageRequest& request,
     } else if (rtRejectedOrBusy) {
         trace->resultText = QStringLiteral("ОУ выставило Message Error или Busy в ответном Status Word.");
     } else {
-        trace->resultText = QStringLiteral("Сообщение завершено с признаками ошибки BSW=0x%1.")
-            .arg(trace->blockStatusWord, 4, 16, QLatin1Char('0')).toUpper();
+        trace->resultText = QStringLiteral("Кадр КШ не завершился: признак EOM отсутствует.");
     }
 
     cleanupFrame();
