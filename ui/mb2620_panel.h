@@ -20,7 +20,16 @@ public:
     ~Mb2620Panel() override;
 
 private:
-    struct OperationResult;
+    struct OperationResult {
+        enum class Kind { Enumerate, Open, Close, Send };
+        Kind kind = Kind::Enumerate;
+        bool success = false;
+        QString error;
+        QString description;
+        QString firmware;
+        QVector<tu::hardware::Mb2620DeviceInfo> devices;
+        tu::hardware::Mb2620TraceRecord trace;
+    };
     void enumerate();
     void toggleConnection();
     void sendOnce();
