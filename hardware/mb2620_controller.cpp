@@ -419,13 +419,26 @@ bool Mb2620Controller::sendOnce(const Mb2620MessageRequest& request,
 
     const bool noResponse = (received.bsw & msp_BSW_BC_NO_RESPONSE_TIMEOUT) != 0;
     const bool hasError = (received.bsw & (msp_BSW_BC_ERROR_FLAG
-        | msp_BSW_BC_FORMAT_ERROR | msp_BSW_BC_INVALID_WORD
-        | msp_BSW_BC_STATUS_RESPONSE_ERROR | msp_BSW_BC_WORD_COUNT_ERROR)) != 0;
-    trace->success = trace->completed && !noResponse && !hasError;
-    trace->resultText = trace->success
-        ? QStringLiteral("Сообщение завершено; получено ответное слово состояния ОУ.")
-        : QStringLiteral("Сообщение завершено с признаками ошибки BSW=0x%1.")
-              .arg(trace->blockStatusWord, 4, 16, QLatin1Char('0')).toUpper();
+        | msp_BSW_BC_FORMAT_ERROR | msp_BSW_BC_LOOP_TEST_FAIL
+        | msp_BSW_BC_STATUS_RESPONSE_ERROR | msp_BSW_BC_WORD_COUNT_ERROR
+        | msp_BSW_BC_INCORRECT_SYNC_TYPE | msp_BSW_BC_INVALID_WORD)) != 0;
+    bool dataMismatch = received.dataWordCount != request.dataWords.size();
+    for (int i = 0; !dataMismatch && i < request.dataWords.size(); ++i)
+        dataMismatch = received.Data[i] != request.dataWords[i];
+    const bool wrongStatusAddress = !noResponse
+        && ((received.StatusWord1 >> 11) & 0x1F) != request.remoteTerminal;
+    trace->success = trace->completed && !noResponse && !hasError
+        && !dataMismatch && !wrongStatusAddress;
+    if (trace->success) {
+        trace->resultText = QStringLiteral("Сообщение завершено; ответ ОУ получен, DATA и адрес в Status Word совпали.");
+    } else if (dataMismatch) {
+        trace->resultText = QStringLiteral("Полученный образ DATA не совпал с переданным запросом.");
+    } else if (wrongStatusAddress) {
+        trace->resultText = QStringLiteral("Адрес ОУ в ответном Status Word не совпал с адресом команды.");
+    } else {
+        trace->resultText = QStringLiteral("Сообщение завершено с признаками ошибки BSW=0x%1.")
+            .arg(trace->blockStatusWord, 4, 16, QLatin1Char('0')).toUpper();
+    }
 
     cleanupFrame();
     if (error) {
