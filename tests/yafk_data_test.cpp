@@ -11,8 +11,7 @@ int main()
         parseProfile(profileId(candidate.profile())) != candidate.profile() ||
         parseProfile(profileId(unknown.profile())) != unknown.profile()) return 1;
 
-    // Exhaustively verify raw preservation, marker independence and the fact
-    // that a numeric match never becomes an unconditional invalid verdict.
+    // Проверяем сохранение сырых слов и независимость численного совпадения от признака обрыва.
     for (unsigned word = 0; word <= 0xffff; ++word) {
         const auto a = unknown.observe(static_cast<std::uint16_t>(word));
         const auto b = candidate.observe(static_cast<std::uint16_t>(word));
@@ -55,12 +54,12 @@ int main()
     add(discrete, 0x002, 1024);
     if (!discrete.complete() || discrete.records().size() != 1025) return 8;
     AdaptiveCapture analog(adaptive, 32, 16);
-    for (unsigned i = 0; i < 48; ++i) add(analog, i == 2 ? 0x2aa : 0x2ab, i);
+    for (unsigned i = 0; i < 33; ++i) add(analog, i == 2 ? 0x2aa : 0x2ab, i);
     if (!analog.complete() || analog.missing() != 1 ||
-        analog.incompleteWindowSamples() != 15 || analog.accepted().front().wordIndex != 16 ||
-        analog.accepted().front().code != 341 || analog.records().size() != 48 ||
+        analog.incompleteWindowSamples() != 0 || analog.accepted().front().wordIndex != 0 ||
+        analog.accepted().front().code != 341 || analog.records().size() != 33 ||
         analog.records()[2].use != CaptureUse::Missing ||
-        analog.records()[0].use != CaptureUse::IncompleteWindow) return 9;
+        analog.records()[0].use != CaptureUse::Accepted) return 9;
     AdaptiveCapture lost(adaptive, 32, 16);
     for (unsigned i = 0; i < 63; ++i) add(lost, 0x2aa, i);
     if (lost.complete() || !lost.accepted().empty() ||
@@ -68,6 +67,27 @@ int main()
         lost.recoveredRuns()) return 10;
     add(lost, 0x002, 63);
     if (lost.currentMissingRun() || lost.recoveredRuns() != 1 ||
-        lost.incompleteWindowSamples() != 1 || lost.complete()) return 11;
+        lost.incompleteWindowSamples() != 0 || lost.accepted().size() != 1 || lost.complete()) return 11;
+    AdaptiveCapture unverified(Profile::Unverified, 2, 1);
+    add(unverified, 0x2aa, 0);
+    add(unverified, 0x2ab, 1);
+    add(unverified, 0x002, 2);
+    if (!unverified.complete() || unverified.missing() != 1 ||
+        unverified.accepted()[0].rawWord != 0x2ab ||
+        unverified.accepted()[1].rawWord != 0x002) return 12;
+    LinkQualityWindow quality;
+    for (std::size_t i = 0; i < LinkQualityWindow::groupLimit - 1; ++i) quality.appendGroup(10, 10);
+    if (quality.complete() || quality.continuousOutage()) return 13;
+    quality.appendGroup(9, 10);
+    if (!quality.complete() || !quality.mostlyMissing() || quality.continuousOutage()) return 14;
+    for (std::size_t i = 0; i < LinkQualityWindow::groupLimit; ++i) quality.appendGroup(10, 10);
+    if (!quality.continuousOutage()) return 15;
+    quality.appendGroup(0, 10);
+    if (quality.continuousOutage() || !quality.mostlyMissing()) return 16;
+    LinkQualityWindow threshold;
+    for (std::size_t i = 0; i < LinkQualityWindow::groupLimit; ++i) threshold.appendGroup(9, 10);
+    if (!threshold.mostlyMissing()) return 17;
+    threshold.appendGroup(8, 10);
+    if (threshold.mostlyMissing()) return 18;
     return 0;
 }

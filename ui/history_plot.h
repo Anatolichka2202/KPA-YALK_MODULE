@@ -375,7 +375,7 @@ protected:
                     p.fillRect(QRectF(centre - width * .5, plot.top(), width, plot.height()), QColor("#26353e"));
                     if (valid) {
                         p.fillRect(QRectF(centre - width * .5, top, width, plot.bottom() - top), color);
-                        // An actual zero is visually distinct from missing data.
+                        // Измеренный ноль отличается от отсутствия данных.
                         p.setPen(QPen(color, 2));
                         p.drawLine(QPointF(centre - width * .5, top), QPointF(centre + width * .5, top));
                     }
@@ -573,7 +573,7 @@ private:
         };
         legend(QStringLiteral("Исходные"), rawColor);
         legend(QStringLiteral("Среднее ×16"), averageColor);
-        legend(QStringLiteral("В7 до/после"), referenceColor);
+        legend(QStringLiteral("В7"), referenceColor);
         if (series.tolerance) {
             legend(QStringLiteral("Допуск"), palette::muted);
             legend(QStringLiteral("Вне допуска"), palette::red);

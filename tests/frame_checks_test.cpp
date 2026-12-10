@@ -285,6 +285,22 @@ int main(int argc, char** argv)
         std::array<CodeRange, 2> observations{};
         for (auto& window : observations) window.consume(groupWordsAt(0), checks.front(), 0);
         require(presentInBothWindows(observations), "constant signal in fresh groups was rejected");
+        auto missingWords = groupWordsAt(0);
+        const auto slot = checks.front().layouts.at(0).firstWord;
+        missingWords.at(slot) = 0x2aa;
+        CodeRange filtered;
+        filtered.collectRaw = true;
+        filtered.consume(missingWords, checks.front(), 0, 1, 1, 0, true);
+        require(std::none_of(filtered.raw.begin(), filtered.raw.end(), [](const auto& sample) {
+            return sample.payload == 0x2aa;
+        }), "missing marker was counted as a measurement");
+        missingWords.at(slot) = 0x2ab;
+        CodeRange valid341;
+        valid341.collectRaw = true;
+        valid341.consume(missingWords, checks.front(), 0, 1, 1, 0, true);
+        require(std::any_of(valid341.raw.begin(), valid341.raw.end(), [](const auto& sample) {
+            return sample.payload == 0x2ab;
+        }), "valid 0x2ab was discarded");
         observations[1] = CodeRange{};
         require(!presentInBothWindows(observations), "first window masked missing data in the second");
         observations[1].consume(groupWordsAt(0), checks.front(), 0);

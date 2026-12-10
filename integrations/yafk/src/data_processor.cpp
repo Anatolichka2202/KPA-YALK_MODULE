@@ -63,8 +63,8 @@ void DiagnosticComparison::add(const WordObservation& observation, unsigned code
 AdaptiveCapture::AdaptiveCapture(Profile profile, std::size_t target, std::size_t window)
     : processor_(profile), target_(target), window_(window)
 {
-    if (!adaptiveDev(profile) || !target || !window || target % window)
-        throw std::invalid_argument("Invalid adaptive DEV capture configuration");
+    if (!target || !window || target % window)
+        throw std::invalid_argument("Invalid capture configuration");
     accepted_.reserve(target);
     records_.reserve(target);
 }
@@ -76,28 +76,27 @@ void AdaptiveCapture::append(const CaptureSample& sample)
     if (missing) {
         ++missing_;
         longestRun_ = std::max(longestRun_, ++run_);
-        windowMissing_ = true;
     } else if (run_) {
         ++recovered_;
         run_ = 0;
     }
-    records_.push_back({sample, missing ? CaptureUse::Missing : CaptureUse::Pending});
-    // Preserve original window boundaries. A gap must never turn partial
-    // neighboring windows into a synthetic contiguous average.
-    if (records_.size() % window_) return;
-    const auto start = records_.size() - window_;
-    for (std::size_t i = start; i < records_.size(); ++i) {
-        auto& record = records_[i];
-        if (record.use == CaptureUse::Missing) continue;
-        if (windowMissing_) {
-            record.use = CaptureUse::IncompleteWindow;
-            ++incomplete_;
-        } else {
-            record.use = CaptureUse::Accepted;
-            accepted_.push_back(record.sample);
-        }
+    // Сохраняем факт обрыва, но не добавляем его слово в измерительную выборку.
+    // Остальные отсчёты продолжают накапливаться до заданного объёма.
+    records_.push_back({sample, missing ? CaptureUse::Missing : CaptureUse::Accepted});
+    if (!missing) accepted_.push_back(sample);
+}
+
+void LinkQualityWindow::appendGroup(std::size_t missing, std::size_t total)
+{
+    if (missing > total) throw std::invalid_argument("Invalid missing sample count");
+    groups_.push_back({missing, total});
+    missing_ += missing;
+    total_ += total;
+    if (groups_.size() > groupLimit) {
+        missing_ -= groups_.front().missing;
+        total_ -= groups_.front().total;
+        groups_.pop_front();
     }
-    windowMissing_ = false;
 }
 
 } // namespace miltech::yafk

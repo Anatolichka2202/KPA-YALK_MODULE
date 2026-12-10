@@ -5,13 +5,14 @@
 #include <vector>
 #include <optional>
 #include <string_view>
+#include <deque>
 
 namespace miltech::yafk {
 
 inline constexpr unsigned observationSchemaVersion = 1;
 
-// Interpretation profiles are not firmware version identifiers.
-// Adaptive DEV is an explicit provisional interpretation; not a verified firmware ID.
+// Профиль интерпретации не является идентификатором прошивки.
+// Adaptive DEV обозначает предварительную интерпретацию, а не проверенную версию прошивки.
 enum class Profile { Unverified, AstraInitObservationV1, AstraAdaptiveDevV1 };
 constexpr bool adaptiveDev(Profile profile) noexcept { return profile == Profile::AstraAdaptiveDevV1; }
 enum class Quality { UnverifiedProfile, NoKnownAmbiguity, Ambiguous };
@@ -26,7 +27,7 @@ struct WordObservation {
 const char* profileId(Profile profile) noexcept;
 std::optional<Profile> parseProfile(std::string_view id) noexcept;
 
-// Non-owning group view, valid only during the decoder callback.
+// Представление группы без владения данными; действует только во время вызова декодера.
 class GroupView {
 public:
     GroupView(const std::vector<std::uint16_t>& words, int group, int cycle,
@@ -45,8 +46,8 @@ private:
     Profile profile_;
 };
 
-// Descriptive statistics for a DEV sensitivity comparison only.
-// The numeric subset does not establish validity or determine acceptance.
+// Статистика для сравнения чувствительности в инженерном режиме;
+// числовое подмножество не определяет достоверность и вердикт.
 struct NumericSummary {
     std::uint64_t count = 0, sum = 0;
     unsigned minimum = 0, maximum = 0;
@@ -64,7 +65,7 @@ public:
     explicit DataProcessor(Profile profile) noexcept : profile_(profile) {}
     Profile profile() const noexcept { return profile_; }
 
-    // Observes a decoded word. Does not remove, substitute or validate a sample.
+    // Наблюдает декодированное слово без удаления, замены или проверки отсчёта.
     WordObservation observe(std::uint16_t word) const noexcept;
     GroupView group(const std::vector<std::uint16_t>& words, int group, int cycle,
                     std::optional<std::uint64_t> origin) const noexcept
@@ -74,8 +75,8 @@ private:
     Profile profile_;
 };
 
-// The caller owns the deadline and continuity/freshness checks. No voltage,
-// expected value, tolerance, loss percentage or fixed outage threshold enters here.
+// Сборщик исключает слово 0x2AA; длительность обрыва и свежесть потока
+// контролируются вызывающим сценарием отдельно от накопления отсчётов.
 enum class CaptureUse { Pending, Accepted, Missing, IncompleteWindow };
 struct CaptureSample {
     std::uint16_t rawWord;
@@ -103,9 +104,26 @@ private:
     DataProcessor processor_;
     std::size_t target_, window_;
     std::size_t missing_ = 0, run_ = 0, longestRun_ = 0, recovered_ = 0, incomplete_ = 0;
-    bool windowMissing_ = false;
     std::vector<CaptureRecord> records_;
     std::vector<CaptureSample> accepted_;
+};
+
+// Пятьдесят циклов M16 включают 1600 групп; окно сдвигается по группам,
+// независимо от количества слов выбранного адреса в каждой группе.
+class LinkQualityWindow {
+public:
+    static constexpr std::size_t groupLimit = 50 * 32;
+    void appendGroup(std::size_t missing, std::size_t total);
+    bool complete() const noexcept { return groups_.size() == groupLimit; }
+    bool continuousOutage() const noexcept { return complete() && total_ && missing_ == total_; }
+    bool mostlyMissing() const noexcept { return complete() && total_ && missing_ >= total_ - total_ / 10; }
+    bool observedMostlyMissing() const noexcept { return total_ && missing_ >= total_ - total_ / 10; }
+    std::size_t missing() const noexcept { return missing_; }
+    std::size_t total() const noexcept { return total_; }
+private:
+    struct Group { std::size_t missing, total; };
+    std::deque<Group> groups_;
+    std::size_t missing_ = 0, total_ = 0;
 };
 
 } // namespace miltech::yafk

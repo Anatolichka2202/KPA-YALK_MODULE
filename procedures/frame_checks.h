@@ -190,8 +190,8 @@ struct CodeStatistics {
     double standardDeviation; // СКО всех кодов окна относительно их среднего.
 };
 
-// Optional acquisition evidence is separate from the samples actually evaluated.
-// The measurement procedure does not interpret source-specific missing markers.
+// Диагностика приёма хранится отдельно от отсчётов, используемых для оценки.
+// Методика не интерпретирует маркеры отсутствия данных конкретного источника.
 struct AcquisitionEvidence {
     enum class Use { Pending, Accepted, Missing, IncompleteWindow };
     struct Observation { RawAnalogSample sample; uint16_t rawWord; Use use; };
@@ -207,10 +207,14 @@ struct CodeRange {
     unsigned minimum = 0;
     unsigned maximum = 0;
     bool collectRaw = false;
+    bool linkOutage = false;
+    bool linkMostlyMissing = false;
+    bool incomplete = false;
     std::vector<RawAnalogSample> raw;
     std::shared_ptr<const AcquisitionEvidence> acquisition;
     void consume(const std::vector<uint16_t>& words, const FrameCheck& check, std::size_t channel,
-                 int group = 0, int cycle = 0, std::int64_t elapsedNanoseconds = 0);
+                 int group = 0, int cycle = 0, std::int64_t elapsedNanoseconds = 0,
+                 bool skipMissing = false);
     std::optional<CodeStatistics> statistics() const;
     void merge(const CodeRange& group);
     bool matches(unsigned expectedMin, unsigned expectedMax) const;

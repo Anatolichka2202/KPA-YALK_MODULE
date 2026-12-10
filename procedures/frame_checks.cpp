@@ -61,7 +61,7 @@ void executeDryPoint(const DryPointIo& io, unsigned expected, const std::atomic_
         if (!cancelled.load()) io.relay(expected == 0);
         if (!cancelled.load()) io.measure();
     } catch (...) { failure = std::current_exception(); }
-    // Even a lost ON ACK can mean the relay closed. Always confirm OFF.
+    // Потеря подтверждения ON не означает, что реле осталось разомкнутым; необходимо подтвердить OFF.
     io.relay(false);
     io.confirmOff();
     if (failure) std::rethrow_exception(failure);
@@ -440,13 +440,14 @@ std::vector<FrameCheck> loadFrameChecks(const std::string& yaml)
 
 void CodeRange::consume(const std::vector<uint16_t>& words,
                         const FrameCheck& check, std::size_t channel, int group, int cycle,
-                        std::int64_t elapsedNanoseconds)
+                        std::int64_t elapsedNanoseconds, bool skipMissing)
 {
     if (words.size() != groupWords) return;
     const auto layout = check.layouts.at(channel);
     const auto mask = (1u << check.bits) - 1;
     for (std::size_t word = layout.firstWord; word < words.size(); word += layout.stride) {
         const auto payload = words[word] & 0x7FF;
+        if (skipMissing && payload == 0x2AA) continue;
         const auto value = (payload >> check.shifts[channel]) & mask;
         if (collectRaw)
             raw.push_back({static_cast<uint16_t>(payload), value, static_cast<unsigned>(word),

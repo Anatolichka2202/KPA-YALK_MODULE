@@ -386,8 +386,6 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
             line->addWidget(value, 1);
             meter->addLayout(line);
         };
-        meterLine(QStringLiteral("До"), "brpV7Before", referenceBefore);
-        meterLine(QStringLiteral("После"), "brpV7After", referenceAfter);
         meterLine(QStringLiteral("Макс. Δ"), "brpVoltageError", maximumError);
         stagePageLayout->addWidget(instrumentPanel);
         
@@ -540,7 +538,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
     QString voltagePlotTitle, displayedVoltageTitle;
     QLabel *runTitle = nullptr, *runSubtitle = nullptr, *contextCaption = nullptr, *context = nullptr,
            *progressCaption = nullptr, *progressText = nullptr, *tuTitle = nullptr, *tuSerial = nullptr,
-           *stageHeading = nullptr, *referenceBefore = nullptr, *referenceAfter = nullptr, *maximumError = nullptr;
+           *stageHeading = nullptr, *maximumError = nullptr;
     QVBoxLayout* tuRequirementLayout = nullptr;
     QVector<TuRequirementRow> tuRows;
     QVector<int> tuRowForStep;
@@ -861,12 +859,10 @@ void TestPage::appendPowerSample(const std::optional<tu::hardware::PowerState>& 
 
 void TestPage::setVoltage(const QString& before, const QString& after, const QString& error)
 {
-    impl_->referenceBefore->setText(before.isEmpty() ? QStringLiteral("—") : before);
-    impl_->referenceAfter->setText(after.isEmpty() ? QStringLiteral("—") : after);
     impl_->maximumError->setText(error.isEmpty() ? QStringLiteral("—") : error);
     impl_->meterValue->setText(!after.isEmpty() ? after : !before.isEmpty() ? before : QStringLiteral("—"));
-    impl_->meterValue->setToolTip(!after.isEmpty() ? QStringLiteral("Последнее показание после захвата")
-        : !before.isEmpty() ? QStringLiteral("Последнее показание перед захватом") : QStringLiteral("Нет измерений В7"));
+    impl_->meterValue->setToolTip(!after.isEmpty() || !before.isEmpty()
+        ? QStringLiteral("Показание В7") : QStringLiteral("Нет измерений В7"));
 }
 
 void TestPage::appendRunEvent(const tu::RunEvent& event)

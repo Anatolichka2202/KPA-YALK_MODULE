@@ -438,11 +438,9 @@ void testPreviousVoltageRemainsVisible()
     page.show();
     page.setStage(0, QStringLiteral("ББ СУ · 0 В"), QStringLiteral("M16"), QStringLiteral("В"));
     page.setVoltage(QStringLiteral("-0.030 В"), {}, {});
-    auto* before = page.findChild<QLabel*>("brpV7Before");
-    auto* after = page.findChild<QLabel*>("brpV7After");
+    auto* meter = page.findChild<QLabel*>("brpV7Latest");
     auto* previous = page.findChild<QLabel*>("brpPreviousVoltage");
-    require(before && after && previous && before->text() == QStringLiteral("-0.030 В")
-            && after->text() == QStringLiteral("—"), "first V7 reading was not independently visible");
+    require(meter && previous && meter->text() == QStringLiteral("-0.030 В"), "V7 reading not visible");
     QVector<double> raw(512, 0.1);
     raw[255] = 0.6;
     QVector<double> averages(32, 0.1);
@@ -460,10 +458,9 @@ void testPreviousVoltageRemainsVisible()
     page.setVoltage(QStringLiteral("-0.030 В"), QStringLiteral("0.024 В"), QStringLiteral("0.430 В"));
     page.setStage(1, QStringLiteral("ББ СУ · 20 В"), QStringLiteral("M16"), QStringLiteral("В"), {}, {}, true);
     require(previous->isVisible() && previous->text().contains(QStringLiteral("ББ СУ · 0 В"))
-            && after->text() == QStringLiteral("0.024 В"), "previous readings were erased upon stage advance");
+            && meter->text() == QStringLiteral("0.024 В"), "previous readings were erased upon stage advance");
     page.startVoltagePlot();
-    require(!previous->isVisible() && before->text() == QStringLiteral("—")
-            && after->text() == QStringLiteral("—"), "new point retained prior readings");
+    require(!previous->isVisible() && meter->text() == QStringLiteral("—"), "new point retained prior readings");
 }
 
 void testStageSections()
@@ -1311,7 +1308,7 @@ void testScenarioAndReport()
     saveHmiScreenshot(window, QStringLiteral("03_analog_result_simulation"));
     const auto firstVoltageTxt = readText(readLatestTranscript());
     const auto firstVoltageJson = readText(listTuCheckpoints().first().absoluteFilePath());
-    require(firstVoltageTxt.contains(QStringLiteral("В7 до/после"))
+    require(firstVoltageTxt.contains(QStringLiteral("В7:"))
         && firstVoltageTxt.contains(QStringLiteral("Макс. расхождение"))
         && !firstVoltageTxt.contains(QStringLiteral("Выборка:"))
         && firstVoltageJson.contains(QStringLiteral("max_error_raw_v"))
@@ -1387,8 +1384,7 @@ void testScenarioAndReport()
     const auto checkpoint = readText(QDir(reports.path()).filePath(
         QFileInfo(completeTxt).completeBaseName() + QStringLiteral(".json")));
     require(checkpoint.contains(QStringLiteral("\"forcedOk\": true"))
-        && checkpoint.contains(QStringLiteral("\"first_cycle_samples\""))
-        && checkpoint.contains(QStringLiteral("\"second_cycle_samples\""))
+        && checkpoint.contains(QStringLiteral("\"accepted_samples\""))
         && checkpoint.contains(QStringLiteral("\"attempt_1\"")) == false
         && checkpoint.contains(QStringLiteral(".attempt_1"))
         && checkpoint.contains(QStringLiteral(".attempt_2"))

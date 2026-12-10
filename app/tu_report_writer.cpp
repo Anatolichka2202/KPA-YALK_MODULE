@@ -165,9 +165,9 @@ void writeMeasurement(QString& output, const tu::MeasurementResult& value)
     if (!reportAttribute(value, "yagr_min_v").isEmpty()
         && !reportAttribute(value, "v7_before_v").isEmpty()) {
         const auto error = evaluated ? reportNumber(value.measured, 6) : QStringLiteral("—");
-        output += QStringLiteral("    Уставка: %1 В    В7 до/после: %2 / %3 В    БРП: %4–%5 В    Макс. расхождение: %6 В    %7\n")
+        output += QStringLiteral("    Уставка: %1 В    В7: %2 В    БРП: %3–%4 В    Макс. расхождение: %5 В    %6\n")
             .arg(displayedAttribute(value, "nominal_target_v"),
-                 displayedAttribute(value, "v7_before_v"), displayedAttribute(value, "v7_after_v"),
+                 displayedAttribute(value, "v7_before_v"),
                  displayedAttribute(value, "yagr_min_v"), displayedAttribute(value, "yagr_max_v"),
                  error, status);
     } else if (!reportAttribute(value, "min").isEmpty()
@@ -176,8 +176,7 @@ void writeMeasurement(QString& output, const tu::MeasurementResult& value)
             .arg(reportNumber(value.reference, 0), displayedAttribute(value, "min"),
                  displayedAttribute(value, "max"));
         if (!reportAttribute(value, "v7_before_v").isEmpty())
-            output += QStringLiteral("    В7 до/после: %1 / %2 В")
-                .arg(displayedAttribute(value, "v7_before_v"), displayedAttribute(value, "v7_after_v"));
+            output += QStringLiteral("    В7: %1 В").arg(displayedAttribute(value, "v7_before_v"));
         output += QStringLiteral("    %1\n").arg(status);
     } else {
         output += QStringLiteral("    %1: %2 %3    %4\n")
@@ -576,7 +575,7 @@ QFileInfoList listTuCheckpoints()
     for (const auto& file : files)
         canonicalRuns.insert(file.completeBaseName().mid(3));
 
-    // Legacy files remain readable; no migration or deletion of old evidence.
+    // Старые файлы остаются доступными для чтения без переноса и удаления.
     const QDir legacy(directory.filePath(QStringLiteral("runs")));
     for (const auto& file : legacy.entryInfoList({QStringLiteral("BRP_*.json")}, flags, QDir::NoSort)) {
         if (!canonicalRuns.contains(file.completeBaseName())) files.append(file);
