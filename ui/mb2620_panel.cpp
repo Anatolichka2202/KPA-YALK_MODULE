@@ -103,15 +103,18 @@ Mb2620Panel::Mb2620Panel(QWidget* parent)
     auto* requestBox = new QGroupBox(QStringLiteral("Однократная команда КШ → ОУ"), this);
     auto* form = new QFormLayout(requestBox);
     rtAddress_ = new QSpinBox(requestBox);
-    rtAddress_->setRange(0, 30);
-    rtAddress_->setValue(1);
+    rtAddress_->setRange(-1, 30);
+    rtAddress_->setValue(-1);
+    rtAddress_->setSpecialValueText(QStringLiteral("не задан"));
     rtAddress_->setObjectName(QStringLiteral("brpMb2620RtAddress"));
     subaddress_ = new QSpinBox(requestBox);
-    subaddress_->setRange(1, 30);
-    subaddress_->setValue(1);
+    subaddress_->setRange(0, 30);
+    subaddress_->setValue(0);
+    subaddress_->setSpecialValueText(QStringLiteral("не задан"));
     subaddress_->setObjectName(QStringLiteral("brpMb2620Subaddress"));
     channel_ = new QComboBox(requestBox);
     channel_->addItems({QStringLiteral("Канал A"), QStringLiteral("Канал B")});
+    channel_->setCurrentIndex(-1);
     channel_->setObjectName(QStringLiteral("brpMb2620Channel"));
     dataWords_ = new QLineEdit(requestBox);
     dataWords_->setObjectName(QStringLiteral("brpMb2620DataWords"));
@@ -229,6 +232,10 @@ void Mb2620Panel::sendOnce()
     tu::hardware::Mb2620MessageRequest request;
     request.remoteTerminal = rtAddress_->value();
     request.subaddress = subaddress_->value();
+    if (channel_->currentIndex() < 0) {
+        status_->setText(QStringLiteral("Выберите физический канал A или B."));
+        return;
+    }
     request.channelA = channel_->currentIndex() == 0;
     QString parseError;
     if (!parseWords(dataWords_->text(), &request.dataWords, &parseError)) {
