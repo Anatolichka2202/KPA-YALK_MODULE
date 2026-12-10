@@ -40,6 +40,7 @@ qt_add_library(tu_hardware STATIC
     hardware/serial_tx_worker.cpp
     hardware/serial_tx_worker.h
     hardware/mb2620_controller.cpp
+    hardware/mb2620_profile.cpp
     hardware/visa_instrument.cpp
     hardware/v7_meter.cpp
 )
