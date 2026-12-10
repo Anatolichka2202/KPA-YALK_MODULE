@@ -782,10 +782,12 @@ void testManualIsdConfiguration()
     // Тест не открывает сетевых соединений и не управляет реле и питанием.
     BrpTuWindow real(false);
     real.show();
-    for (const auto* name : {"brpRs485Port", "brpVoltageMethod", "brpTestScope", "brpEditTestScope"}) {
+    for (const auto* name : {"brpVoltageMethod", "brpTestScope", "brpEditTestScope"}) {
         auto* control = real.findChild<QWidget*>(name);
-        require(control && control->isHidden(), "TU setup must not offer runtime test or counter selections");
+        require(control && !control->isHidden(), "engineering build must retain test and evaluation controls");
     }
+    auto* formalPort = real.findChild<QWidget*>("brpRs485Port");
+    require(formalPort && formalPort->isHidden(), "formal route must not offer a COM-port selection");
     auto* manual = real.findChild<QPushButton*>("brpManualOpen");
     require(manual, "manual engineering mode is missing");
     manual->click();
@@ -1497,6 +1499,16 @@ void testScenarioAndReport()
         && stageResult(2) == QStringLiteral("НЕ ВЫПОЛНЕНО"), "failed interface let the scenario progress");
     require(readText(failureTxt).contains(QStringLiteral("за 5 с не найдена"))
         && !name->isVisible() && !buildReport->isVisible(), "interface failure lost its TXT or prompted for a report");
+    newCheck();
+    manual->click();
+    mode->setCurrentIndex(3);
+    auto* receive = window.findChild<QPushButton*>("brpInterfaceStart");
+    auto* receiveStatus = window.findChild<QLabel*>("brpInterfaceStatus");
+    require(receive && receiveStatus && receive->isEnabled(), "manual receiver stayed locked after a failed TU run");
+    receive->click();
+    require(waitUntil([&] { return receiveStatus->text().contains(QStringLiteral("M16P1A10B60C11T01 = 512")); }),
+        "fresh manual telemetry did not resume after a failed TU run");
+    back->click();
 }
 
 #endif
@@ -1516,17 +1528,23 @@ void testBaremetalCounter()
         require(waitUntil([&] { return point->isVisible(); }), "passive counter did not finish the sequence gate");
         auto* overview = window.findChild<QLabel*>("brpCommonOverview");
         require(overview && overview->text().contains(QStringLiteral("RS-485 RX · M16P2"))
-            && overview->text().contains(QStringLiteral("500 000 бод: не измерено")),
-            "passive counter or independent baud verdict is absent from HMI");
+            && !overview->text().contains(QStringLiteral("бод")),
+            "passive counter HMI must show sequence status without a baud verdict");
         window.close();
         const QDir output(reports.path());
         const auto files = output.entryList({QStringLiteral("TU_*.json")}, QDir::Files);
         require(files.size() == 1, "passive counter did not save a single JSON");
         const auto protocol = readText(output.filePath(files.first()));
+        const auto document = QJsonDocument::fromJson(protocol.toUtf8());
+        const auto steps = document.object().value("steps").toArray();
+        const auto counter = steps.at(0).toObject();
+        require(counter.value("id").toString() == QStringLiteral("rs485")
+            && counter.value("verdict").toString() == QStringLiteral("OK")
+            && counter.value("measurements").toArray().size() == 1,
+            "passive counter must record a successful sequence-only stage");
         require(protocol.contains(QStringLiteral("rs485_counter_source"))
             && protocol.contains(QStringLiteral("baremetal"))
-            && protocol.contains(QStringLiteral("speed_status"))
-            && protocol.contains(QStringLiteral("not_measured"))
+            && !protocol.contains(QStringLiteral("speed_status"))
             && protocol.contains(QStringLiteral("два периода подтверждены"))
             && !protocol.contains(QStringLiteral("передаются два периода")),
             "passive counter report lost sequence, invented a baud result or logged a burst");

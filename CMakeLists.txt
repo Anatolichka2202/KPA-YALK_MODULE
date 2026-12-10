@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(CTest)
-option(BRP_ENABLE_MANUAL_TESTS "Включить инженерный режим, историю и диагностику БРП" OFF)
+option(BRP_ENABLE_MANUAL_TESTS "Включить инженерный режим, историю и диагностику БРП" ON)
 set(BRP_COUNTER_SOURCE "baremetal" CACHE STRING "Источник счётчика RS-485: baremetal или manual")
 set_property(CACHE BRP_COUNTER_SOURCE PROPERTY STRINGS baremetal manual)
 if(NOT BRP_COUNTER_SOURCE STREQUAL "baremetal" AND NOT BRP_COUNTER_SOURCE STREQUAL "manual")

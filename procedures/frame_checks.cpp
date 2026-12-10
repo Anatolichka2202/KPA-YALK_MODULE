@@ -204,6 +204,62 @@ void YasmCheck::consume(const std::vector<uint16_t>& words, int group, int cycle
     }
 }
 
+CounterInput readCounterInput(const YAML::Node& stand)
+{
+    CounterInput input;
+    // Аппаратный передатчик выдаёт одно значение на байт. Старые профили
+    // могут не содержать формат: для них действует тот же формат стенда.
+    input.encoding = CounterInput::Encoding::U8;
+    const auto rs485 = stand["rs485"];
+    if (!rs485) return input;
+    const auto setting = rs485["counter_encoding"];
+    if (setting && !setting.IsNull() && !setting.IsScalar())
+        throw std::runtime_error("rs485.counter_encoding: ожидается строка.");
+    const auto encoding = setting && setting.IsScalar() ? setting.Scalar() : std::string{};
+    if (encoding == "tagged_5_5") input.encoding = CounterInput::Encoding::Tagged55;
+    else if (encoding == "u16_le") input.encoding = CounterInput::Encoding::U16LittleEndian;
+    else if (encoding == "u8") input.encoding = CounterInput::Encoding::U8;
+    else if (!encoding.empty()) throw std::runtime_error("rs485.counter_encoding: неизвестный формат.");
+    if (const auto maximum = rs485["counter_max"]; maximum && !maximum.IsNull()
+        && !(maximum.IsScalar() && maximum.Scalar().empty())) {
+        const auto limit = input.encoding == CounterInput::Encoding::Tagged55 ? counterLimit
+            : input.encoding == CounterInput::Encoding::U8 ? 255u : 65535u;
+        const auto value = maximum.as<unsigned>();
+        if (!value || value > limit) throw std::runtime_error("rs485.counter_max: максимум вне диапазона выбранного формата.");
+        input.expectedMaximum = value;
+    }
+    return input;
+}
+
+void CounterSaw::reset()
+{
+    observed_.reset();
+    previous_.reset();
+    wraps_ = 0;
+}
+
+bool CounterSaw::consume(unsigned value)
+{
+    if (!previous_) {
+        if (!value) previous_ = value;
+        return true;
+    }
+    const auto limit = expected_ ? expected_ : observed_;
+    if (!value && *previous_ && (!limit || *limit == *previous_)) {
+        observed_ = previous_;
+        previous_ = value;
+        if (wraps_ < 2) ++wraps_;
+        return true;
+    }
+    if (value > *previous_ && value - *previous_ == 1 && (!limit || value <= *limit)) {
+        previous_ = value;
+        return true;
+    }
+    reset();
+    if (!value) previous_ = value;
+    return false;
+}
+
 void CounterCheck::interrupt()
 {
     ++breaks_;
@@ -211,9 +267,34 @@ void CounterCheck::interrupt()
     // Разрыв до достижения критерия требует новую непрерывную последовательность.
     if (passed() && !continuous_) { low_.reset(); return; }
     low_.reset();
+    pairAligned_ = false;
+    if (saw_) saw_->reset();
     previous_.reset();
     contiguous_ = 0;
     trace_.clear();
+}
+
+void CounterCheck::acceptValue(unsigned value)
+{
+    ++decodedValues_;
+    latestValue_ = value;
+    recent_.push_back(value);
+    if (recent_.size() > 512) recent_.pop_front();
+    if (saw_) {
+        if (!saw_->consume(value)) {
+            ++breaks_;
+            contiguous_ = 0;
+        }
+        if (saw_->started()) ++contiguous_;
+        return;
+    }
+    if (previous_ && value != ((*previous_ + 1) & counterLimit)) interrupt();
+    if (startAtZero_ && !previous_ && value != 0) return;
+    previous_ = value;
+    if (!passed()) {
+        ++contiguous_;
+        trace_.push_back(value);
+    }
 }
 
 void CounterCheck::consume(const std::vector<uint16_t>& words, int group, int cycle)
@@ -237,28 +318,40 @@ void CounterCheck::consume(const std::vector<uint16_t>& words, int group, int cy
     // ROM_485 версии Actual последовательно выбирает чётные слова M16
     // (нечётные индексы). MAIN помещает байт в биты 10:3, признак данных — в 2,
     // признак паузы перед принятым байтом — в 1. Пустой слот не содержит байта.
+    const bool singleByte = input_ && input_->encoding == CounterInput::Encoding::U8;
+    if (singleByte && !(words[1] & 0x04) && saw_->started()) interrupt();
     for (std::size_t index = 1; index < words.size(); index += 2) {
         const auto word = words[index];
         if (!(word & 0x04)) break;
         ++markedWords_;
+        if (!knowsEncoding()) continue;
         const auto byte = (word >> 3) & 0xFF;
+        if (singleByte) {
+            acceptValue(byte);
+            continue;
+        }
+        if (input_ && input_->encoding == CounterInput::Encoding::U16LittleEndian) {
+            // Выравнивание только по отмеченной ЯФК паузе перед младшим байтом.
+            if (word & 0x02) {
+                if (low_) interrupt();
+                pairAligned_ = true;
+            }
+            if (!pairAligned_) continue;
+            if (!low_) low_ = byte;
+            else {
+                const auto value = *low_ | (byte << 8);
+                low_.reset();
+                acceptValue(value);
+            }
+            continue;
+        }
         if ((byte & 0xE0) == 0x40) {
             if (low_) interrupt();
             low_ = byte & 0x1F;
         } else if ((byte & 0xE0) == 0x80 && low_) {
             const auto value = ((byte & 0x1F) << 5) | *low_;
             low_.reset();
-            ++decodedValues_;
-            latestValue_ = value;
-            recent_.push_back(value);
-            if (recent_.size() > 512) recent_.pop_front();
-            if (previous_ && value != ((*previous_ + 1) & counterLimit)) interrupt();
-            if (startAtZero_ && !previous_ && value != 0) continue;
-            previous_ = value;
-            if (!passed()) {
-                ++contiguous_;
-                trace_.push_back(value);
-            }
+            acceptValue(value);
         } else {
             interrupt();
         }

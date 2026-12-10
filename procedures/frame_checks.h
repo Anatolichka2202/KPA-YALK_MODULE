@@ -44,15 +44,40 @@ private:
 
 uint16_t simulatedWord(std::size_t word);
 
+struct CounterInput {
+    enum class Encoding { Unspecified, Tagged55, U16LittleEndian, U8 };
+    Encoding encoding = Encoding::Unspecified;
+    std::optional<unsigned> expectedMaximum;
+};
+CounterInput readCounterInput(const YAML::Node& stand);
+
+class CounterSaw {
+public:
+    explicit CounterSaw(std::optional<unsigned> expected) : expected_(expected) {}
+    bool consume(unsigned value);
+    void reset();
+    bool passed() const { return wraps_ >= 2; }
+    bool started() const { return previous_.has_value(); }
+    std::optional<unsigned> maximum() const { return observed_; }
+
+private:
+    std::optional<unsigned> expected_, observed_, previous_;
+    unsigned wraps_ = 0;
+};
+
 class CounterCheck {
 public:
     CounterCheck() = default;
     explicit CounterCheck(bool startAtZero, bool continuous = false)
         : startAtZero_(startAtZero), continuous_(continuous) {}
+    explicit CounterCheck(CounterInput input)
+        : continuous_(true), input_(input), saw_(input.expectedMaximum) {}
     void consume(const std::vector<uint16_t>& words, int group, int cycle);
     void gap() { interrupt(); group_ = cycle_ = 0; }
-    bool passed() const { return contiguous_ >= 2 * (counterLimit + 1) + 1; }
-    std::vector<unsigned> trace() const { return {trace_.begin(), trace_.end()}; }
+    bool passed() const { return saw_ ? saw_->passed() : contiguous_ >= 2 * (counterLimit + 1) + 1; }
+    bool knowsEncoding() const { return !input_ || input_->encoding != CounterInput::Encoding::Unspecified; }
+    std::optional<unsigned> sawMaximum() const { return saw_ ? saw_->maximum() : std::nullopt; }
+    std::vector<unsigned> trace() const { return saw_ ? recent() : std::vector<unsigned>{trace_.begin(), trace_.end()}; }
     // Последние коды остаются доступны для живого графика после разрыва последовательности.
     std::vector<unsigned> recent() const { return {recent_.begin(), recent_.end()}; }
     unsigned contiguous() const { return contiguous_; }
@@ -65,11 +90,15 @@ public:
 
 private:
     void interrupt();
+    void acceptValue(unsigned value);
     bool startAtZero_ = false;
     bool continuous_ = false;
     int group_ = 0;
     int cycle_ = 0;
     std::optional<unsigned> low_;
+    std::optional<CounterInput> input_;
+    std::optional<CounterSaw> saw_;
+    bool pairAligned_ = false;
     std::optional<unsigned> previous_;
     unsigned contiguous_ = 0;
     std::deque<unsigned> trace_;

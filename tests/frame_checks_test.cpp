@@ -368,6 +368,58 @@ int main(int argc, char** argv)
             "live confirmation survived an acquisition gap or lost the last value");
         passive.gap();
         require(!passive.passed() && passive.contiguous() == 0, "stale session preserved confirmation");
+        CounterCheck hardwareUnverified(CounterInput{});
+        for (int group = 1; group <= 5; ++group)
+            hardwareUnverified.consume(groupWordsAt(group - 1), group, 1);
+        require(hardwareUnverified.markedWords() > 0 && !hardwareUnverified.latestValue()
+            && !hardwareUnverified.passed(), "unverified hardware payload was treated as the legacy counter");
+        const auto inferred = readCounterInput(YAML::Load("rs485: {counter_encoding: u16_le, counter_max: null}"));
+        require(inferred.encoding == CounterInput::Encoding::U16LittleEndian && !inferred.expectedMaximum,
+            "empty maximum did not enable saw detection");
+        const auto hardware = readCounterInput(YAML::Load("rs485: {counter_encoding: u8, counter_max: null}"));
+        require(hardware.encoding == CounterInput::Encoding::U8 && !hardware.expectedMaximum
+            && readCounterInput(YAML::Load("rs485: {}")).encoding == CounterInput::Encoding::U8
+            && readCounterInput(YAML::Load("rs485: {counter_encoding: null}")).encoding == CounterInput::Encoding::U8,
+            "hardware byte format or old profile default is incorrect");
+        CounterCheck hardwareCounter(hardware);
+        unsigned hardwareValue = 117;
+        const auto byteGroup = [&hardwareValue](unsigned count) {
+            std::vector<uint16_t> groupSamples(groupWords, 0x02AA);
+            for (unsigned i = 0; i < count; ++i) {
+                groupSamples[2 * i + 1] = static_cast<uint16_t>((hardwareValue << 3) | 4);
+                hardwareValue = (hardwareValue + 1) % 255;
+            }
+            return groupSamples;
+        };
+        hardwareCounter.consume(byteGroup(390), 1, 1);
+        require(!hardwareCounter.passed(), "hardware counter passed after only one wrap from a partial period");
+        hardwareCounter.consume(byteGroup(391), 2, 1);
+        require(hardwareCounter.passed() && hardwareCounter.sawMaximum() == 254
+            && hardwareCounter.decodedValues() == 781 && hardwareCounter.breaks() == 0,
+            "hardware byte counter without pause flags did not confirm both full periods");
+        hardwareCounter.consume(byteGroup(0), 3, 1);
+        require(!hardwareCounter.passed() && hardwareCounter.contiguous() == 0
+            && hardwareCounter.decodedValues() == 781 && hardwareCounter.breaks() == 1,
+            "empty M16P2 group preserved an old continuity verdict");
+        CounterSaw variable(std::nullopt);
+        for (auto value : {3u, 4u, 0u, 1u, 2u, 0u, 1u, 2u, 3u, 0u}) variable.consume(value);
+        require(!variable.passed(), "different maxima produced a false saw");
+        CounterSaw known(7);
+        for (auto value : {0u, 1u, 2u, 0u, 1u, 2u, 0u}) known.consume(value);
+        require(!known.passed(), "incorrect configured maximum produced a false saw");
+        CounterCheck elevenBit(inferred);
+        unsigned value = 0;
+        for (int group = 1; group <= 9; ++group) {
+            std::vector<uint16_t> groupSamples(groupWords);
+            for (std::size_t slot = 1; slot < groupSamples.size() && value <= 4096; slot += 4, ++value) {
+                const auto code = value % 2048;
+                groupSamples[slot] = static_cast<uint16_t>(((code & 255) << 3) | 4 | (value == 0 ? 2 : 0));
+                groupSamples[slot + 2] = static_cast<uint16_t>(((code >> 8) << 3) | 4);
+            }
+            elevenBit.consume(groupSamples, group, 1);
+        }
+        require(elevenBit.passed() && elevenBit.sawMaximum() == 2047 && elevenBit.latestValue() == 0,
+            "configured word decoder did not observe both repetitions and infer 2047");
         CounterCheck runningCounter(false, true);
         for (int group = 1; group <= 5; ++group)
             runningCounter.consume(groupWordsAt(group), group, 1);
