@@ -423,14 +423,18 @@ bool Mb2620Controller::sendOnce(const Mb2620MessageRequest& request,
         dataMismatch = received.Data[i] != request.dataWords[i];
     const bool wrongStatusAddress = !noResponse
         && ((received.StatusWord1 >> 11) & 0x1F) != request.remoteTerminal;
+    const bool rtRejectedOrBusy = (received.StatusWord1
+        & (msp_STATUS_MESSAGE_ERROR | msp_STATUS_BUSY)) != 0;
     trace->success = trace->completed && !noResponse && !hasError
-        && !dataMismatch && !wrongStatusAddress;
+        && !dataMismatch && !wrongStatusAddress && !rtRejectedOrBusy;
     if (trace->success) {
         trace->resultText = QStringLiteral("Сообщение завершено; ответ ОУ получен, DATA и адрес в Status Word совпали.");
     } else if (dataMismatch) {
         trace->resultText = QStringLiteral("Полученный образ DATA не совпал с переданным запросом.");
     } else if (wrongStatusAddress) {
         trace->resultText = QStringLiteral("Адрес ОУ в ответном Status Word не совпал с адресом команды.");
+    } else if (rtRejectedOrBusy) {
+        trace->resultText = QStringLiteral("ОУ выставило Message Error или Busy в ответном Status Word.");
     } else {
         trace->resultText = QStringLiteral("Сообщение завершено с признаками ошибки BSW=0x%1.")
             .arg(trace->blockStatusWord, 4, 16, QLatin1Char('0')).toUpper();
