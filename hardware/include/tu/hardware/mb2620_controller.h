@@ -25,7 +25,6 @@ struct Mb2620MessageRequest {
     int subaddress = 1;          // 1..30; 0 and 31 are mode-code fields.
     QVector<quint16> dataWords;  // 1..32 words.
     bool channelA = true;
-    int messageGapUs = 200;      // Conservative USB-safe minimum from RTL2 5.6 guide.
 };
 
 struct Mb2620TraceRecord {
