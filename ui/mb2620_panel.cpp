@@ -250,7 +250,7 @@ void Mb2620Panel::sendOnce()
         this, QStringLiteral("Подтверждение передачи MB26.20"),
         QStringLiteral("Передать одно сообщение MIL-STD-1553B?\n\n"
                        "ОУ: %1\nПодадрес: %2\nКанал: %3\nСлова: %4\n"
-                       "Интервал: %5 мкс\n\nАвтоповтор выключен.")
+                       "Автоповтор выключен.")
             .arg(request.remoteTerminal).arg(request.subaddress)
             .arg(request.channelA ? QStringLiteral("A") : QStringLiteral("B"))
             .arg(formatWords(request.dataWords)),
