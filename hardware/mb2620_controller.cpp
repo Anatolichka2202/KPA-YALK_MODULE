@@ -52,10 +52,6 @@ bool Mb2620Controller::isValidRequest(const Mb2620MessageRequest& request, QStri
         return reject(QStringLiteral("Подадрес должен быть в диапазоне 1–30; 0 и 31 используются для mode code."));
     if (request.dataWords.isEmpty() || request.dataWords.size() > 32)
         return reject(QStringLiteral("Для BC→RT требуется от 1 до 32 слов данных."));
-    if (request.messageGapUs < 200)
-        return reject(QStringLiteral("Для начальной конфигурации USB MB26.20 интервал должен быть не меньше 200 мкс."));
-    if (request.messageGapUs > 65535)
-        return reject(QStringLiteral("Интервал сообщения превышает диапазон RTL2 (65535 мкс)."));
     if (reason) reason->clear();
     return true;
 }
@@ -334,7 +330,7 @@ bool Mb2620Controller::sendOnce(const Mb2620MessageRequest& request,
     };
 
     auto result = msp_AddMessage(frame, messageHandle,
-                                 static_cast<msp_WORD>(request.messageGapUs));
+                                 static_cast<msp_WORD>(200));
     if (result != msp_NOERROR) {
         cleanupFrame();
         if (error) *error = QStringLiteral("msp_AddMessage(): RTL2 error %1.").arg(result);
