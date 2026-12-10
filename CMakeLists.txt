@@ -7,6 +7,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(CTest)
 option(BRP_ENABLE_MANUAL_TESTS "Включить инженерный режим, историю и диагностику БРП" OFF)
+option(BRP_ENABLE_MB2620 "Включить аппаратный контроллер MB26.20 через RTL2 5.6 (Windows x64)" OFF)
+set(RTL2_ROOT "" CACHE PATH "Корень распакованного SDK RTL2 5.6")
+set(RTL2_FTD2XX_DLL "" CACHE FILEPATH "64-bit ftd2xx.dll из FTDI D2XX runtime (не входит в архив RTL2)")
 find_package(Qt6 6.8 REQUIRED COMPONENTS Core Widgets SerialPort Network Concurrent)
 if(BRP_ENABLE_MANUAL_TESTS)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Sql)
@@ -36,6 +39,7 @@ qt_add_library(tu_hardware STATIC
     hardware/e2010_sample_source.cpp
     hardware/serial_tx_worker.cpp
     hardware/serial_tx_worker.h
+    hardware/mb2620_controller.cpp
     hardware/visa_instrument.cpp
     hardware/v7_meter.cpp
 )
@@ -44,6 +48,25 @@ target_include_directories(tu_hardware
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lusbapi"
 )
 target_link_libraries(tu_hardware PRIVATE Qt6::SerialPort Qt6::Network)
+
+if(BRP_ENABLE_MB2620)
+    if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "RTL2 5.6 из приложенного SDK: в проекте настроена интеграция только для Windows x64 / MSVC.")
+    endif()
+    if(NOT EXISTS "${RTL2_ROOT}/include/rtl2/access.h")
+        message(FATAL_ERROR "Не найден ${RTL2_ROOT}/include/rtl2/access.h. Укажите RTL2_ROOT — корень распакованного rtl2-5.6.zip.")
+    endif()
+    set(RTL2_LIBRARY "${RTL2_ROOT}/lib/vc2012/x64/Release/rtl2.lib")
+    if(NOT EXISTS "${RTL2_LIBRARY}")
+        message(FATAL_ERROR "Не найдена x64 RTL2 library: ${RTL2_LIBRARY}")
+    endif()
+    target_include_directories(tu_hardware PRIVATE "${RTL2_ROOT}/include")
+    target_link_libraries(tu_hardware PRIVATE "${RTL2_LIBRARY}")
+    target_compile_definitions(tu_hardware PRIVATE BRP_WITH_RTL2=1)
+    if(RTL2_FTD2XX_DLL AND NOT EXISTS "${RTL2_FTD2XX_DLL}")
+        message(FATAL_ERROR "Не найден FTDI D2XX runtime: ${RTL2_FTD2XX_DLL}")
+    endif()
+endif()
 
 qt_add_library(brp_frames STATIC
     procedures/frame_checks.cpp
@@ -73,6 +96,7 @@ qt_add_library(brp_ui STATIC
     app/tu_report_writer.cpp
     model/run_types.cpp
     ui/brp_tu_window.cpp
+    ui/mb2620_panel.cpp
     ui/address_set_model.cpp
     ui/test_page.cpp
     ui/tu_flow_widget.cpp
@@ -147,6 +171,14 @@ if(NOT BRP_ENABLE_MANUAL_TESTS)
     )
 endif()
 install(TARGETS tu_app RUNTIME DESTINATION .)
+if(BRP_ENABLE_MB2620 AND RTL2_FTD2XX_DLL)
+    add_custom_command(TARGET brp_runtime_data POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${RTL2_FTD2XX_DLL}" "$<TARGET_FILE_DIR:tu_app>"
+        VERBATIM
+    )
+    install(FILES "${RTL2_FTD2XX_DLL}" DESTINATION .)
+endif()
 install(FILES ${brp_runtime_files} DESTINATION data)
 if(WIN32)
     add_custom_command(TARGET brp_runtime_data POST_BUILD
@@ -189,6 +221,11 @@ if(BUILD_TESTING)
     target_link_libraries(brp_m16_origin_test PRIVATE brp_frames Qt6::Core)
     add_test(NAME brp.m16_origin COMMAND brp_m16_origin_test)
     set_tests_properties(brp.m16_origin PROPERTIES TIMEOUT 20)
+
+    qt_add_executable(mb2620_request_test tests/mb2620_request_test.cpp)
+    target_link_libraries(mb2620_request_test PRIVATE tu_hardware Qt6::Core)
+    add_test(NAME mb2620.request_validation COMMAND mb2620_request_test)
+    set_tests_properties(mb2620.request_validation PROPERTIES TIMEOUT 5)
 
     qt_add_executable(brp_v7_exchange_test tests/v7_exchange_test.cpp)
     target_link_libraries(brp_v7_exchange_test PRIVATE tu_hardware)

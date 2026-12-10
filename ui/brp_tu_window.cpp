@@ -15,6 +15,7 @@
 #include "hardware/v7_meter.h"
 #include "hardware/v7_exchange.h"
 #include "hardware/serial_tx_worker.h"
+#include "mb2620_panel.h"
 #include "miltech/yafk/data_processor.h"
 #if BRP_ENABLE_MANUAL_TESTS
 #include "metadata_service.h"
@@ -2148,6 +2149,10 @@ struct BrpTuWindow::Impl {
         checksLayout->addRow(manualVoltagePlot);
         QObject::connect(noiseButton, &QPushButton::clicked, &window, [this] { showBatteryNoise(); });
         side->addWidget(checksBox);
+        if (!simulation) {
+            auto* mb2620Panel = new Mb2620Panel(manual);
+            side->addWidget(mb2620Panel);
+        }
 
         if (!simulation) {
             auto* instruments = new QGroupBox(QStringLiteral("Оборудование · питание БРП внешнее"), manual);
