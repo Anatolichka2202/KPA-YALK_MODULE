@@ -305,9 +305,15 @@ void Mb2620Panel::loadProfile()
         return;
     }
 
+    const auto bytes = file.readAll();
+    if (file.error() != QFileDevice::NoError) {
+        status_->setText(QStringLiteral("Ошибка чтения профиля: %1").arg(file.errorString()));
+        return;
+    }
+
     tu::hardware::Mb2620MessageProfile profile;
     QString error;
-    if (!tu::hardware::Mb2620MessageProfile::fromJson(file.readAll(), &profile, &error)) {
+    if (!tu::hardware::Mb2620MessageProfile::fromJson(bytes, &profile, &error)) {
         status_->setText(QStringLiteral("Профиль отклонён: %1").arg(error));
         return;
     }
