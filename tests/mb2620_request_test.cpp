@@ -86,5 +86,9 @@ int main()
     require(!Mb2620MessageProfile::fromJson(invalidRepeat, &decoded, &reason),
             "periodic profiles must not be accepted by one-shot implementation");
 
+    const QByteArray unexpectedSchedule = R"({"schemaVersion":1,"name":"x","transport":"MIL-STD-1553B","direction":"BC_TO_RT","mode":"one_shot","rtAddress":1,"subaddress":1,"channel":"A","dataWords":["0000"],"periodUs":1000})";
+    require(!Mb2620MessageProfile::fromJson(unexpectedSchedule, &decoded, &reason),
+            "unrecognized schedule fields must not be silently ignored");
+
     return 0;
 }
