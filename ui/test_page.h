@@ -11,7 +11,7 @@
 
 class TuFlowWidget;
 
-// Presentation only. Addresses come from the already validated active profile.
+// Адреса для отображения берутся из проверенного активного профиля.
 struct TelemetryChannelDefinition {
     QString address;
     QString name;

@@ -24,16 +24,16 @@ struct IsdRequestTrace {
     std::string response;
 };
 
-// Position in the addressed OFF sequence; advance only after positive ACK.
-// A fresh preparation starts with a default-constructed progress object.
+// Позиция в последовательности OFF меняется только после подтверждения ИСД.
+// При новой подготовке используется начальное состояние.
 struct IsdPreparationProgress {
     unsigned acknowledged = 0;
     unsigned total = 0;
     bool retryable = false;
 };
 
-// In-process knowledge of a fully acknowledged OFF baseline. Independent
-// of the acquisition session and of the scenario's final verdict.
+// Подтверждённое исходное состояние OFF хранится в процессе независимо
+// от сеанса захвата и итогового вердикта сценария.
 struct IsdPreparedState {
     using Baseline = std::array<unsigned, 4>; // type2, type3, DAC, gap
     std::string host;

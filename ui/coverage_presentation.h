@@ -20,7 +20,7 @@ inline QString coverageMessage(bool fresh, bool windowHealthy, bool hasData, boo
     return reasons.join(QStringLiteral("; "));
 }
 
-// Presentation of an already observed preparation result, not a readiness decision.
+// Отображает полученный результат подготовки, не определяя готовность.
 enum class PreparationPhase { Configuration, Prerequisite, Execution };
 
 inline QString preparationMessage(const QString& name, PreparationPhase phase,
@@ -36,7 +36,7 @@ inline QString preparationMessage(const QString& name, PreparationPhase phase,
         .arg(name).arg(acknowledged).arg(total).arg(error);
 }
 
-// Diagnostic classification only: never assign a physical role from a port.
+// Классификация для диагностики; физическая роль не определяется по порту.
 inline QString identityMismatchMessage(const QString& identity, const QString& expectedModel,
                                        const QString& expectedSerial)
 {

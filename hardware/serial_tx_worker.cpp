@@ -63,7 +63,7 @@ void SerialTxWorker::run()
                 loop.quit();
                 return;
             }
-            // Safety limit belongs to the TX thread, not the GUI refresh loop.
+            // Ограничение передачи контролируется в рабочем потоке, независимо от обновления интерфейса.
             if (maxRunMs_ > 0 && duration.elapsed() >= maxRunMs_) {
                 setError(QStringLiteral("RS-485: превышен предел времени передачи (%1 мс)").arg(maxRunMs_));
                 loop.quit();
@@ -82,8 +82,7 @@ void SerialTxWorker::run()
                     loop.quit();
                     return;
                 }
-                // Empty packet is the finite producer's end-of-stream marker.
-                // bytesToWrite() was checked above; do not discard normal TX.
+                // Пустой пакет завершает передачу; очередь Qt проверена выше.
                 if (packet.isEmpty()) {
                     loop.quit();
                     return;

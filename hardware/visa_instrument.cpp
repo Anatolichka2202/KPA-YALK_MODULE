@@ -16,8 +16,8 @@ namespace tu::hardware {
 
 #ifdef _WIN32
 namespace {
-// This backend is used for the stand meter. Reject overlapping sessions rather
-// than blocking a safety-critical procedure behind another instrument request.
+// В7 использует общий драйвер VISA. Параллельные сеансы отклоняются,
+// чтобы запрос другого прибора не задерживал выполнение операции.
 std::mutex visaSessionMutex;
 }
 #endif

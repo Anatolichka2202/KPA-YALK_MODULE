@@ -11,7 +11,7 @@
 
 namespace brp::ui {
 
-// File storage only: the caller supplies an already validated change.
+// Работа с файлом; вызывающая сторона передаёт проверенное изменение.
 inline QByteArray readProfileRevision(const QString& path, const QByteArray& expectedDigest)
 {
     QFile file(path);
@@ -25,8 +25,8 @@ inline QByteArray readProfileRevision(const QString& path, const QByteArray& exp
     return bytes;
 }
 
-// Edit a single simple scalar at the parser's source position. Keep all other
-// lines, comments, whitespace and line endings byte-for-byte unchanged.
+// Меняется одно значение в позиции, указанной парсером; остальные строки,
+// комментарии, пробелы и окончания строк сохраняются побайтно.
 inline bool replaceProfileScalar(QByteArray& bytes, int line, int column,
                                  const QString& oldValue, const QString& newValue)
 {
@@ -54,7 +54,7 @@ inline QByteArray saveProfileRevision(const QString& path, const QByteArray& exp
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size())
         throw std::runtime_error("Не удалось записать конфигурацию стенда.");
-    // Refuse to overwrite changes detected while the temporary file was written.
+    // Не перезаписываем изменения, обнаруженные во время записи временного файла.
     readProfileRevision(path, expectedDigest);
     if (!file.commit())
         throw std::runtime_error("Не удалось сохранить конфигурацию стенда.");
