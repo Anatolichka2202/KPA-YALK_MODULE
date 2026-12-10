@@ -4060,13 +4060,14 @@ struct BrpTuWindow::Impl {
                 endSession(stopRequest->message, stopRequest->verdict, stopRequest->stageAlreadyRecorded);
             } else if (result.codes.linkOutage && result.cleanupConfirmed && result.error.isEmpty()) {
                 finishPoint(pointName() + QStringLiteral(" Обрыв связи: 0x2AA в течение 50 циклов M16."), RunVerdict::Fail);
-            } else if (result.codes.linkMostlyMissing && result.before && result.codes.count
+            } else if (result.codes.linkMostlyMissing && result.before && !result.codes.usableLinkWindowCodes.empty()
                        && result.cleanupConfirmed && result.error.isEmpty()
                        && ([&] {
                            const auto& scale = *checks[check].scale;
                            const auto limit = (scale.maxVolts - scale.minVolts) * workingVoltageToleranceFraction;
-                           return std::all_of(result.codes.raw.begin(), result.codes.raw.end(),
-                               [&](const auto& sample) { return std::abs(scale.volts(sample.code) - *result.before) > limit; });
+                           const auto& observed = result.codes.usableLinkWindowCodes;
+                           return std::all_of(observed.begin(), observed.end(),
+                               [&](unsigned code) { return std::abs(scale.volts(code) - *result.before) > limit; });
                        })()) {
                 finishPoint(pointName() + QStringLiteral(" Обрыв связи: не менее 90% слов 0x2AA за 50 циклов; остальные данные вне допуска В7."), RunVerdict::Fail);
             } else if (!result.error.isEmpty()) {
@@ -5374,7 +5375,6 @@ struct BrpTuWindow::Impl {
                 const auto word = miltech::yafk::DataProcessor(miltech::yafk::Profile::Unverified).observe(words[slot]);
                 ++examined;
                 if (word.matchesInitializationPattern) ++missing;
-                if (yafkCapture->complete()) continue;
                 const auto value = (word.payload >> shift) & mask;
                 yafkCapture->append({word.rawWord, value, static_cast<unsigned>(slot), group, cycle, elapsedNs});
             }
@@ -6082,8 +6082,18 @@ struct BrpTuWindow::Impl {
         CodeRange result;
         result = std::move(codes);
         result.incomplete = !complete;
-        result.linkOutage = !complete && captureLinkQuality.continuousOutage();
+        result.linkOutage = captureLinkQuality.continuousOutage();
         result.linkMostlyMissing = captureLinkQuality.mostlyMissing();
+        if (result.linkMostlyMissing && yafkCapture) {
+            // Учитываем также слова после заполнения измерительной выборки,
+            // если наблюдение связи продолжалось до конца окна.
+            const auto& records = yafkCapture->records();
+            const auto start = records.size() - captureLinkQuality.total();
+            for (auto i = start; i < records.size(); ++i) {
+                if (records[i].use != miltech::yafk::CaptureUse::Missing)
+                    result.usableLinkWindowCodes.push_back(records[i].sample.code);
+            }
+        }
 #if BRP_ENABLE_MANUAL_TESTS
         if (yafkCapture) {
             const auto& c = *yafkCapture;

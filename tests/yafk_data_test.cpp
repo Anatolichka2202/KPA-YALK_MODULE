@@ -60,6 +60,11 @@ int main()
         analog.accepted().front().code != 341 || analog.records().size() != 33 ||
         analog.records()[2].use != CaptureUse::Missing ||
         analog.records()[0].use != CaptureUse::Accepted) return 9;
+    add(analog, 0x155, 33);
+    add(analog, 0x2aa, 34);
+    if (analog.accepted().size() != 32 || analog.records().size() != 35
+        || analog.records()[33].use != CaptureUse::Pending
+        || analog.records()[34].use != CaptureUse::Missing || analog.missing() != 2) return 19;
     AdaptiveCapture lost(adaptive, 32, 16);
     for (unsigned i = 0; i < 63; ++i) add(lost, 0x2aa, i);
     if (lost.complete() || !lost.accepted().empty() ||

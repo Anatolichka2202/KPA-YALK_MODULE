@@ -71,8 +71,8 @@ AdaptiveCapture::AdaptiveCapture(Profile profile, std::size_t target, std::size_
 
 void AdaptiveCapture::append(const CaptureSample& sample)
 {
-    if (complete()) return;
     const bool missing = processor_.observe(sample.rawWord).matchesInitializationPattern;
+    const bool accepted = !missing && !complete();
     if (missing) {
         ++missing_;
         longestRun_ = std::max(longestRun_, ++run_);
@@ -82,8 +82,9 @@ void AdaptiveCapture::append(const CaptureSample& sample)
     }
     // Сохраняем факт обрыва, но не добавляем его слово в измерительную выборку.
     // Остальные отсчёты продолжают накапливаться до заданного объёма.
-    records_.push_back({sample, missing ? CaptureUse::Missing : CaptureUse::Accepted});
-    if (!missing) accepted_.push_back(sample);
+    records_.push_back({sample, missing ? CaptureUse::Missing
+        : accepted ? CaptureUse::Accepted : CaptureUse::Pending});
+    if (accepted) accepted_.push_back(sample);
 }
 
 void LinkQualityWindow::appendGroup(std::size_t missing, std::size_t total)

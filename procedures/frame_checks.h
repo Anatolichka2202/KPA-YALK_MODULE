@@ -213,6 +213,7 @@ struct CodeRange {
     bool incomplete = false;
     std::optional<std::chrono::steady_clock::time_point> firstGroupAt, lastGroupAt;
     std::vector<RawAnalogSample> raw;
+    std::vector<unsigned> usableLinkWindowCodes;
     std::shared_ptr<const AcquisitionEvidence> acquisition;
     void consume(const std::vector<uint16_t>& words, const FrameCheck& check, std::size_t channel,
                  int group = 0, int cycle = 0, std::int64_t elapsedNanoseconds = 0,
