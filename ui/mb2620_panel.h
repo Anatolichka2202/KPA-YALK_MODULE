@@ -45,7 +45,6 @@ private:
     QLabel* firmware_ = nullptr;
     QSpinBox* rtAddress_ = nullptr;
     QSpinBox* subaddress_ = nullptr;
-    QSpinBox* gapUs_ = nullptr;
     QComboBox* channel_ = nullptr;
     QLineEdit* dataWords_ = nullptr;
     QPushButton* sendButton_ = nullptr;
