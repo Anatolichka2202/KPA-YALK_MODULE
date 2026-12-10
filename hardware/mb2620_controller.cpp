@@ -1,6 +1,8 @@
 #include "tu/hardware/mb2620_controller.h"
 
+#include <QDeadlineTimer>
 #include <QThread>
+#include <vector>
 
 #include <algorithm>
 #include <mutex>
@@ -156,6 +158,31 @@ bool Mb2620Controller::open(int deviceIndex, QString* error)
         return false;
     }
     impl_->deviceIndex = deviceIndex;
+    auto releaseOpenedDevice = [&] {
+        if (impl_->autoUpdateEnabled) {
+            cash_AutoUpdateOff(impl_->device);
+            impl_->autoUpdateEnabled = false;
+        }
+        if (impl_->cacheInterrupted) {
+            cash_CashWorkResumption(impl_->device);
+            impl_->cacheInterrupted = false;
+        }
+        if (impl_->cacheActivated) {
+            cash_ReleaseDeviceCash(impl_->device);
+            impl_->cacheActivated = false;
+        }
+        if (impl_->device) {
+            msp_Close(impl_->device);
+            impl_->device = msp_NOHANDLE;
+        }
+        if (impl_->runtimeStarted) {
+            msp_Cleanup();
+            impl_->runtimeStarted = false;
+        }
+        impl_->deviceIndex = -1;
+        impl_->description.clear();
+        impl_->firmware.clear();
+    };
     impl_->description = QStringLiteral("%1 · USB · устройство #%2")
         .arg(info.BoardTypeName ? QString::fromLocal8Bit(info.BoardTypeName) : QStringLiteral("MB26.20"))
         .arg(deviceIndex);
@@ -166,7 +193,7 @@ bool Mb2620Controller::open(int deviceIndex, QString* error)
     result = cash_ActivateDeviceCash(impl_->device);
     if (result != msp_NOERROR) {
         if (error) *error = QStringLiteral("cash_ActivateDeviceCash(): RTL2 error %1.").arg(result);
-        close();
+        releaseOpenedDevice();
         return false;
     }
     impl_->cacheActivated = true;
@@ -271,11 +298,13 @@ bool Mb2620Controller::sendOnce(const Mb2620MessageRequest& request,
     }
 
     msp_Message message{};
+    std::vector<msp_WORD> dataWords;
+    dataWords.reserve(static_cast<std::size_t>(request.dataWords.size()));
+    for (const auto word : request.dataWords)
+        dataWords.push_back(static_cast<msp_WORD>(word));
     const auto channel = request.channelA ? msp_BCCW_CHANNEL_A : msp_BCCW_CHANNEL_B;
     if (!msp_BCtoRT(&message, request.remoteTerminal, request.subaddress,
-                    static_cast<msp_BYTE>(request.dataWords.size()),
-                    const_cast<msp_WORD*>(reinterpret_cast<const msp_WORD*>(request.dataWords.constData())),
-                    channel)) {
+                    static_cast<msp_BYTE>(dataWords.size()), dataWords.data(), channel)) {
         if (error) *error = QStringLiteral("msp_BCtoRT(): неверный формат сообщения.");
         return false;
     }
