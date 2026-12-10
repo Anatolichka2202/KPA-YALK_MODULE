@@ -2,7 +2,7 @@ name: BRP minimal CI
 
 on:
   push:
-    branches: [tu_brp_minimal, 'fix/tu-brp-passive-monitor']
+    branches: [tu_brp_minimal, 'fix/tu-brp-passive-monitor', 'feature/mb2620-bc']
   pull_request:
     branches: [tu_brp_minimal]
   workflow_dispatch:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   brp:
-    if: github.ref == 'refs/heads/tu_brp_minimal' || github.ref == 'refs/heads/fix/tu-brp-passive-monitor' || (github.event_name == 'pull_request' && github.base_ref == 'tu_brp_minimal')
+    if: github.ref == 'refs/heads/tu_brp_minimal' || github.ref == 'refs/heads/fix/tu-brp-passive-monitor' || github.ref == 'refs/heads/feature/mb2620-bc' || (github.event_name == 'pull_request' && github.base_ref == 'tu_brp_minimal')
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
