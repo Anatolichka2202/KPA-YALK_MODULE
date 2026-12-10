@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <stdexcept>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -13,11 +14,21 @@
 
 namespace tu::hardware {
 
+#ifdef _WIN32
+namespace {
+// This backend is used for the stand meter. Reject overlapping sessions rather
+// than blocking a safety-critical procedure behind another instrument request.
+std::mutex visaSessionMutex;
+}
+#endif
+
 struct VisaInstrument::Impl
 {
     explicit Impl(VisaConfig value) : config(std::move(value))
     {
 #ifdef _WIN32
+        if (!sessionLock.owns_lock())
+            throw std::runtime_error("VISA: прибор занят другим сеансом КПА");
         open();
 #else
         throw std::runtime_error("VISA доступен только на Windows");
@@ -35,6 +46,7 @@ struct VisaInstrument::Impl
     std::string resource;
 
 #ifdef _WIN32
+    std::unique_lock<std::mutex> sessionLock{visaSessionMutex, std::try_to_lock};
     using ViStatus = std::int32_t;
     using ViSession = std::uint32_t;
     using ViFindList = std::uint32_t;

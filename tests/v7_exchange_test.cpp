@@ -21,13 +21,16 @@ int main()
         require(readV7Exchange(dirty, clear, [&] { calls += 'R'; return 20.0; }) == 20.0,
                 "normal read failed");
         require(!dirty && calls == "R", "normal read unexpectedly cleared");
+        bool timeoutThrown = false;
         try {
             readV7Exchange(dirty, clear, [&]() -> double {
                 calls += 'T';
                 throw std::runtime_error("timeout");
             });
-            require(false, "timeout swallowed");
-        } catch (const std::runtime_error&) {}
+        } catch (const std::runtime_error& error) {
+            timeoutThrown = std::string(error.what()) == "timeout";
+        }
+        require(timeoutThrown, "expected transport timeout was not propagated");
         require(dirty && calls == "RT", "failed query not marked dirty");
         bool readCalled = false, clearFailed = false;
         try {

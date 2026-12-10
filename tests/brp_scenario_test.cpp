@@ -946,8 +946,7 @@ void testWindow()
     auto* comToggle = window.findChild<QCheckBox*>("brpMonitorCounterToCom");
     require(graphToggle && graphToggle->isChecked(), "M16 bar graph must be on by default");
     require(comToggle && !comToggle->isChecked(), "COM stimulus cannot be enabled silently");
-    // Имитатор проверяет приём M16 без открытия физического COM-порта.
-    comToggle->setChecked(true);
+    require(!comToggle->isVisible(), "passive M16 must not expose COM stimulus");
     start->click();
     require(waitUntil([&] {
         return status->text().contains(QStringLiteral("M16P1A10B60C11T01 = 512"));
@@ -955,12 +954,9 @@ void testWindow()
     auto* frameCapture = window.findChild<QPushButton*>("brpCapture");
     require(frameCapture && frameCapture->isVisible() && frameCapture->isEnabled(),
             "manual M16 monitor requires the interface test before capturing a parameter");
-    require(waitUntil([&] {
-        return status->text().contains(QStringLiteral("два периода 0–1023 ПОДТВЕРЖДЕНЫ · передача завершена"));
-    }, 12000), "M16 monitor did not validate returned RS485 counter");
-    require(status->text().contains(QStringLiteral("Счётчик RS-485 · M16P2:"))
+    require(!status->text().contains(QStringLiteral("Счётчик RS-485 · M16P2:"))
         && status->text().contains(QStringLiteral("Ептм ·")),
-        "enabled counter replaced the Orbita profile instead of extending it");
+        "passive M16 must retain the Orbita profile without counter stimulus");
     auto* manualTime = window.findChild<QLabel*>("brpManualBoardTime");
     require(manualTime && waitUntil([&] { return manualTime->text() == QStringLiteral("Бортовое время · 0 с"); }),
             "received zero MTV was not displayed as a valid mark");

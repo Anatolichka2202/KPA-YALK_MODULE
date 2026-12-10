@@ -176,7 +176,7 @@ if(BUILD_TESTING)
     set_tests_properties(orbita.m8 PROPERTIES TIMEOUT 15)
 
     qt_add_executable(serial_tx_worker_test tests/serial_tx_worker_test.cpp)
-    target_link_libraries(serial_tx_worker_test PRIVATE tu_hardware Qt6::Core)
+    target_link_libraries(serial_tx_worker_test PRIVATE tu_hardware Qt6::Core Qt6::SerialPort)
     add_test(NAME brp.serial_tx_worker COMMAND serial_tx_worker_test)
     set_tests_properties(brp.serial_tx_worker PROPERTIES TIMEOUT 15)
 
