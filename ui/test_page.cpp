@@ -667,6 +667,8 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
         startVoltagePlot();
     } else if (!graphTitle.isEmpty()) {
         impl_->plot->configure(graphTitle, unit, first, second);
+        if (unit == QStringLiteral("бит")) impl_->plot->setFixedRange(-0.1, 1.1);
+        else impl_->plot->setFixedRange(0.0, 0.0);
         if (!(previous >= 0 && previous < 3 && index < 3 && previous != index)) impl_->plot->clear();
     }
     if (!voltage) {
@@ -682,6 +684,7 @@ void TestPage::startVoltagePlot()
     impl_->displayedVoltageTitle = impl_->voltagePlotTitle;
     impl_->plot->configure(impl_->voltagePlotTitle, QStringLiteral("В"),
         QStringLiteral("M16 мин."), QStringLiteral("M16 макс."));
+    impl_->plot->setFixedRange(0.0, 0.0);
     impl_->plot->clear();
     setVoltage({}, {}, {});
 }

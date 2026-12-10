@@ -3545,8 +3545,8 @@ struct BrpTuWindow::Impl {
                 .arg(QString::fromStdString(step.equipmentGroup), QString::fromStdString(step.title)),
             QString::fromStdString(checks[check].addresses.at(channel)),
             expected < 0 ? QStringLiteral("В") : QStringLiteral("бит"),
-            expected < 0 ? QStringLiteral("ЯГР мин., В") : QStringLiteral("M16"),
-            expected < 0 ? QStringLiteral("ЯГР макс., В") : QStringLiteral("Ожидаемое состояние"),
+            expected < 0 ? QStringLiteral("ЯГР мин., В") : QStringLiteral("M16 мин."),
+            expected < 0 ? QStringLiteral("ЯГР макс., В") : QStringLiteral("M16 макс."),
             automatic && automaticMeasurementShown);
         waitingForPoint = true;
         if (!simulation && expected >= 0 && (checks[check].pnaStimulus || checks[check].commandStimulus)) {
@@ -3696,6 +3696,7 @@ struct BrpTuWindow::Impl {
                     endSession(stopRequest->message, stopRequest->verdict, stopRequest->stageAlreadyRecorded);
                     return;
                 }
+                showCapturedPointTrace();
                 if (result.codes.linkOutage && result.cleanupConfirmed && result.error.isEmpty()) {
                     finishPoint(pointName() + QStringLiteral(" Обрыв связи: 0x2AA в течение 50 циклов M16."), RunVerdict::Fail);
                     return;
@@ -3823,6 +3824,7 @@ struct BrpTuWindow::Impl {
                 endSession(stopRequest->message, stopRequest->verdict, stopRequest->stageAlreadyRecorded);
                 return;
             }
+            if (currentStage >= 3) showCapturedPointTrace();
             if (result.codes.linkOutage && result.cleanupConfirmed && result.error.isEmpty()) {
                 finishPoint(pointName() + QStringLiteral(" Обрыв связи: 0x2AA в течение 50 циклов M16."), RunVerdict::Fail);
                 return;
@@ -4040,13 +4042,7 @@ struct BrpTuWindow::Impl {
                 startAutomaticVoltagePoint(check, channel, target, true, result.v7Resource);
                 return;
             }
-            QVector<double> minimum, maximum;
-            {
-                std::lock_guard<std::mutex> lock(dataMutex);
-                minimum = minimumTrace;
-                maximum = maximumTrace;
-            }
-            if (!minimum.isEmpty()) page->setSeries(minimum, maximum);
+            showCapturedPointTrace();
             showAutomaticMeasurement(result);
             if (result.settleMilliseconds)
                 appendLog(QStringLiteral("Уровень установился по В7 за %1 мс.").arg(*result.settleMilliseconds));
@@ -4147,6 +4143,17 @@ struct BrpTuWindow::Impl {
             detail += QStringLiteral(" M16: код %1–%2, %3 отсч.")
                 .arg(sample.codes.minimum).arg(sample.codes.maximum).arg(sample.codes.count);
         return detail;
+    }
+
+    void showCapturedPointTrace()
+    {
+        QVector<double> minimum, maximum;
+        {
+            std::lock_guard<std::mutex> lock(dataMutex);
+            minimum = minimumTrace;
+            maximum = maximumTrace;
+        }
+        if (!minimum.isEmpty()) page->setSeries(minimum, maximum);
     }
 
     void showAutomaticMeasurement(const DrivenAnalogResult& sample)
@@ -5410,9 +5417,9 @@ struct BrpTuWindow::Impl {
         }
         codes.merge(groupCodes);
         // Один элемент на группу: кривые показывают крайние отсчёты адреса.
-        if (check.scale && groupCodes.count) {
-            minimumTrace.append(check.scale->volts(groupCodes.minimum));
-            maximumTrace.append(check.scale->volts(groupCodes.maximum));
+        if (groupCodes.count && (check.scale || check.bits == 1)) {
+            minimumTrace.append(check.scale ? check.scale->volts(groupCodes.minimum) : groupCodes.minimum);
+            maximumTrace.append(check.scale ? check.scale->volts(groupCodes.maximum) : groupCodes.maximum);
         }
     }
 
