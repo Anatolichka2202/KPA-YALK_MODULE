@@ -235,13 +235,13 @@ bool Mb2620Controller::open(int deviceIndex, QString* error)
             if (error) *error = QStringLiteral(
                 "Автообновления RTL2 недоступны, а переход на прямой обмен не удался: error %1.")
                                     .arg(result);
-            close();
+            releaseOpenedDevice();
             return false;
         }
         impl_->cacheInterrupted = true;
     } else {
         if (error) *error = QStringLiteral("cash_AutoUpdateOn(): RTL2 error %1.").arg(result);
-        close();
+        releaseOpenedDevice();
         return false;
     }
 
