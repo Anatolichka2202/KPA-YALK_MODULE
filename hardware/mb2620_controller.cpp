@@ -219,28 +219,6 @@ bool Mb2620Controller::open(int deviceIndex, QString* error)
         return false;
     }
 
-    cash_Tune(cash_UpdateModeSync);
-    result = cash_AutoUpdateOn(impl_->device);
-    if (result == msp_NOERROR) {
-        impl_->autoUpdateEnabled = true;
-    } else if (result == msp_ERROR_UNSUPPORTED_FUNCTION) {
-        // Firmware v1 has no automatic USB cache updates. The documented
-        // cache-interruption mode makes subsequent RTL2 reads direct/synchronous.
-        result = cash_CashInterruption(impl_->device);
-        if (result != msp_NOERROR) {
-            if (error) *error = QStringLiteral(
-                "Автообновления RTL2 недоступны, а переход на прямой обмен не удался: error %1.")
-                                    .arg(result);
-            releaseOpenedDevice();
-            return false;
-        }
-        impl_->cacheInterrupted = true;
-    } else {
-        if (error) *error = QStringLiteral("cash_AutoUpdateOn(): RTL2 error %1.").arg(result);
-        releaseOpenedDevice();
-        return false;
-    }
-
     if (error) error->clear();
     return true;
 #endif
@@ -347,6 +325,30 @@ bool Mb2620Controller::sendOnce(const Mb2620MessageRequest& request,
         cleanupFrame();
         if (error) *error = QStringLiteral("cash_WriteLatch перед запуском: RTL2 error %1.").arg(result);
         return false;
+    }
+
+    // Follow the RTL2 USB example: configure and load the frame first,
+    // then start synchronized cache updates immediately before BC execution.
+    if (!impl_->autoUpdateEnabled && !impl_->cacheInterrupted) {
+        cash_Tune(cash_UpdateModeSync);
+        result = cash_AutoUpdateOn(impl_->device);
+        if (result == msp_NOERROR) {
+            impl_->autoUpdateEnabled = true;
+        } else if (result == msp_ERROR_UNSUPPORTED_FUNCTION) {
+            result = cash_CashInterruption(impl_->device);
+            if (result != msp_NOERROR) {
+                cleanupFrame();
+                if (error) *error = QStringLiteral(
+                    "Автообновления RTL2 недоступны, а переход на прямой обмен не удался: error %1.")
+                                        .arg(result);
+                return false;
+            }
+            impl_->cacheInterrupted = true;
+        } else {
+            cleanupFrame();
+            if (error) *error = QStringLiteral("cash_AutoUpdateOn(): RTL2 error %1.").arg(result);
+            return false;
+        }
     }
 
     result = msp_Start(impl_->device);
