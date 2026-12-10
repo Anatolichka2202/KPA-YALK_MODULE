@@ -167,6 +167,10 @@ bool Mb2620Controller::open(int deviceIndex, QString* error)
             cash_CashWorkResumption(impl_->device);
             impl_->cacheInterrupted = false;
         }
+        if (impl_->device) {
+            msp_Reset(impl_->device);
+            if (impl_->cacheActivated) cash_WriteLatch(impl_->device);
+        }
         if (impl_->cacheActivated) {
             cash_ReleaseDeviceCash(impl_->device);
             impl_->cacheActivated = false;
@@ -209,7 +213,7 @@ bool Mb2620Controller::open(int deviceIndex, QString* error)
     result = msp_Configure(impl_->device, msp_MODE_BC + msp_MODE_ENHANCED, bcFlags, nullptr);
     if (result != msp_NOERROR) {
         if (error) *error = QStringLiteral("msp_Configure(BC): RTL2 error %1.").arg(result);
-        close();
+        releaseOpenedDevice();
         return false;
     }
     result = cash_WriteLatch(impl_->device);
