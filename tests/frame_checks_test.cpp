@@ -2,6 +2,7 @@
 #include "miltech/orbita_sample_bridge.h"
 #include "miltech/orbita_sample_simulator.h"
 #include "orbita_stand/sample_source.h"
+#include <yaml-cpp/yaml.h>
 
 #include <atomic>
 #include <algorithm>
@@ -312,6 +313,17 @@ int main(int argc, char** argv)
                 "counter telemetry guard must distinguish passive monitor and YASM");
 
         unsigned next = 1023;
+        require(readCounterProfile(YAML::Load("rs485: {port: COM15}")).legacy
+            && readCounterProfile(YAML::Load("rs485: {counter_source: baremetal}")).source == CounterSource::Baremetal
+            && readCounterProfile(YAML::Load("rs485: {counter_source: manual, port: COM15}")).source == CounterSource::Manual,
+            "RS-485 source profile modes or legacy fallback are incorrect");
+        for (const auto* invalid : {"nope", "true", "[]", "null"}) {
+            bool rejected = false;
+            try {
+                readCounterProfile(YAML::Load(std::string("rs485: {counter_source: ") + invalid + "}"));
+            } catch (const std::runtime_error&) { rejected = true; }
+            require(rejected, "Invalid counter_source fell back silently");
+        }
         const auto bytes = counterBytes(next, 2);
         require(bytes == std::vector<uint8_t>{0x5F, 0x9F, 0x40, 0x80} && next == 1,
                 "wrong COM layout at wrap");
@@ -355,6 +367,28 @@ int main(int argc, char** argv)
         require(counter.passed() && counter.trace().size() == 2049
                 && counter.recent().size() == 512 && counter.decodedValues() > 2049,
                 "confirmed TU result must stay valid while live counter continues");
+        CounterCheck passive(true, true);
+        passive.consume(groupWordsAt(1), 1, 1);
+        require(!passive.passed() && passive.contiguous() == 0, "passive counter must wait for an initial zero");
+        for (int group = 2; group <= 6; ++group)
+            passive.consume(groupWordsAt(group - 2), group, 1);
+        require(passive.passed(), "passive counter did not confirm two periods");
+        passive.consume(groupWordsAt(5), 8, 1);
+        require(!passive.passed() && passive.skippedGroups() == 1
+            && passive.latestValue() == 1023 && passive.recent().size() == 512,
+            "live confirmation survived an acquisition gap or lost the last value");
+        passive.gap();
+        require(!passive.passed() && passive.contiguous() == 0, "stale session preserved confirmation");
+
+        // Без запущенного потребителя блоки гарантированно остаются в очереди.
+        // Проверяем границу на реальной очереди декодера без USB и гонки с отрисовкой.
+        orbita::Orbita queuedDecoder;
+        for (int block = 0; block < 16; ++block) queuedDecoder.pushSamples(std::vector<int16_t>(1024u * 1024u));
+        bool rejectedQueueOverflow = false;
+        try {
+            queuedDecoder.pushSamples(std::vector<int16_t>{0});
+        } catch (const std::exception&) { rejectedQueueOverflow = true; }
+        require(rejectedQueueOverflow, "decoder queue accepted more than its configured bound");
 
         CounterCheck interrupted;
         interrupted.consume(groupWordsAt(0), 1, 1);

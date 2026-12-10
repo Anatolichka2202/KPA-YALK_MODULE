@@ -50,6 +50,7 @@ private:
     orbita::stand::ISampleSource& source_;
     orbita::Orbita& decoder_;
     std::atomic_bool running_{false};
+    std::atomic_bool deliveryFailed_{false};
 
     mutable std::mutex errorMutex_;
     std::string lastError_;

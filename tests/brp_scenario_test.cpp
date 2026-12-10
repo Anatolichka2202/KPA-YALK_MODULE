@@ -1495,7 +1495,43 @@ void testScenarioAndReport()
         && !name->isVisible() && !buildReport->isVisible(), "interface failure lost its TXT or prompted for a report");
 }
 
-#else
+#endif
+void testBaremetalCounter()
+{
+    const QTemporaryDir reports;
+    require(reports.isValid(), "baremetal report fixture was not created");
+    const auto previous = qgetenv("TU_REPORT_DIR");
+    qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
+    {
+        BrpTuWindow window(BrpTuWindow::SimulatedCounterSource::Baremetal);
+        window.show();
+        window.findChild<QLineEdit*>("tuManualSerial")->setText(QStringLiteral("RX-ONLY"));
+        action(window, "tuStandAction")->click();
+        action(window, "tuStartAction")->click();
+        auto* point = action(window, "brpPointAction");
+        require(waitUntil([&] { return point->isVisible(); }), "passive counter did not finish the sequence gate");
+        auto* overview = window.findChild<QLabel*>("brpCommonOverview");
+        require(overview && overview->text().contains(QStringLiteral("RS-485 RX · M16P2"))
+            && overview->text().contains(QStringLiteral("500 000 бод: не измерено")),
+            "passive counter or independent baud verdict is absent from HMI");
+        window.close();
+        const QDir output(reports.path());
+        const auto files = output.entryList({QStringLiteral("TU_*.json")}, QDir::Files);
+        require(files.size() == 1, "passive counter did not save a single JSON");
+        const auto protocol = readText(output.filePath(files.first()));
+        require(protocol.contains(QStringLiteral("rs485_counter_source"))
+            && protocol.contains(QStringLiteral("baremetal"))
+            && protocol.contains(QStringLiteral("speed_status"))
+            && protocol.contains(QStringLiteral("not_measured"))
+            && protocol.contains(QStringLiteral("два периода подтверждены"))
+            && !protocol.contains(QStringLiteral("передаются два периода")),
+            "passive counter report lost sequence, invented a baud result or logged a burst");
+    }
+    if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
+    else qputenv("TU_REPORT_DIR", previous);
+}
+
+#if !BRP_ENABLE_MANUAL_TESTS
 void testOperatorBuild()
 {
     const QTemporaryDir reports;
@@ -1973,6 +2009,7 @@ int main(int argc, char** argv)
         testAkipProtectionAndVoltageWithoutWorkingCurrentSetpoint();
 #endif
         testIsdPreparation();
+        testBaremetalCounter();
 #if BRP_ENABLE_MANUAL_TESTS
         testManualIsdConfiguration();
         testWindow();

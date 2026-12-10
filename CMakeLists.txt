@@ -165,7 +165,7 @@ if(BUILD_TESTING)
     set_tests_properties(yafk.data PROPERTIES TIMEOUT 5)
 
     qt_add_executable(brp_frame_checks_test tests/frame_checks_test.cpp)
-    target_link_libraries(brp_frame_checks_test PRIVATE brp_frames)
+    target_link_libraries(brp_frame_checks_test PRIVATE brp_frames yaml-cpp)
     add_test(NAME brp.frame_checks COMMAND brp_frame_checks_test
         "${CMAKE_CURRENT_SOURCE_DIR}/data/frame_checks.yaml")
     set_tests_properties(brp.frame_checks PROPERTIES TIMEOUT 15)

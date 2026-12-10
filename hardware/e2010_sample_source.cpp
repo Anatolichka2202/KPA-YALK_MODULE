@@ -340,6 +340,7 @@ bool E2010SampleSource::start()
         }
     }
     completedWords_ = 0;
+    diagnostics_.reset();
     if (!module_->START_ADC()) {
         notifyError("E2010: START_ADC failed");
         stopAndDrainIo();
@@ -389,6 +390,10 @@ void E2010SampleSource::readerLoop()
     auto lastSubmission = Clock::now();
     std::chrono::microseconds longestSubmissionGap{};
     bool overrunReported = false;
+    SampleSourceDiagnostics stats;
+    const auto usSince = [](auto start) {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
+    };
 
     try {
         while (!stopRequested_.load()) {
@@ -443,12 +448,19 @@ void E2010SampleSource::readerLoop()
             // повторную постановку ReadData. Опционально, для A/B на стенде.
             if (fifoPollMs_ > 0 && Clock::now() >= nextStateCheck) {
                 DATA_STATE_E2010 state{};
-                if (!module_->GET_DATA_STATE(&state)) {
+                const auto pollStarted = Clock::now();
+                const auto polled = module_->GET_DATA_STATE(&state);
+                stats.maxFifoPollUs = (std::max)(stats.maxFifoPollUs, usSince(pollStarted));
+                if (!polled) {
                     notifyError("E2010: GET_DATA_STATE failed");
                     break;
                 }
+                ++stats.fifoPolls;
+                stats.fifoMaxBytes = (std::max)(stats.fifoMaxBytes, static_cast<std::uint64_t>(state.MaxOfBufferFilling));
+                stats.fifoCapacityBytes = state.BufferSize;
                 const bool overrun = state.BufferOverrun & (1u << BUFFER_OVERRUN_E2010);
                 if (overrun && !overrunReported) {
+                    ++stats.overruns;
                     std::ostringstream detail;
                     detail << "E2010: ADC buffer overrun; completed_words=" << completedWords_.load()
                            << "; max_read_gap_us=" << longestSubmissionGap.count()
@@ -460,7 +472,11 @@ void E2010SampleSource::readerLoop()
                 overrunReported = overrun;
                 nextStateCheck = Clock::now() + std::chrono::milliseconds(fifoPollMs_);
             }
-            if (samplesCallback_) samplesCallback_(std::move(samples));
+            if (samplesCallback_) {
+                const auto callbackStarted = Clock::now();
+                samplesCallback_(std::move(samples));
+                stats.maxCallbackUs = (std::max)(stats.maxCallbackUs, usSince(callbackStarted));
+            }
         }
     } catch (const std::exception& error) {
         notifyError(std::string("E2010: reader exception: ") + error.what());
@@ -468,6 +484,8 @@ void E2010SampleSource::readerLoop()
         notifyError("E2010: reader exception");
     }
 
+    stats.maxReadGapUs = longestSubmissionGap.count();
+    diagnostics_ = stats;
     stopAndDrainIo();
     running_ = false;
 }

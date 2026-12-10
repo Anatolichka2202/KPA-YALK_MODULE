@@ -93,6 +93,7 @@ constexpr int counterTimeoutMs = 5000;
 struct CaptureStopResult {
     QString powerError;
     QString adcError;
+    std::optional<SampleSourceDiagnostics> adcDiagnostics;
 };
 constexpr int captureTimeoutMs = 3000;
 
@@ -525,6 +526,19 @@ QString canonicalComPort(QString port)
     port = port.trimmed();
     if (port.startsWith(QStringLiteral(R"(\\.\)"))) port.remove(0, 4);
     return port;
+}
+
+QString counterPortError(const QString& port)
+{
+    if (port.isEmpty()) return QStringLiteral("Выберите COM-порт RS-485.");
+    static const QRegularExpression syntax(QStringLiteral("^COM[1-9][0-9]*$"), QRegularExpression::CaseInsensitiveOption);
+    if (!syntax.match(port).hasMatch()) return QStringLiteral("Некорректный COM-порт RS-485: %1.").arg(port);
+    const auto available = QSerialPortInfo::availablePorts();
+    if (std::none_of(available.begin(), available.end(), [&port](const auto& entry) {
+            return canonicalComPort(entry.portName()).compare(port, Qt::CaseInsensitive) == 0;
+        }))
+        return QStringLiteral("COM-порт RS-485 %1 не обнаружен.").arg(port);
+    return {};
 }
 
 tu::hardware::AkipConfig akipDevice(const YAML::Node& node)
@@ -1643,9 +1657,9 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
 } // namespace
 
 struct BrpTuWindow::Impl {
-    Impl(BrpTuWindow& window, bool simulation, SimulatedVoltageSource voltageSource = {})
+    Impl(BrpTuWindow& window, bool simulation, SimulatedVoltageSource voltageSource = {}, bool simulateBaremetal = false)
         : window(window), simulation(simulation), root(QCoreApplication::applicationDirPath()),
-          simulatedVoltageSource(std::move(voltageSource))
+          simulatedVoltageSource(std::move(voltageSource)), simulateBaremetal(simulateBaremetal)
     {
         window.setWindowTitle(QStringLiteral("БРП · проверка ТУ"));
         auto* rootLayout = new QVBoxLayout(&window);
@@ -1691,16 +1705,19 @@ struct BrpTuWindow::Impl {
         });
 
         QString defaultPort;
+        bool showCounterPort = !simulation;
         if (!simulation) {
             try {
                 const auto profile = loadStand(root);
+                showCounterPort = readCounterProfile(profile).source == CounterSource::Manual;
                 if (const auto rs485 = profile["rs485"])
                     defaultPort = QString::fromStdString(rs485["port"].as<std::string>(""));
             } catch (const std::exception&) {
                 // Ошибка профиля отображается при обнаружении оборудования.
             }
         }
-        flow->setRs485Selection(!simulation, defaultPort);
+        flow->setRs485Selection(showCounterPort, defaultPort);
+        if (!showCounterPort && !simulation) flow->setRs485Port(defaultPort);
 #if BRP_ENABLE_MANUAL_TESTS
         auto* manual = page->manualPage();
         manual->setObjectName(QStringLiteral("brpManualPage"));
@@ -2885,15 +2902,18 @@ struct BrpTuWindow::Impl {
         flow->beginStandCheck(serialNumber, {connection, isd, meter, supply, stimulus, adc, config});
         QString error;
         const int mode = formalInterfaceMode();
-        if (!simulation && mode == 0 && page->flow()->rs485Port().isEmpty())
-            error = QStringLiteral("Выберите COM-порт RS-485 на стартовом экране.");
-        else if (!simulation && mode == 0) {
+        CounterProfile counterProfile;
+        if (!simulation && mode == 0) {
+            try {
+                counterProfile = readCounterProfile(loadStand(root));
+            } catch (const std::exception& exception) {
+                flow->setEquipmentStatus(config, false, QString::fromUtf8(exception.what()));
+                return;
+            }
+        }
+        if (!simulation && mode == 0 && counterProfile.source == CounterSource::Manual) {
             const auto selected = canonicalComPort(page->flow()->rs485Port());
-            const auto available = QSerialPortInfo::availablePorts();
-            if (std::none_of(available.begin(), available.end(), [&selected](const QSerialPortInfo& entry) {
-                    return canonicalComPort(entry.portName()).compare(selected, Qt::CaseInsensitive) == 0;
-                }))
-                error = QStringLiteral("COM-порт RS-485 %1 не обнаружен. Выберите подключённый порт.").arg(selected);
+            error = counterPortError(selected);
         }
         if (error.isEmpty() && mode == 1 && yasmCodes->text().trimmed().isEmpty())
             error = QStringLiteral("Укажите ожидаемые коды ЯСМ.");
@@ -4962,11 +4982,15 @@ struct BrpTuWindow::Impl {
             const bool yasmMode = streamMode == 1;
             const bool m8Mode = streamMode == 2;
             const bool monitor = streamMode >= 2;
-            // Passive monitoring must never transmit on RS-485.
-            const bool monitorCounter = false;
-            const bool sendCounter = !simulation && streamMode == 0;
             if (stoppingStream) throw std::runtime_error("Орбита завершает предыдущий сеанс. Повторный запуск пока заблокирован.");
             if (probing) throw std::runtime_error("Дождитесь проверки приборов.");
+            const auto config = !simulation
+                ? (interfaceForScenario && discoveredStand.IsMap() ? discoveredStand : loadStand(root)) : YAML::Node{};
+            const auto counterProfile = !simulation && !yasmMode && !m8Mode ? readCounterProfile(config) : CounterProfile{};
+            passiveCounter = counterProfile.source == CounterSource::Baremetal
+                || (simulateBaremetal && streamMode == 0);
+            const bool monitorCounter = passiveCounter && streamMode == 3;
+            const bool sendCounter = !simulation && streamMode == 0 && !passiveCounter;
 #if BRP_ENABLE_MANUAL_TESTS
             auto sessionProfile = miltech::yafk::Profile::Unverified;
 #endif
@@ -4983,8 +5007,14 @@ struct BrpTuWindow::Impl {
                 yasm.emplace(std::move(expected));
             }
             const auto counterPort = sendCounter ? selectedPort() : QString{};
-            if (sendCounter && counterPort.isEmpty())
-                throw std::runtime_error("Выберите COM-порт RS-485");
+            if (sendCounter) {
+                const auto error = counterPortError(canonicalComPort(counterPort));
+                if (!error.isEmpty()) throw std::runtime_error(error.toStdString());
+            }
+            if (counterProfile.legacy) appendLog(QStringLiteral("В профиле нет rs485.counter_source. Используется manual."));
+            if (passiveCounter) appendLog(QStringLiteral("RS-485 baremetal · M16P2 · только приём, COM TX не открывается."));
+            if (interfaceForScenario && !yasmMode)
+                run.configuration["rs485_counter_source"] = passiveCounter ? "baremetal" : "manual";
             if (simulation) {
                 if (m8Mode) {
                     source = miltech::integration::createOrbitaM8SampleSimulator([](std::size_t word) {
@@ -4995,7 +5025,6 @@ struct BrpTuWindow::Impl {
                 }
                 if (!source->open()) throw std::runtime_error("Имитатор Орбита не открылся");
             } else {
-                const auto config = loadStand(root);
 #if BRP_ENABLE_MANUAL_TESTS
                 if (!m8Mode)
                     sessionProfile = diagnosticYafkProfile(interfaceForScenario && discoveredStand.IsMap()
@@ -5007,7 +5036,7 @@ struct BrpTuWindow::Impl {
                 auto adcConfig = config["e2010"].as<std::map<std::string, std::string>>();
                 // Диагностика FIFO включена только в сеансах с активным счётчиком,
                 // если профиль явно не задаёт иной интервал (0 отключает опрос).
-                if (sendCounter && adcConfig.find("fifo_poll_ms") == adcConfig.end())
+                if ((sendCounter || passiveCounter) && adcConfig.find("fifo_poll_ms") == adcConfig.end())
                     adcConfig["fifo_poll_ms"] = "500";
                 if (currentStage < 0 && adcChannel && adcChannel->currentIndex() >= 0)
                     adcConfig["channel"] = std::to_string(adcChannel->currentData().toInt());
@@ -5022,7 +5051,8 @@ struct BrpTuWindow::Impl {
             appendLog(QStringLiteral("DEV: профиль наблюдения ЯФК %1; исходные слова без изменений.")
                 .arg(QString::fromLatin1(miltech::yafk::profileId(sessionProfile))));
 #endif
-            counter = {};
+            counter = CounterCheck(passiveCounter, passiveCounter);
+            counterExpired = false;
             commonOverviewActive = interfaceForScenario;
             commonLatest.assign(tuAddressChannels.size(), {});
             commonCounterTrace.clear();
@@ -5167,6 +5197,7 @@ struct BrpTuWindow::Impl {
                     observeCounter = false;
                     stopCounterTransmission();
                 }
+                if (passiveCounter) acquisitionFault = detail;
                 if (interfaceForScenario || coverageActive || (yasm && !gatePassed)) acquisitionFault = detail;
             });
             if (!bridge->start()) throw std::runtime_error(bridge->lastError());
@@ -5208,6 +5239,20 @@ struct BrpTuWindow::Impl {
         return pendingCounterPort.isEmpty() && (!counterTxWorker || counterTxWorker->isFinished());
     }
 
+    // Вызывается со взятым dataMutex.
+    QString passiveCounterStatus(std::chrono::steady_clock::time_point now) const
+    {
+        const auto value = counter.latestValue();
+        const bool fresh = value && now - monitorCounterUpdatedAt < std::chrono::seconds(1);
+        return QStringLiteral("RS-485 RX · M16P2: %1 · %2 · принято %3 · непрерывно %4/2049 · разрывов %5 · пропусков групп %6")
+            .arg(value ? QString::number(*value) : QStringLiteral("—"))
+            .arg(!value ? QStringLiteral("нет данных") : !fresh ? QStringLiteral("данные устарели")
+                 : counter.passed() ? QStringLiteral("два периода подтверждены")
+                 : counter.breaks() ? QStringLiteral("после разрыва") : QStringLiteral("свежие данные"))
+            .arg(counter.decodedValues()).arg(fresh ? counter.contiguous() : 0)
+            .arg(counter.breaks()).arg(counter.skippedGroups());
+    }
+
     void consume(const std::vector<uint16_t>& receivedWords, int group, int cycle, std::optional<uint64_t> origin)
     {
         std::lock_guard<std::mutex> lock(dataMutex);
@@ -5221,10 +5266,17 @@ struct BrpTuWindow::Impl {
         if (counterBurstFence && origin && *origin >= *counterBurstFence)
             counterFenceReady = true;
         if (observeCounter && (!counterBurstFence || !counterFenceReady)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (passiveCounter && !counterExpired && counter.latestValue()
+                && now - monitorCounterUpdatedAt >= std::chrono::seconds(1)) {
+                counter.gap();
+                counterExpired = true;
+            }
             const auto count = counter.decodedValues();
             counter.consume(words, group, cycle);
             if (count != counter.decodedValues()) {
-                monitorCounterUpdatedAt = std::chrono::steady_clock::now();
+                monitorCounterUpdatedAt = now;
+                counterExpired = false;
                 if (commonOverviewActive) {
                     const auto recent = counter.recent();
                     const auto added = std::min<std::size_t>(recent.size(), counter.decodedValues() - count);
@@ -5232,7 +5284,7 @@ struct BrpTuWindow::Impl {
                     while (commonCounterTrace.size() > 2049) commonCounterTrace.pop_front();
                 }
             }
-            if (counter.passed()) {
+            if (counter.passed() && !passiveCounter) {
                 observeCounter = false;
                 // RX verdict is independent of the finite TX producer.
             }
@@ -5446,6 +5498,7 @@ struct BrpTuWindow::Impl {
         int mode = 0, cycle = 0, group = 0;
         unsigned groups = 0, gaps = 0;
         std::size_t coverageCount = 0, present = 0;
+        QString counterStatus;
         M16PresenceWindow windowSnapshot;
         const auto now = std::chrono::steady_clock::now();
         {
@@ -5464,6 +5517,7 @@ struct BrpTuWindow::Impl {
                 }
             }
             mode = streamMode;
+            if (passiveCounter) counterStatus = passiveCounterStatus(now);
             gate = gatePassed;
             cycle = commonCycle;
             group = commonGroup;
@@ -5492,9 +5546,9 @@ struct BrpTuWindow::Impl {
         summary = QStringLiteral("<b>M16: %1</b> · цикл %2/4 · группа %3/32 · принято %4 · разрывов %5 · интерфейс: %6")
             .arg(fresh ? QStringLiteral("свежие группы") : QStringLiteral("нет свежих данных"))
             .arg(cycle).arg(group).arg(groups).arg(gaps)
-            .arg(mode == 1
+            .arg(!counterStatus.isEmpty() ? counterStatus + QStringLiteral(" · 500 000 бод: не измерено") : mode == 1
                 ? (gate ? QStringLiteral("ЯСМ: последовательность подтверждена") : QStringLiteral("ЯСМ: ожидание"))
-                : gate ? QStringLiteral("RS-485: два периода подтверждены, передача завершена")
+                : gate ? QStringLiteral("RS-485: два периода подтверждены, передача завершена · 500 000 бод: не измерено")
                     : QStringLiteral("RS-485: ожидание двух периодов"));
         if (stage == 2) {
             summary += QStringLiteral("<br>Наличие адресов: %1/%2 · групп %3 · пропусков %4 · разрывов %5")
@@ -5718,23 +5772,14 @@ struct BrpTuWindow::Impl {
                 }
             }
             QString counterStatus;
-            bool counterConfirmed = false;
             if (monitorCounterActive) {
                 std::lock_guard<std::mutex> lock(dataMutex);
                 const auto latest = counter.latestValue();
-                counterConfirmed = counter.passed();
                 if (plotEnabled->isChecked())
                     bars.append({QStringLiteral("Счётчик RS-485"), double(latest.value_or(0)), latest.has_value(),
                         !latest || now - monitorCounterUpdatedAt >= std::chrono::seconds(2), {}, {}});
-                counterStatus = QStringLiteral("\nСчётчик RS-485 · %1: %2 / 1023 · кодов %3,"
-                    " слов с меткой %4 · непрерывно %5/2049 · %6")
-                    .arg(rs485Address, latest ? QString::number(*latest) : QStringLiteral("—"))
-                    .arg(counter.decodedValues()).arg(counter.markedWords()).arg(counter.contiguous())
-                    .arg(counterConfirmed
-                        ? (counterTransmissionStopped()
-                            ? QStringLiteral("два периода 0–1023 ПОДТВЕРЖДЕНЫ · передача завершена")
-                            : QStringLiteral("два периода 0–1023 ПОДТВЕРЖДЕНЫ · завершение передачи"))
-                        : QStringLiteral("пока не подтверждено"));
+                counterStatus = QLatin1Char('\n') + passiveCounterStatus(now)
+                    + QStringLiteral(" · 500 000 бод: не измерено");
             }
             // TX lifetime is controlled by the counter consumer and dedicated test.
             if (plotEnabled->isChecked()) {
@@ -5806,9 +5851,11 @@ struct BrpTuWindow::Impl {
             unsigned consecutive = 0, groups = 0, marked = 0, pairs = 0, breaks = 0;
             bool passed = false;
             std::optional<unsigned> latest;
+            QString passiveStatus;
             {
                 std::lock_guard<std::mutex> lock(dataMutex);
                 recent = counter.recent();
+                if (passiveCounter) passiveStatus = passiveCounterStatus(std::chrono::steady_clock::now());
                 consecutive = counter.contiguous();
                 groups = counter.groupsReceived();
                 marked = counter.markedWords();
@@ -5818,6 +5865,10 @@ struct BrpTuWindow::Impl {
                 passed = counter.passed();
             }
             if (graph) graph->setSeries(QVector<double>(recent.begin(), recent.end()));
+            if (!passiveStatus.isEmpty()) {
+                status->setText(passiveStatus + QStringLiteral("\n500 000 бод: не измерено"));
+                return;
+            }
             status->setText(QStringLiteral("Счётчик RS-485 · %1 · код %2 / 1023"
                 "\nM16: групп %3 · слов с меткой %4 · принято кодов %5 · разрывов %6"
                 "\nНепрерывно %7 / 2049 · %8")
@@ -5911,7 +5962,8 @@ struct BrpTuWindow::Impl {
                 if (!acquisitionFault.isEmpty()) return;
                 // Не переходим к следующему этапу, пока worker не освободил COM.
                 if (!yasmMode && counter.passed() && !counterTransmissionStopped()) return;
-                gatePassed = yasmMode ? yasm->passed() : counter.passed();
+                gatePassed = yasmMode ? yasm->passed() : counter.passed()
+                    && (!passiveCounter || std::chrono::steady_clock::now() - monitorCounterUpdatedAt < std::chrono::seconds(1));
                 if (gatePassed) counterGateActive = false;
                 trace = yasmMode ? yasm->trace() : counter.trace();
             }
@@ -5919,14 +5971,29 @@ struct BrpTuWindow::Impl {
             if (currentStage == 0) page->setSeries(series);
             if (!yasmMode && graph) graph->setSeries(series);
             if (gatePassed) {
-                if (!yasmMode) stopCounterTransmission();
+                if (!yasmMode && !passiveCounter) stopCounterTransmission();
                 const auto result = yasmMode
                     ? QStringLiteral("ЯСМ: ожидаемая последовательность получена в кадре.")
+                    : passiveCounter ? QStringLiteral("RS-485 RX · M16P2: два периода подтверждены. Фактическая скорость 500 000 бод не проверена.")
                     : QStringLiteral("RS-485: получены два непрерывных периода счётчика. Передача счётчика прекращена, приём M16 продолжается.");
                 const auto message = simulation ? QStringLiteral("Имитатор. ") + result : result;
                 if (status) status->setText(message);
                 appendLog(message);
-                if (currentStage == 0) completeStage(RunVerdict::Ok, message);
+                if (currentStage == 0 && !yasmMode && (!simulation || passiveCounter)) {
+                    tu::MeasurementResult sequence;
+                    sequence.title = "Счётчик M16P2, полные периоды";
+                    sequence.measured = 2;
+                    sequence.verdict = RunVerdict::Ok;
+                    tu::MeasurementResult speed;
+                    speed.title = "Скорость RS-485";
+                    speed.reference = counterBaud;
+                    speed.unit = "бод";
+                    speed.verdict = RunVerdict::Incomplete;
+                    speed.message = "Номинал 500 000 бод. Фактическая скорость не измерена.";
+                    speed.attributes = {{"speed_status", "not_measured"}, {"nominal_baud", std::to_string(counterBaud)}};
+                    if (recordStage(RunVerdict::Incomplete, message, {std::move(sequence), std::move(speed)})) advanceStage();
+                    else endSession(QStringLiteral("Не удалось сохранить результат RS-485."), RunVerdict::Error);
+                } else if (currentStage == 0) completeStage(RunVerdict::Ok, message);
                 updateCaptureControls();
             } else if (gateClock.elapsed() >= counterTimeoutMs) {
                 endSession(yasmMode ? QStringLiteral("Последовательность ЯСМ за 5 с не найдена.")
@@ -6605,6 +6672,16 @@ struct BrpTuWindow::Impl {
                     const auto result = watcher->result();
                     const auto& powerError = result.powerError;
                     adcStopError = result.adcError;
+                    if (const auto& stats = result.adcDiagnostics) {
+                        const auto detail = QStringLiteral("Е20-10: максимальные интервалы, мкс · ReadData %1 · callback %2 · запрос FIFO %3. "
+                            "Опросов FIFO %4 · максимум %5/%6 байт · переполнений %7.")
+                            .arg(stats->maxReadGapUs).arg(stats->maxCallbackUs).arg(stats->maxFifoPollUs)
+                            .arg(stats->fifoPolls).arg(stats->fifoMaxBytes).arg(stats->fifoCapacityBytes).arg(stats->overruns);
+                        appendLog(detail);
+                        if (!run.runId.empty() && finalizeAfterStop)
+                            run.events.push_back({std::chrono::system_clock::now(), "rs485", "ADC_DIAGNOSTICS",
+                                detail.toStdString(), RunVerdict::NotRun});
+                    }
                     if (recordOff) {
                         const bool offFailed = !powerError.isEmpty();
                         unconfirmedPowerDevice = offFailed ? device : std::nullopt;
@@ -6662,10 +6739,11 @@ struct BrpTuWindow::Impl {
                     if (oldBridge) oldBridge->stopDiscardPending();
                     const auto* stopError = oldSource ? oldSource->stopError() : nullptr;
                     const auto adcError = stopError ? QString::fromUtf8(stopError) : QString{};
+                    const auto diagnostics = oldSource ? oldSource->stopDiagnostics() : std::nullopt;
                     oldBridge.reset();
                     oldDecoder.reset();
                     oldSource.reset();
-                    return CaptureStopResult{powerError, adcError};
+                    return CaptureStopResult{powerError, adcError, diagnostics};
                 }));
         }
         pointActive = false;
@@ -6745,6 +6823,7 @@ struct BrpTuWindow::Impl {
     const bool simulation;
     const QDir root;
     const SimulatedVoltageSource simulatedVoltageSource;
+    const bool simulateBaremetal;
     std::optional<SimulatedVoltagePoint> simulatedVoltagePoint;
     TestPage* page = nullptr;
     tu::ScenarioRunResult run;
@@ -6913,6 +6992,7 @@ struct BrpTuWindow::Impl {
     std::optional<YasmCheck> yasm;
     bool observeCounter = false;
     bool monitorCounterActive = false;
+    bool passiveCounter = false, counterExpired = false;
     QPushButton* noiseButton = nullptr;
     bool interfaceForScenario = false;
     int streamMode = 0;
@@ -6941,6 +7021,11 @@ BrpTuWindow::BrpTuWindow(bool simulation, QWidget* parent)
 
 BrpTuWindow::BrpTuWindow(SimulatedVoltageSource voltageSource, QWidget* parent)
     : QWidget(parent), impl_(std::make_unique<Impl>(*this, true, std::move(voltageSource)))
+{}
+
+BrpTuWindow::BrpTuWindow(SimulatedCounterSource counterSource, QWidget* parent)
+    : QWidget(parent), impl_(std::make_unique<Impl>(*this, true, SimulatedVoltageSource{},
+          counterSource == SimulatedCounterSource::Baremetal))
 {}
 
 BrpTuWindow::~BrpTuWindow() = default;

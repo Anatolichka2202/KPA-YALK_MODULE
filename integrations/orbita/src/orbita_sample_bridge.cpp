@@ -31,12 +31,16 @@ bool OrbitaSampleBridge::start()
         warning_.clear();
     }
 
+    deliveryFailed_ = false;
     source_.setSamplesCallback([this](std::vector<int16_t> samples) {
+        if (deliveryFailed_) return;
         try {
             decoder_.pushSamples(std::move(samples));
         } catch (const std::exception& error) {
+            deliveryFailed_ = true;
             recordError(std::string("Orbita sample delivery failed: ") + error.what());
         } catch (...) {
+            deliveryFailed_ = true;
             recordError("Orbita sample delivery failed: unknown error");
         }
     });

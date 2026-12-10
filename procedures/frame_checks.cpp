@@ -204,12 +204,27 @@ void YasmCheck::consume(const std::vector<uint16_t>& words, int group, int cycle
     }
 }
 
+CounterProfile readCounterProfile(const YAML::Node& stand)
+{
+    const auto rs485 = stand["rs485"];
+    if (!rs485) return {CounterSource::Manual, true};
+    if (!rs485.IsMap()) throw std::runtime_error("rs485: ожидается раздел профиля.");
+    const auto source = rs485["counter_source"];
+    if (!source) return {CounterSource::Manual, true};
+    if (source.IsScalar()) {
+        const auto value = source.Scalar();
+        if (value == "manual") return {CounterSource::Manual, false};
+        if (value == "baremetal") return {CounterSource::Baremetal, false};
+    }
+    throw std::runtime_error("rs485.counter_source: укажите manual или baremetal.");
+}
+
 void CounterCheck::interrupt()
 {
     ++breaks_;
     // Уже подтверждённое наблюдение остаётся результатом этой сессии.
     // Разрыв до достижения критерия требует новую непрерывную последовательность.
-    if (passed()) { low_.reset(); return; }
+    if (passed() && !continuous_) { low_.reset(); return; }
     low_.reset();
     previous_.reset();
     contiguous_ = 0;
@@ -225,7 +240,11 @@ void CounterCheck::consume(const std::vector<uint16_t>& words, int group, int cy
     }
     const int expectedGroup = group_ % 32 + 1;
     const int expectedCycle = group_ == 32 ? cycle_ % 4 + 1 : cycle_;
-    if (group_ && (group != expectedGroup || cycle != expectedCycle)) interrupt();
+    if (group_ && (group != expectedGroup || cycle != expectedCycle)) {
+        const auto delta = ((cycle - cycle_) * 32 + group - group_ + 128) % 128;
+        if (delta > 1) skippedGroups_ += delta - 1;
+        interrupt();
+    }
     group_ = group;
     cycle_ = cycle;
     ++groupsReceived_;

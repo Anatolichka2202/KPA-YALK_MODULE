@@ -13,10 +13,18 @@
 #include <string>
 #include <vector>
 
+namespace YAML { class Node; }
+
 namespace miltech::brp {
 
 constexpr unsigned counterLimit = 1023;
 constexpr int counterBaud = 500000;
+enum class CounterSource { Manual, Baremetal };
+struct CounterProfile {
+    CounterSource source = CounterSource::Manual;
+    bool legacy = false;
+};
+CounterProfile readCounterProfile(const YAML::Node& stand);
 constexpr std::size_t groupWords = 2048;
 constexpr std::array<unsigned, 4> simulatedYasmPattern{0x12, 0x1B2, 0x15C, 0x67};
 
@@ -45,8 +53,10 @@ uint16_t simulatedWord(std::size_t word);
 class CounterCheck {
 public:
     CounterCheck() = default;
-    explicit CounterCheck(bool startAtZero) : startAtZero_(startAtZero) {}
+    explicit CounterCheck(bool startAtZero, bool continuous = false)
+        : startAtZero_(startAtZero), continuous_(continuous) {}
     void consume(const std::vector<uint16_t>& words, int group, int cycle);
+    void gap() { interrupt(); group_ = cycle_ = 0; }
     bool passed() const { return contiguous_ >= 2 * (counterLimit + 1) + 1; }
     std::vector<unsigned> trace() const { return {trace_.begin(), trace_.end()}; }
     // Последние коды остаются доступны для живого графика после разрыва последовательности.
@@ -56,11 +66,13 @@ public:
     unsigned markedWords() const { return markedWords_; }
     unsigned decodedValues() const { return decodedValues_; }
     unsigned breaks() const { return breaks_; }
+    unsigned skippedGroups() const { return skippedGroups_; }
     std::optional<unsigned> latestValue() const { return latestValue_; }
 
 private:
     void interrupt();
     bool startAtZero_ = false;
+    bool continuous_ = false;
     int group_ = 0;
     int cycle_ = 0;
     std::optional<unsigned> low_;
@@ -72,6 +84,7 @@ private:
     unsigned markedWords_ = 0;
     unsigned decodedValues_ = 0;
     unsigned breaks_ = 0;
+    unsigned skippedGroups_ = 0;
     std::optional<unsigned> latestValue_;
 };
 

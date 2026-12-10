@@ -32,6 +32,7 @@ public:
     bool start() override;
     void stop() noexcept override;
     const char* stopError() const noexcept override { return stopError_; }
+    std::optional<SampleSourceDiagnostics> stopDiagnostics() const noexcept override { return diagnostics_; }
     bool isRunning() const noexcept override { return running_.load(); }
     std::optional<std::uint64_t> freshSampleFence() const noexcept override;
 
@@ -78,6 +79,7 @@ private:
     std::size_t bufferWords_ = 1024u * 1024u;
     int fifoPollMs_ = 0; // 0: прежний режим без управляющих запросов в процессе сбора.
     const char* stopError_ = nullptr;
+    std::optional<SampleSourceDiagnostics> diagnostics_;
 
     std::atomic_bool open_{false};
     std::atomic_bool running_{false};

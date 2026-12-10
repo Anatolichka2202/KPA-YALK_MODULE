@@ -10,6 +10,11 @@
 
 namespace orbita::stand {
 
+struct SampleSourceDiagnostics {
+    std::uint64_t maxReadGapUs = 0, maxCallbackUs = 0, maxFifoPollUs = 0;
+    std::uint64_t fifoPolls = 0, fifoMaxBytes = 0, fifoCapacityBytes = 0, overruns = 0;
+};
+
 // Потоковый источник сырых 16-битных отсчётов принадлежит станции, а не
 // декодеру конкретного протокола. liborbita является потребителем такого
 // потока и не должна знать, E20-10 это, replay-файл или другой АЦП.
@@ -28,6 +33,8 @@ public:
     virtual void stop() noexcept = 0;
     // Проверяется владельцем после завершения stop(), отдельно от ошибки чтения.
     virtual const char* stopError() const noexcept { return nullptr; }
+    // Снимок доступен после остановки рабочего потока.
+    virtual std::optional<SampleSourceDiagnostics> stopDiagnostics() const noexcept { return std::nullopt; }
     virtual bool isRunning() const noexcept = 0;
     // Консервативная граница отсчётов текущего сеанса; nullopt — неизвестна.
     virtual std::optional<std::uint64_t> freshSampleFence() const noexcept { return std::nullopt; }

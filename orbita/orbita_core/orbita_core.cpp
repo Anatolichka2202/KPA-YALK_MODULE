@@ -146,6 +146,7 @@ void Context::start() {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         std::queue<std::vector<int16_t>> empty;
         sample_queue_.swap(empty);
+        queued_samples_ = 0;
         queued_count_ = 0;
         processed_count_ = 0;
     }
@@ -189,6 +190,7 @@ void Context::stopDiscardPending() {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         std::queue<std::vector<int16_t>> empty;
         sample_queue_.swap(empty);
+        queued_samples_ = 0;
         processed_count_ = queued_count_;
     }
     processed_cv_.notify_all();
@@ -253,7 +255,15 @@ bool Context::isRecording() const {
 void Context::pushToQueue(std::vector<int16_t>&& samples) {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (stop_worker_) return;
+    // При потере непрерывности адаптер завершает сеанс с ошибкой.
+    // USB-поток не должен ждать освобождения места декодером.
+    constexpr std::size_t maxQueuedBlocks = 4096;
+    constexpr std::size_t maxQueuedSamples = 16u * 1024u * 1024u;
+    if (sample_queue_.size() >= maxQueuedBlocks || samples.size() > maxQueuedSamples - queued_samples_)
+        throw orbita_error("Очередь отсчётов Орбиты переполнена, блок не принят");
+    const auto count = samples.size();
     sample_queue_.push(std::move(samples));
+    queued_samples_ += count;
     ++queued_count_;
     queue_cv_.notify_one();
 }
@@ -278,6 +288,7 @@ void Context::decoderLoop() {
             if (sample_queue_.empty()) continue;
             samples = std::move(sample_queue_.front());
             sample_queue_.pop();
+            queued_samples_ -= samples.size();
         }
 
         if (m8Decoder_) {

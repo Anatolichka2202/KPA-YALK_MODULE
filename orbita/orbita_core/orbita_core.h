@@ -102,6 +102,7 @@ private:
     std::condition_variable  queue_cv_;
     std::condition_variable  processed_cv_;
     uint64_t queued_count_ = 0;
+    std::size_t queued_samples_ = 0;
     uint64_t processed_count_ = 0;
 
     // Сигнализация «данные готовы»

@@ -14,9 +14,11 @@ public:
         std::optional<double> referenceAfter;
     };
     using SimulatedVoltageSource = std::function<std::optional<SimulatedVoltagePoint>(const std::string&, double)>;
+    enum class SimulatedCounterSource { Baremetal };
 
     explicit BrpTuWindow(bool simulation, QWidget* parent = nullptr);
     explicit BrpTuWindow(SimulatedVoltageSource voltageSource, QWidget* parent = nullptr);
+    explicit BrpTuWindow(SimulatedCounterSource counterSource, QWidget* parent = nullptr);
     ~BrpTuWindow() override;
 
 protected:
