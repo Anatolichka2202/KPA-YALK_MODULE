@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QRegularExpression>
+#include <QSet>
 
 #include <cmath>
 #include <limits>
@@ -85,6 +86,18 @@ bool Mb2620MessageProfile::fromJson(const QByteArray& json,
                               .arg(parseError.errorString()));
 
     const auto object = document.object();
+    const QSet<QString> allowedKeys{
+        QStringLiteral("schemaVersion"), QStringLiteral("name"),
+        QStringLiteral("transport"), QStringLiteral("direction"),
+        QStringLiteral("mode"), QStringLiteral("rtAddress"),
+        QStringLiteral("subaddress"), QStringLiteral("channel"),
+        QStringLiteral("dataWords")
+    };
+    for (const auto& key : object.keys()) {
+        if (!allowedKeys.contains(key))
+            return fail(error, QStringLiteral("Неизвестное поле профиля: %1.").arg(key));
+    }
+
     int schemaVersion = 0;
     if (!readInteger(object, QStringLiteral("schemaVersion"), &schemaVersion)
         || schemaVersion != 1)
