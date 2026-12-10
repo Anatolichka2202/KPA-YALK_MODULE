@@ -1,9 +1,11 @@
 #include "tu/hardware/mb2620_controller.h"
+#include "tu/hardware/mb2620_profile.h"
 
 #include <cstdlib>
 #include <iostream>
 
 using tu::hardware::Mb2620Controller;
+using tu::hardware::Mb2620MessageProfile;
 using tu::hardware::Mb2620MessageRequest;
 
 namespace {
@@ -38,13 +40,51 @@ int main()
     request.dataWords.clear();
     require(!Mb2620Controller::isValidRequest(request), "empty data payload must not be accepted");
 
-    request.dataWords = {0x0001};
     request.dataWords.clear();
     for (int i = 0; i < 32; ++i) request.dataWords.push_back(static_cast<quint16>(i));
     require(Mb2620Controller::isValidRequest(request), "32-word payload must be accepted");
 
     request.dataWords.push_back(33);
     require(!Mb2620Controller::isValidRequest(request), "payload over 32 words must be rejected");
+
+    Mb2620MessageProfile profile;
+    profile.name = QStringLiteral("Тестовый профиль формата");
+    profile.request.remoteTerminal = 2;
+    profile.request.subaddress = 4;
+    profile.request.channelA = true;
+    profile.request.dataWords = {0x0000, 0x1234, 0xABCD};
+
+    QByteArray encoded;
+    require(profile.toJson(&encoded, &reason), "valid profile serialization failed");
+    Mb2620MessageProfile decoded;
+    require(Mb2620MessageProfile::fromJson(encoded, &decoded, &reason),
+            "serialized profile did not parse");
+    require(decoded.name == profile.name, "profile name did not round-trip");
+    require(decoded.request.remoteTerminal == 2, "RT address did not round-trip");
+    require(decoded.request.subaddress == 4, "subaddress did not round-trip");
+    require(decoded.request.channelA, "channel did not round-trip");
+    require(decoded.request.dataWords == profile.request.dataWords,
+            "DATA words did not round-trip");
+
+    const QByteArray invalidVersion = R"({"schemaVersion":2,"name":"x","transport":"MIL-STD-1553B","direction":"BC_TO_RT","mode":"one_shot","rtAddress":1,"subaddress":1,"channel":"A","dataWords":["0000"]})";
+    require(!Mb2620MessageProfile::fromJson(invalidVersion, &decoded, &reason),
+            "unknown profile schema version must be rejected");
+
+    const QByteArray invalidChannel = R"({"schemaVersion":1,"name":"x","transport":"MIL-STD-1553B","direction":"BC_TO_RT","mode":"one_shot","rtAddress":1,"subaddress":1,"channel":"C","dataWords":["0000"]})";
+    require(!Mb2620MessageProfile::fromJson(invalidChannel, &decoded, &reason),
+            "unknown bus channel must be rejected");
+
+    const QByteArray invalidWord = R"({"schemaVersion":1,"name":"x","transport":"MIL-STD-1553B","direction":"BC_TO_RT","mode":"one_shot","rtAddress":1,"subaddress":1,"channel":"A","dataWords":["10000"]})";
+    require(!Mb2620MessageProfile::fromJson(invalidWord, &decoded, &reason),
+            "DATA word wider than 16 bits must be rejected");
+
+    const QByteArray invalidBroadcast = R"({"schemaVersion":1,"name":"x","transport":"MIL-STD-1553B","direction":"BC_TO_RT","mode":"one_shot","rtAddress":31,"subaddress":1,"channel":"A","dataWords":["0000"]})";
+    require(!Mb2620MessageProfile::fromJson(invalidBroadcast, &decoded, &reason),
+            "broadcast RT address must be rejected by unicast profile");
+
+    const QByteArray invalidRepeat = R"({"schemaVersion":1,"name":"x","transport":"MIL-STD-1553B","direction":"BC_TO_RT","mode":"periodic","rtAddress":1,"subaddress":1,"channel":"A","dataWords":["0000"]})";
+    require(!Mb2620MessageProfile::fromJson(invalidRepeat, &decoded, &reason),
+            "periodic profiles must not be accepted by one-shot implementation");
 
     return 0;
 }
