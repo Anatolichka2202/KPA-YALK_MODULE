@@ -113,11 +113,6 @@ Mb2620Panel::Mb2620Panel(QWidget* parent)
     channel_ = new QComboBox(requestBox);
     channel_->addItems({QStringLiteral("Канал A"), QStringLiteral("Канал B")});
     channel_->setObjectName(QStringLiteral("brpMb2620Channel"));
-    gapUs_ = new QSpinBox(requestBox);
-    gapUs_->setRange(200, 65535);
-    gapUs_->setValue(200);
-    gapUs_->setSuffix(QStringLiteral(" мкс"));
-    gapUs_->setObjectName(QStringLiteral("brpMb2620MessageGap"));
     dataWords_ = new QLineEdit(requestBox);
     dataWords_->setObjectName(QStringLiteral("brpMb2620DataWords"));
     dataWords_->setPlaceholderText(QStringLiteral("HEX: 0001 1234 ABCD"));
@@ -125,7 +120,6 @@ Mb2620Panel::Mb2620Panel(QWidget* parent)
     form->addRow(QStringLiteral("Адрес ОУ (RT)"), rtAddress_);
     form->addRow(QStringLiteral("Подадрес (SA)"), subaddress_);
     form->addRow(QStringLiteral("Канал"), channel_);
-    form->addRow(QStringLiteral("Интервал"), gapUs_);
     form->addRow(QStringLiteral("Слова данных"), dataWords_);
     sendButton_ = new QPushButton(QStringLiteral("Передать одно сообщение"), requestBox);
     sendButton_->setObjectName(QStringLiteral("brpMb2620SendOnce"));
@@ -175,7 +169,6 @@ void Mb2620Panel::setBusy(bool busy)
     rtAddress_->setEnabled(!busy && connected_);
     subaddress_->setEnabled(!busy && connected_);
     channel_->setEnabled(!busy && connected_);
-    gapUs_->setEnabled(!busy && connected_);
     dataWords_->setEnabled(!busy && connected_);
 }
 
@@ -237,7 +230,6 @@ void Mb2620Panel::sendOnce()
     request.remoteTerminal = rtAddress_->value();
     request.subaddress = subaddress_->value();
     request.channelA = channel_->currentIndex() == 0;
-    request.messageGapUs = gapUs_->value();
     QString parseError;
     if (!parseWords(dataWords_->text(), &request.dataWords, &parseError)) {
         status_->setText(parseError);
@@ -254,7 +246,7 @@ void Mb2620Panel::sendOnce()
                        "Интервал: %5 мкс\n\nАвтоповтор выключен.")
             .arg(request.remoteTerminal).arg(request.subaddress)
             .arg(request.channelA ? QStringLiteral("A") : QStringLiteral("B"))
-            .arg(formatWords(request.dataWords)).arg(request.messageGapUs),
+            .arg(formatWords(request.dataWords)),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (confirmation != QMessageBox::Yes)
         return;
