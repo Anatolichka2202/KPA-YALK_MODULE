@@ -388,6 +388,7 @@ void E2010SampleSource::readerLoop()
     auto nextStateCheck = Clock::now();
     auto lastSubmission = Clock::now();
     std::chrono::microseconds longestSubmissionGap{};
+    bool overrunReported = false;
 
     try {
         while (!stopRequested_.load()) {
@@ -446,7 +447,8 @@ void E2010SampleSource::readerLoop()
                     notifyError("E2010: GET_DATA_STATE failed");
                     break;
                 }
-                if (state.BufferOverrun & (1u << BUFFER_OVERRUN_E2010)) {
+                const bool overrun = state.BufferOverrun & (1u << BUFFER_OVERRUN_E2010);
+                if (overrun && !overrunReported) {
                     std::ostringstream detail;
                     detail << "E2010: ADC buffer overrun; completed_words=" << completedWords_.load()
                            << "; max_read_gap_us=" << longestSubmissionGap.count()
@@ -454,8 +456,8 @@ void E2010SampleSource::readerLoop()
                            << "; fifo_max_bytes=" << state.MaxOfBufferFilling
                            << "; fifo_capacity_bytes=" << state.BufferSize;
                     notifyError(detail.str());
-                    break;
                 }
+                overrunReported = overrun;
                 nextStateCheck = Clock::now() + std::chrono::milliseconds(fifoPollMs_);
             }
             if (samplesCallback_) samplesCallback_(std::move(samples));

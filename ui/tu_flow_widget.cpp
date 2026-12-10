@@ -569,6 +569,8 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     connect(manualSerial_, &QLineEdit::textChanged, this, [this](const QString&) {
         updateSelectionAvailability();
     });
+    connect(rs485_, &QComboBox::currentTextChanged,
+            this, &TuFlowWidget::rs485PortChanged);
     connect(check_, &QPushButton::clicked, this, [this] {
         if (!check_->isEnabled()) return;
         const QString serial = selectedSerial();
@@ -973,6 +975,12 @@ void TuFlowWidget::setRs485Selection(bool visible, const QString& defaultPort)
     for (const auto& entry : QSerialPortInfo::availablePorts()) rs485_->addItem(entry.portName());
     rs485_->setCurrentIndex(rs485_->findText(defaultPort, Qt::MatchFixedString));
     rs485_->lineEdit()->setPlaceholderText(QStringLiteral("Выберите или введите COM-порт"));
+}
+
+void TuFlowWidget::setRs485Port(const QString& port)
+{
+    if (!rs485_) return;
+    rs485_->setEditText(port.trimmed());
 }
 
 bool TuFlowWidget::voltageAverageEnabled() const

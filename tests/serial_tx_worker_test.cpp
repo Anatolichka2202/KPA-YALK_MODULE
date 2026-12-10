@@ -1,4 +1,5 @@
 #include "hardware/serial_tx_worker.h"
+#include "frame_checks.h"
 
 #include <QCoreApplication>
 #include <QTemporaryDir>
@@ -41,7 +42,9 @@ int main(int argc, char** argv)
             SerialTxWorker worker(missingPort, 500000, 10, stop, factory);
             worker.start();
             require(worker.wait(3000), "invalid-port worker did not finish");
-            require(!worker.lastError().isEmpty(), "COM open failure was not reported");
+            require(worker.lastError().contains(missingPort)
+                    && worker.lastError().contains(QStringLiteral("QSerialPort error")),
+                    "COM open failure did not identify the port and Qt error code");
             require(packets.load() == 0, "packet generated after open failure");
         }
         stop.store(true);
@@ -110,15 +113,12 @@ int main(int argc, char** argv)
         // Model a slow receiver with a deliberately tiny software FIFO.
         // The sender must still stop at the exact burst boundary.
         stop.store(false);
-        unsigned sent = 0;
+        miltech::brp::CounterBurst counterBurst;
         SerialTxWorker burst(QString::fromLocal8Bit(slave), 500000, 10, stop, [&] {
-            QByteArray packet;
-            for (unsigned i = 0; i < 128 && sent < 2049; ++i, ++sent) {
-                const unsigned value = sent % 1024;
-                packet.append(static_cast<char>(0x40 | (value & 31)));
-                packet.append(static_cast<char>(0x80 | (value >> 5)));
-            }
-            return packet;
+            const auto bytes = counterBurst.next(128);
+            if (bytes.empty()) return QByteArray{};
+            return QByteArray(reinterpret_cast<const char*>(bytes.data()),
+                              static_cast<qsizetype>(bytes.size()));
         }, 3000);
         burst.start();
         QByteArray wire;
@@ -141,7 +141,7 @@ int main(int argc, char** argv)
         require(burst.wait(1000), "burst did not release COM");
         require(burst.lastError().isEmpty() && !stop.load(), "burst required cancellation");
         require(dropped > 0, "slow receiver did not simulate FIFO overflow");
-        require(sent == 2049 && wire.size() == 4098, "wrong finite burst length");
+        require(wire.size() == 4098, "wrong finite burst length");
         for (unsigned i = 0; i < 2049; ++i) {
             const unsigned value = i % 1024;
             require(static_cast<unsigned char>(wire.at(2*i)) == (0x40 | (value & 31))

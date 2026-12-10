@@ -1220,6 +1220,8 @@ void testScenarioAndReport()
     auto* yasmCodes = window.findChild<QLineEdit*>("brpYasmCodes");
     auto* manual = window.findChild<QPushButton*>("brpManualOpen");
     auto* back = window.findChild<QPushButton*>("brpManualBack");
+    auto* scenarioPort = window.findChild<QComboBox*>("brpRs485Port");
+    auto* manualPort = window.findChild<QComboBox*>("brpManualRs485Port");
     auto* readiness = window.findChild<QLabel*>("tuReadyState");
     auto* stop = action(window, "tuStopAction");
     auto* check = action(window, "tuStandAction");
@@ -1232,8 +1234,17 @@ void testScenarioAndReport()
     auto* graph = window.findChild<QWidget*>("tuStageHistory");
     auto* engineeringMethod = window.findChild<QComboBox*>("brpVoltageMethod");
     require(mode && serial && name && yasmCodes && manual && back && readiness
-        && skip && revealSkip && rows && graph && engineeringMethod, "TU screens are incomplete");
+        && skip && revealSkip && rows && graph && engineeringMethod && scenarioPort && manualPort,
+        "TU screens are incomplete");
     engineeringMethod->setCurrentIndex(1);
+    scenarioPort->setEditText(QStringLiteral("COM12"));
+    manual->click();
+    require(manualPort->currentText() == QStringLiteral("COM12"),
+            "automatic RS-485 selection was lost on the manual page");
+    manualPort->setEditText(QStringLiteral("COM14"));
+    back->click();
+    require(scenarioPort->currentText() == QStringLiteral("COM14"),
+            "manual RS-485 selection was lost on the automatic page");
 
     const auto selectInterface = [&](int index) {
         require(manual->isVisible(), "manual controls are missing on the selection screen");

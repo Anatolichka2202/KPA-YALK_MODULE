@@ -29,10 +29,22 @@ constexpr bool shouldObserveCounter(bool yasmMode, bool monitorMode, bool monito
 // Два байта со взаимно исключающими признаками младшей и старшей частей.
 // Это шаблон стендового воздействия для прозрачного RS-485, а не протокол БРП.
 std::vector<uint8_t> counterBytes(unsigned& next, unsigned count);
+
+class CounterBurst {
+public:
+    std::vector<uint8_t> next(unsigned maxValues);
+
+private:
+    unsigned value_ = 0;
+    unsigned remaining_ = 2 * (counterLimit + 1) + 1;
+};
+
 uint16_t simulatedWord(std::size_t word);
 
 class CounterCheck {
 public:
+    CounterCheck() = default;
+    explicit CounterCheck(bool startAtZero) : startAtZero_(startAtZero) {}
     void consume(const std::vector<uint16_t>& words, int group, int cycle);
     bool passed() const { return contiguous_ >= 2 * (counterLimit + 1) + 1; }
     std::vector<unsigned> trace() const { return {trace_.begin(), trace_.end()}; }
@@ -47,6 +59,7 @@ public:
 
 private:
     void interrupt();
+    bool startAtZero_ = false;
     int group_ = 0;
     int cycle_ = 0;
     std::optional<unsigned> low_;

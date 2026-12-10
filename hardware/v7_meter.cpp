@@ -10,10 +10,18 @@ namespace {
 std::mutex sessionMutex;
 // Неуспешный обмен остаётся отмеченным и после закрытия сессии.
 std::map<std::string, bool> needsClear;
+
+std::unique_lock<std::mutex> acquireSession()
+{
+    std::unique_lock<std::mutex> lock(sessionMutex, std::try_to_lock);
+    if (!lock.owns_lock())
+        throw std::runtime_error("В7: прибор занят другим сеансом");
+    return lock;
+}
 }
 
 V7Session::V7Session(const V7Config& config)
-    : ownership_(sessionMutex), instrument_(config.visa), voltageCommand_(config.dcVoltageCommand)
+    : ownership_(acquireSession()), instrument_(config.visa), voltageCommand_(config.dcVoltageCommand)
 {
 }
 

@@ -38,6 +38,7 @@ public:
     void completeRun(const tu::ScenarioRunResult& result);
     void resetToSelection();
     void setRs485Selection(bool visible, const QString& defaultPort = {});
+    void setRs485Port(const QString& port);
     QString rs485Port() const;
     bool voltageAverageEnabled() const;
     int testScope() const; // 0: весь БРП, 3/4: ячейка, -1: выбранные проверки.
@@ -48,6 +49,7 @@ public:
 
 signals:
     void manualRequested();
+    void rs485PortChanged(const QString& port);
     void readinessRequested(const QString& serial);
     void startRequested(const QString& serial);
 

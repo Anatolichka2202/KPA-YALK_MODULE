@@ -127,6 +127,13 @@ std::vector<uint8_t> counterBytes(unsigned& next, unsigned count)
     return bytes;
 }
 
+std::vector<uint8_t> CounterBurst::next(unsigned maxValues)
+{
+    const auto count = std::min(remaining_, maxValues);
+    remaining_ -= count;
+    return counterBytes(value_, count);
+}
+
 uint16_t simulatedWord(std::size_t word)
 {
     if (word % 4 == 2)
@@ -242,6 +249,7 @@ void CounterCheck::consume(const std::vector<uint16_t>& words, int group, int cy
             recent_.push_back(value);
             if (recent_.size() > 512) recent_.pop_front();
             if (previous_ && value != ((*previous_ + 1) & counterLimit)) interrupt();
+            if (startAtZero_ && !previous_ && value != 0) continue;
             previous_ = value;
             if (!passed()) {
                 ++contiguous_;

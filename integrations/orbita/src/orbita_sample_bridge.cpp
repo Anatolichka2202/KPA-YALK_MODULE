@@ -4,6 +4,7 @@
 #include "orbita_stand/sample_source.h"
 
 #include <exception>
+#include <string_view>
 #include <utility>
 
 namespace miltech::integration {
@@ -27,6 +28,7 @@ bool OrbitaSampleBridge::start()
     {
         std::lock_guard<std::mutex> lock(errorMutex_);
         lastError_.clear();
+        warning_.clear();
     }
 
     source_.setSamplesCallback([this](std::vector<int16_t> samples) {
@@ -58,7 +60,7 @@ bool OrbitaSampleBridge::start()
 
     try {
         if (!source_.start()) {
-            recordError("Station sample source failed to start");
+            if (lastError().empty()) recordError("Station sample source failed to start");
             source_.stop();
             detachCallbacks();
             decoder_.stop();
@@ -126,13 +128,23 @@ std::string OrbitaSampleBridge::lastError() const
     return lastError_;
 }
 
+std::string OrbitaSampleBridge::takeWarning()
+{
+    std::lock_guard<std::mutex> lock(errorMutex_);
+    return std::exchange(warning_, {});
+}
+
 void OrbitaSampleBridge::recordError(const std::string& message) noexcept
 {
     ErrorCallback callback;
     try {
         {
             std::lock_guard<std::mutex> lock(errorMutex_);
-            lastError_ = message;
+            constexpr std::string_view overrunPrefix = "E2010: ADC buffer overrun;";
+            if (std::string_view(message).substr(0, overrunPrefix.size()) == overrunPrefix)
+                warning_ = message;
+            else
+                lastError_ = message;
             callback = errorCallback_;
         }
         if (callback) callback(message);

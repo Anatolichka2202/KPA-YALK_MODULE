@@ -41,6 +41,7 @@ public:
 
     void setErrorCallback(ErrorCallback callback);
     std::string lastError() const;
+    std::string takeWarning();
 
 private:
     void recordError(const std::string& message) noexcept;
@@ -52,6 +53,7 @@ private:
 
     mutable std::mutex errorMutex_;
     std::string lastError_;
+    std::string warning_;
     ErrorCallback errorCallback_;
 };
 

@@ -23,7 +23,7 @@ public:
 
 private:
     // Захватываем владение до viOpen и освобождаем после деструктора VISA.
-    // Другой опрос не может открыть В7 или очистить обмен посреди точки.
+    // При занятом приборе второй сеанс сразу возвращает ошибку.
     std::unique_lock<std::mutex> ownership_;
     VisaInstrument instrument_;
     std::string voltageCommand_;

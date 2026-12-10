@@ -22,6 +22,58 @@ void require(bool result, const char* message)
     if (!result) throw std::runtime_error(message);
 }
 
+class WarningSampleSource final : public orbita::stand::ISampleSource
+{
+public:
+    explicit WarningSampleSource(bool fail = false) : fail_(fail) {}
+    bool open() override { open_ = true; return true; }
+    void close() noexcept override { stop(); open_ = false; }
+    bool isOpen() const noexcept override { return open_; }
+    bool start() override
+    {
+        if (fail_) {
+            if (errorCallback_) errorCallback_("E2010: OpenLDevice failed for slot 0");
+            return false;
+        }
+        running_ = true;
+        if (errorCallback_) errorCallback_("E2010: ADC buffer overrun; completed_words=1024");
+        return true;
+    }
+    void stop() noexcept override { running_ = false; }
+    bool isRunning() const noexcept override { return running_; }
+    void setSamplesCallback(SamplesCallback callback) override { samplesCallback_ = std::move(callback); }
+    void setErrorCallback(ErrorCallback callback) override { errorCallback_ = std::move(callback); }
+
+private:
+    bool fail_ = false;
+    bool open_ = true;
+    std::atomic_bool running_{false};
+    SamplesCallback samplesCallback_;
+    ErrorCallback errorCallback_;
+};
+
+void testRecoverableOverrunBridge()
+{
+    WarningSampleSource source;
+    orbita::Orbita decoder;
+    decoder.setGroupCallback([](const auto&, int, int) {});
+    miltech::integration::OrbitaSampleBridge bridge(source, decoder);
+    require(bridge.start(), "bridge rejected a recoverable sample overrun");
+    require(bridge.isRunning(), "recoverable overrun stopped telemetry");
+    require(bridge.lastError().empty(), "recoverable overrun became a fatal bridge error");
+    require(bridge.takeWarning() == "E2010: ADC buffer overrun; completed_words=1024",
+            "sample overrun warning was lost");
+    require(bridge.takeWarning().empty(), "sample overrun warning was reported twice");
+    bridge.stop();
+    WarningSampleSource failedSource(true);
+    orbita::Orbita failedDecoder;
+    failedDecoder.setGroupCallback([](const auto&, int, int) {});
+    miltech::integration::OrbitaSampleBridge failedBridge(failedSource, failedDecoder);
+    require(!failedBridge.start(), "failed source was reported as started");
+    require(failedBridge.lastError() == "E2010: OpenLDevice failed for slot 0",
+            "source startup error was replaced by a generic message");
+}
+
 std::vector<uint16_t> groupWordsAt(std::size_t index)
 {
     std::vector<uint16_t> words(groupWords);
@@ -154,6 +206,7 @@ int main(int argc, char** argv)
         testDryPointExecution();
         testVoltageStabilization();
         testAutomaticVoltage();
+        testRecoverableOverrunBridge();
         require(argc == 2, "missing checks config");
         std::ifstream file(argv[1], std::ios::binary);
         require(file.good(), "cannot open checks config");
@@ -246,6 +299,29 @@ int main(int argc, char** argv)
         const auto bytes = counterBytes(next, 2);
         require(bytes == std::vector<uint8_t>{0x5F, 0x9F, 0x40, 0x80} && next == 1,
                 "wrong COM layout at wrap");
+
+        CounterBurst burst;
+        std::vector<uint8_t> transmitted;
+        for (;;) {
+            auto packet = burst.next(128);
+            if (packet.empty()) break;
+            transmitted.insert(transmitted.end(), packet.begin(), packet.end());
+        }
+        require(transmitted.size() == 2 * 2049 && burst.next(128).empty(),
+                "finite counter burst must end after 2049 values");
+        unsigned expected = 0;
+        require(transmitted == counterBytes(expected, 2049),
+                "finite counter burst contains a missing, repeated or reordered value");
+
+        CounterCheck strictCounter(true);
+        strictCounter.consume(groupWordsAt(1), 2, 1);
+        require(strictCounter.contiguous() == 0,
+                "finite counter accepted a partial sequence without initial zero");
+        for (int group = 1; group <= 5; ++group)
+            strictCounter.consume(groupWordsAt(group - 1), group, 2);
+        require(strictCounter.passed() && strictCounter.trace().front() == 0
+                && strictCounter.trace().back() == 0,
+                "finite counter did not confirm zero-to-zero sequence");
 
         CounterCheck counter;
         for (int group = 1; group <= 4; ++group)

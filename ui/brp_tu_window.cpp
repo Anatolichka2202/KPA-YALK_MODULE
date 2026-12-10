@@ -1733,6 +1733,7 @@ struct BrpTuWindow::Impl {
         interfaceMode->addItems({QStringLiteral("RS-485 → ячейка · счётчик"), QStringLiteral("ЯСМ · внешний тест"),
                                  QStringLiteral("Орбита M8 · приём"), QStringLiteral("Орбита M16 · приём")});
         port = new QComboBox(interfaceBox);
+        port->setObjectName(QStringLiteral("brpManualRs485Port"));
         port->setEditable(true);
         port->setMinimumContentsLength(14);
         port->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
@@ -1746,6 +1747,12 @@ struct BrpTuWindow::Impl {
                 port->setToolTip(QString::fromUtf8(error.what()));
             }
         }
+        QObject::connect(port, &QComboBox::currentTextChanged, &window, [this](const QString& value) {
+            page->flow()->setRs485Port(value);
+        });
+        QObject::connect(flow, &TuFlowWidget::rs485PortChanged, &window, [this](const QString& value) {
+            if (port->currentText() != value) port->setEditText(value);
+        });
         port->setVisible(!simulation);
         counterToCom = new QCheckBox(QStringLiteral("Счётчик RS-485 → COM"), interfaceBox);
         counterToCom->setObjectName(QStringLiteral("brpMonitorCounterToCom"));
@@ -2833,10 +2840,18 @@ struct BrpTuWindow::Impl {
         const int mode = formalInterfaceMode();
         if (!simulation && mode == 0 && page->flow()->rs485Port().isEmpty())
             error = QStringLiteral("Выберите COM-порт RS-485 на стартовом экране.");
-        else if (mode == 1 && yasmCodes->text().trimmed().isEmpty())
+        else if (!simulation && mode == 0) {
+            const auto selected = canonicalComPort(page->flow()->rs485Port());
+            const auto available = QSerialPortInfo::availablePorts();
+            if (std::none_of(available.begin(), available.end(), [&selected](const QSerialPortInfo& entry) {
+                    return canonicalComPort(entry.portName()).compare(selected, Qt::CaseInsensitive) == 0;
+                }))
+                error = QStringLiteral("COM-порт RS-485 %1 не обнаружен. Выберите подключённый порт.").arg(selected);
+        }
+        if (error.isEmpty() && mode == 1 && yasmCodes->text().trimmed().isEmpty())
             error = QStringLiteral("Укажите ожидаемые коды ЯСМ.");
-        else if (bridge || stoppingStream || powerWatcher || powerTelemetryWatcher
-                 || preparingIsd || manualIsdBusy || bbPrBusy || checkingRecovery || probing || meterBusy)
+        else if (error.isEmpty() && (bridge || stoppingStream || powerWatcher || powerTelemetryWatcher
+                 || preparingIsd || manualIsdBusy || bbPrBusy || checkingRecovery || probing || meterBusy))
             error = QStringLiteral("Дождитесь завершения обращения к оборудованию.");
         if (!error.isEmpty()) {
             flow->setEquipmentStatus(connection, false, error);
@@ -3677,7 +3692,7 @@ struct BrpTuWindow::Impl {
                 for (;;) {
                     {
                         std::lock_guard<std::mutex> lock(dataMutex);
-                        if (cancelAnalog.load() || groupGap || captureTimedOut() || captureComplete()) {
+                        if (cancelAnalog.load() || captureTimedOut() || captureComplete()) {
                             reading = false;
                             return captureResult(!cancelAnalog.load() && !groupGap && captureComplete());
                         }
@@ -3873,6 +3888,7 @@ struct BrpTuWindow::Impl {
             std::lock_guard<std::mutex> lock(dataMutex);
             data["capture_start_utc"] = captureStartedUtc.toString(Qt::ISODateWithMs).toStdString();
             data["freshness_rejected_groups"] = std::to_string(captureRejectedGroups);
+            data["m16_gap_restarts"] = std::to_string(captureGapRestarts);
             if (captureLastBeforeFence) data["last_origin_before_fence"] = std::to_string(*captureLastBeforeFence);
             if (captureFenceProgressMs) data["last_fence_progress_ms"] = std::to_string(*captureFenceProgressMs);
             data["m16_accepted_groups"] = std::to_string(groupCount);
@@ -4005,8 +4021,7 @@ struct BrpTuWindow::Impl {
                 for (;;) {
                     {
                         std::lock_guard<std::mutex> lock(dataMutex);
-                        if (cancelAnalog.load() || groupGap || captureTimedOut()
-                            || captureComplete()) {
+                        if (cancelAnalog.load() || captureTimedOut() || captureComplete()) {
                             reading = false;
                             return captureResult(!cancelAnalog.load() && captureComplete() && !groupGap);
                         }
@@ -4656,8 +4671,7 @@ struct BrpTuWindow::Impl {
                         for (;;) {
                             {
                                 std::lock_guard<std::mutex> lock(dataMutex);
-                                if (cancelManualHold.load() || groupGap || captureTimedOut()
-                                    || captureComplete()) {
+                                if (cancelManualHold.load() || captureTimedOut() || captureComplete()) {
                                     reading = false;
                                     return captureResult(!cancelManualHold.load() && captureComplete() && !groupGap);
                                 }
@@ -4925,6 +4939,9 @@ struct BrpTuWindow::Impl {
             counterTimeoutLogged = false;
             counterResultLogged = false;
             counterTxStopRequested.store(false);
+            pendingCounterPort = counterPort;
+            counterBurstFence.reset();
+            counterFenceReady = false;
             gatePassed = false;
 #if BRP_ENABLE_MANUAL_TESTS
             if (monitor) {
@@ -5024,6 +5041,21 @@ struct BrpTuWindow::Impl {
                 });
             }
             bridge = std::make_unique<miltech::integration::OrbitaSampleBridge>(*source, *decoder);
+            bridge->setErrorCallback([this](const std::string& message) {
+                if (message.rfind("E2010: ADC buffer overrun;", 0) != 0) return;
+                // Сбрасываем незавершённую выборку до передачи следующего
+                // блока декодеру, не ожидая очередного обновления интерфейса.
+                std::lock_guard<std::mutex> lock(dataMutex);
+                if (reading) restartCaptureAfterGapLocked();
+                if (counterBurstFence) {
+                    counterBurstFence.reset();
+                    counterFenceReady = false;
+                    counter = {};
+                    observeCounter = true;
+                } else if (observeCounter) {
+                    counter = CounterCheck(true);
+                }
+            });
             if (!bridge->start()) throw std::runtime_error(bridge->lastError());
             if (start) start->setEnabled(false);
             if (stop) stop->setEnabled(true);
@@ -5044,19 +5076,8 @@ struct BrpTuWindow::Impl {
             gateClock.start();
             refresh.start(60);
             if (sendCounter) {
-                appendLog(QStringLiteral("RS-485: счётчик 0–1023 передаётся в %1; обратная телеметрия принимается только через Е20-10.")
+                appendLog(QStringLiteral("RS-485: ожидание групп M16 перед передачей счётчика в %1.")
                     .arg(counterPort));
-                counterTxWorker = std::make_unique<tu::hardware::SerialTxWorker>(
-                    counterPort, counterBaud, 10, counterTxStopRequested,
-                    [next = 0u, remaining = 2049u]() mutable {
-                        if (!remaining) return QByteArray{};
-                        const auto count = std::min(remaining, 128u);
-                        const auto bytes = counterBytes(next, count);
-                        remaining -= count;
-                        return QByteArray(reinterpret_cast<const char*>(bytes.data()),
-                                          static_cast<qsizetype>(bytes.size()));
-                    }, counterTimeoutMs + 2000);
-                counterTxWorker->start();
             }
             updateScenario();
         } catch (const std::exception& error) {
@@ -5071,7 +5092,7 @@ struct BrpTuWindow::Impl {
 
     bool counterTransmissionStopped() const
     {
-        return !counterTxWorker || counterTxWorker->isFinished();
+        return pendingCounterPort.isEmpty() && (!counterTxWorker || counterTxWorker->isFinished());
     }
 
     void consume(const std::vector<uint16_t>& receivedWords, int group, int cycle, std::optional<uint64_t> origin)
@@ -5084,7 +5105,9 @@ struct BrpTuWindow::Impl {
         const auto& words = receivedWords;
 #endif
         if (yasm) yasm->consume(words, group, cycle);
-        if (observeCounter) {
+        if (counterBurstFence && origin && *origin >= *counterBurstFence)
+            counterFenceReady = true;
+        if (observeCounter && (!counterBurstFence || !counterFenceReady)) {
             const auto count = counter.decodedValues();
             counter.consume(words, group, cycle);
             if (count != counter.decodedValues()) {
@@ -5205,24 +5228,27 @@ struct BrpTuWindow::Impl {
             if (groupCount) {
                 groupGap = true;
                 captureGapReason = QStringLiteral("отклонённая группа внутри выборки");
+                restartCaptureAfterGapLocked();
             }
             return;
         }
         if (group < 1 || group > 32 || cycle < 1 || cycle > 4 || words.size() != groupWords) {
             groupGap = true;
             captureGapReason = QStringLiteral("неполная группа или некорректный индекс");
+            restartCaptureAfterGapLocked();
             return;
         }
         const int ordinal = (cycle - 1) * 32 + group - 1;
         groupGap = groupCount && ordinal != (lastOrdinal + 1) % groupsPerSecond;
         if (groupGap) {
             captureGapReason = QStringLiteral("нарушение последовательности групп");
+            restartCaptureAfterGapLocked();
             return;
         }
         lastOrdinal = ordinal;
         if (!groupCount) {
             captureFirstOrigin = origin;
-            freshCaptureClock.start();
+            if (!freshCaptureClock.isValid()) freshCaptureClock.start();
         }
         ++groupCount;
         const auto& check = checks.at(activeCheck);
@@ -5420,6 +5446,13 @@ struct BrpTuWindow::Impl {
                 return;
             }
         }
+        if (bridge) {
+            const auto warning = bridge->takeWarning();
+            if (!warning.empty()) {
+                appendLog(QStringLiteral("Поток Е20-10 продолжает работу после потери отсчётов M16: %1")
+                    .arg(QString::fromStdString(warning)));
+            }
+        }
         const auto sourceError = bridge->lastError();
         if (manualHoldWatcher) {
             bool fresh = false;
@@ -5437,6 +5470,46 @@ struct BrpTuWindow::Impl {
             if (recoverCounterCapture(sourceError)) return;
             endSession(QStringLiteral("Ошибка потока Орбита: %1").arg(QString::fromStdString(sourceError)));
             return;
+        }
+
+        if (!pendingCounterPort.isEmpty()) {
+            bool synchronized = false;
+            bool missingFence = false;
+            {
+                std::lock_guard<std::mutex> lock(dataMutex);
+                if (!counterBurstFence && counter.groupsReceived() >= 2 && !counterTxStopRequested.load()) {
+                    counterBurstFence = source ? source->freshSampleFence() : std::nullopt;
+                    missingFence = !counterBurstFence;
+                    observeCounter = false;
+                }
+                synchronized = counterBurstFence && counterFenceReady && !counterTxStopRequested.load();
+                if (synchronized) {
+                    counter = CounterCheck(true);
+                    observeCounter = true;
+                    counterBurstFence.reset();
+                }
+            }
+            if (missingFence) {
+                endSession(QStringLiteral("RS-485: не удалось установить границу свежих отсчётов M16"));
+                return;
+            }
+            if (synchronized) {
+                const auto txPort = std::exchange(pendingCounterPort, QString{});
+                appendLog(QStringLiteral("RS-485: группы M16 получены, передаются два периода и завершающий ноль в %1.")
+                    .arg(txPort));
+                // Пустой vector может иметь нулевой data(). Qt считает
+                // QByteArray(nullptr, 0) пустым маркером конца передачи.
+                counterTxWorker = std::make_unique<tu::hardware::SerialTxWorker>(
+                    txPort, counterBaud, 10, counterTxStopRequested,
+                    [burst = CounterBurst{}]() mutable {
+                        const auto bytes = burst.next(128);
+                        if (bytes.empty()) return QByteArray{};
+                        return QByteArray(reinterpret_cast<const char*>(bytes.data()),
+                                          static_cast<qsizetype>(bytes.size()));
+                    }, counterTimeoutMs + 2000);
+                gateClock.restart();
+                counterTxWorker->start();
+            }
         }
 
         const auto boardSeconds = decoder->getBoardTimeSeconds();
@@ -5674,6 +5747,7 @@ struct BrpTuWindow::Impl {
                 appendLog(QStringLiteral("RS-485: два периода 0–1023 подтверждены. Передача счётчика прекращена, приём M16 продолжается."));
             } else if (!passed && !counterTimeoutLogged && gateClock.elapsed() >= counterTimeoutMs) {
                 counterTimeoutLogged = true;
+                pendingCounterPort.clear();
                 stopCounterTransmission();
                 appendLog(QStringLiteral("RS-485: за 5 с критерий двух периодов не выполнен. "
                     "Передача счётчика остановлена, пассивный приём M16 продолжается."));
@@ -5960,6 +6034,12 @@ struct BrpTuWindow::Impl {
         return result;
     }
 
+    void restartCaptureAfterGapLocked()
+    {
+        ++captureGapRestarts;
+        beginFrameCaptureLocked(captureForceRaw, true);
+    }
+
     QString captureDiagnosticReason() const
     {
         if (groupGap) return captureGapReason;
@@ -5992,6 +6072,13 @@ struct BrpTuWindow::Impl {
     void beginFrameCapture(bool forceRaw = false)
     {
         std::lock_guard<std::mutex> lock(dataMutex);
+        beginFrameCaptureLocked(forceRaw);
+        captureGapRestarts = 0;
+    }
+
+    void beginFrameCaptureLocked(bool forceRaw, bool restarting = false)
+    {
+        captureForceRaw = forceRaw;
         const auto& check = checks.at(activeCheck);
         codes = {};
         codes.collectRaw = forceRaw || check.scale.has_value();
@@ -6020,7 +6107,7 @@ struct BrpTuWindow::Impl {
             codes.collectRaw = true;
         }
 #endif
-        captureStartedUtc = QDateTime::currentDateTimeUtc();
+        if (!restarting) captureStartedUtc = QDateTime::currentDateTimeUtc();
         captureFreshFence = !simulation && source ? source->freshSampleFence() : std::nullopt;
         captureFirstOrigin.reset();
         captureLastBeforeFence.reset();
@@ -6033,8 +6120,10 @@ struct BrpTuWindow::Impl {
         maximumTrace.clear();
         groupCount = 0;
         groupGap = false;
-        freshCaptureClock.invalidate();
-        captureClock.start();
+        if (!restarting) {
+            freshCaptureClock.invalidate();
+            captureClock.start();
+        }
         reading = true;
     }
 
@@ -6366,6 +6455,7 @@ struct BrpTuWindow::Impl {
     {
         if (interfaceForScenario) page->clearTelemetrySnapshot();
         refresh.stop();
+        pendingCounterPort.clear();
         stopCounterTransmission();
         powerMonitor.stop();
         // Ожидание завершения тракта 10 Мвыб/с идёт в рабочем потоке.
@@ -6670,12 +6760,16 @@ struct BrpTuWindow::Impl {
     brp::ui::HistoryPlot* graph = nullptr;
     std::atomic_bool counterTxStopRequested{false};
     std::unique_ptr<tu::hardware::SerialTxWorker> counterTxWorker;
+    QString pendingCounterPort;
+    std::optional<std::uint64_t> counterBurstFence;
+    bool counterFenceReady = false;
     QTimer refresh, powerMonitor;
     QElapsedTimer gateClock, captureClock, freshCaptureClock;
     QDateTime captureStartedUtc;
     std::optional<uint64_t> captureFreshFence, captureFirstOrigin, captureLastBeforeFence;
     std::optional<std::int64_t> captureFenceProgressMs;
     unsigned captureRejectedGroups = 0;
+    unsigned captureGapRestarts = 0;
     unsigned captureMissingOrigin = 0;
     unsigned captureBeforeFence = 0;
     QString captureGapReason;
@@ -6720,6 +6814,7 @@ struct BrpTuWindow::Impl {
     bool counterResultLogged = false;
     bool gatePassed = false, manualFramesReady = false;
     bool reading = false, groupGap = false;
+    bool captureForceRaw = false;
     int groupCount = 0, lastOrdinal = 0, captureGroupTarget = groupsPerSecond;
     std::size_t activeCheck = 0, activeChannel = 0;
     unsigned state = 0;
