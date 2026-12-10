@@ -428,7 +428,7 @@ bool Mb2620Controller::sendOnce(const Mb2620MessageRequest& request,
     trace->success = trace->completed && !noResponse && !hasError
         && !dataMismatch && !wrongStatusAddress && !rtRejectedOrBusy;
     if (trace->success) {
-        trace->resultText = QStringLiteral("Сообщение завершено; ответ ОУ получен, DATA и адрес в Status Word совпали.");
+        trace->resultText = QStringLiteral("КШ завершил сообщение; ответное слово состояния ОУ получено, запись DATA совпадает с запросом.");
     } else if (dataMismatch) {
         trace->resultText = QStringLiteral("Полученный образ DATA не совпал с переданным запросом.");
     } else if (wrongStatusAddress) {
