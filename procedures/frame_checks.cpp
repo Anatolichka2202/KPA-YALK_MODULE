@@ -526,8 +526,8 @@ double VoltageScale::volts(unsigned code) const
 
 std::vector<double> averageVoltageWindows(const VoltageScale& scale, const CodeRange& codes)
 {
-    // Учитываем каждую позицию исходной выборки. Отсутствующие отсчёты
-    // делают окно неполным, поэтому соседние отсчёты не сдвигаются.
+    // Окна формируются из накопленных пригодных отсчётов; пропущенные
+    // слова в этой последовательности не сохраняют отдельную позицию.
     if (codes.raw.empty() || codes.raw.size() != codes.count
         || codes.raw.size() % voltageAverageSamples) return {};
     std::vector<double> averages;

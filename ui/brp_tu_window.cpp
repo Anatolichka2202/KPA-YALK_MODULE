@@ -5344,8 +5344,7 @@ struct BrpTuWindow::Impl {
             groupCodes.consume(words, check, activeChannel, group, cycle, elapsedNs);
         }
         codes.merge(groupCodes);
-        // Один элемент на группу. Кривые показывают реальные крайние
-        // отсчёты этого адреса, а В7 остаётся двумя отдельными показаниями.
+        // Один элемент на группу: кривые показывают крайние отсчёты адреса.
         if (check.scale && groupCodes.count) {
             minimumTrace.append(check.scale->volts(groupCodes.minimum));
             maximumTrace.append(check.scale->volts(groupCodes.maximum));
