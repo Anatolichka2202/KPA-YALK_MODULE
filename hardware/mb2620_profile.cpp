@@ -7,6 +7,8 @@
 #include <QRegularExpression>
 
 #include <cmath>
+#include <limits>
+#include <utility>
 
 namespace tu::hardware {
 namespace {
