@@ -62,6 +62,8 @@ class Stand:
         self.lock = threading.Lock()
         self.supplies = supplies or {}
         self.meter = meter
+        self.meter_fault_injected = False
+        self.meter_stale = False
         self.adc = adc
         self.adc_open = False
         self.isd_fault = isd_fault
@@ -95,9 +97,19 @@ class Stand:
             return {"bad-ack": "ERR no acknowledgement", "timeout": None}.get(
                 self.isd_fault, "OK")
         if target == "V7" and self.meter:
-            if command in ("FIND", "OPEN", "CLEAR", "CLOSE"):
+            if command == "CLEAR":
+                self.meter_stale = False
+                return "OK"
+            if command in ("FIND", "OPEN", "CLOSE"):
                 return "OK"
             if command == "MEAS:VOLT:DC?":
+                if self.meter_stale:
+                    return "99.9"
+                if (self.meter == "one-time-timeout-under-power" and not self.meter_fault_injected
+                        and any(s.enabled and s.load_ohms < float("inf") for s in self.supplies.values())):
+                    self.meter_fault_injected = True
+                    self.meter_stale = True
+                    return None
                 if self.meter == "invalid":
                     return "OVERLOAD"
                 return str(sum(s.measured_voltage() for s in self.supplies.values()

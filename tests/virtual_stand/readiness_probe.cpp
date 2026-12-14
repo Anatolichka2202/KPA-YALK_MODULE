@@ -1,4 +1,5 @@
 #include "brp_tu_window.h"
+#include "hardware/v7_meter.h"
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QLabel>
@@ -31,7 +32,8 @@ int main(int argc, char** argv)
     QApplication::setApplicationName("BRP-readiness-" + scenario);
     const bool explicitExpectation = arguments.size() >= 3;
     const bool powerCrash = explicitExpectation && arguments[2] == "power-crash";
-    const bool power = explicitExpectation && (arguments[2] == "power" || powerCrash);
+    const bool powerV7 = explicitExpectation && arguments[2] == "power-v7-recover";
+    const bool power = explicitExpectation && (arguments[2] == "power" || powerCrash || powerV7);
     const bool closeDuringCheck = explicitExpectation && arguments[2] == "close";
     const bool recheck = explicitExpectation && arguments[2] == "recheck";
     const bool ready = explicitExpectation && (arguments[2] == "ready" || power || recheck);
@@ -140,11 +142,25 @@ int main(int argc, char** argv)
         if (!window.property("virtualStandPowerVerified").toBool()) return 9;
         if (!window.grab().save(QDir::current().filePath("power-verified.png"))) return 8;
         if (powerCrash) std::_Exit(42);
+        bool meterRecovered = true;
+        if (powerV7) {
+            try {
+                tu::hardware::V7Config config{{{"USB[0-9]*::0x164E::0x0DAD::?*INSTR"}, 500},
+                                               "MEAS:VOLT:DC?"};
+                const auto volts = tu::hardware::readV7Voltage(config);
+                meterRecovered = volts == 0.0;
+                std::cout << "В7 после восстановления: " << volts << " В" << std::endl;
+            } catch (const std::exception& error) {
+                std::cerr << error.what() << std::endl;
+                meterRecovered = false;
+            }
+        }
         auto* stop = action(window, "tuStopAction");
         if (!stop || !stop->isEnabled()) return 10;
         stop->click();
         if (!QThreadPool::globalInstance()->waitForDone(10000)) std::_Exit(6);
         app.processEvents();
+        if (!meterRecovered) return 12;
     }
     return 0;
 }

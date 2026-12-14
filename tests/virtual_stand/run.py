@@ -63,6 +63,18 @@ def scenarios(base):
                 "meter": True, "adc": True}
 
     yield "healthy", base, hardware(), ["ready"], True
+    yield "both-akip-already-on", base, hardware(
+        COM9=Supply("NEW-MAIN", load_ohms=60, enabled=True, voltage=27, ovp=35, ocp=1.5),
+        COM14=Supply("NEW-ACTIVE", meter_node=True, enabled=True, voltage=2, ovp=18, ocp=0.8)), [
+            "blocked", "При идентификации генератора тестового напряжения выход должен быть OFF"], True
+    yield "akip-existing-limits", base, hardware(
+        COM14=Supply("NEW-ACTIVE", meter_node=True, ovp=18, ocp=0.8)), ["ready"], True
+    ramp_profile = re.sub(r"(?m)^  settle_timeout_ms:.*$", "  settle_timeout_ms: 1800", base)
+    yield "akip-ramp-before-v7", ramp_profile, hardware(
+        COM14=Supply("NEW-ACTIVE", meter_node=True, settle=0.65)), ["ready"], True
+    yield "visa-timeout-with-main-powered", base, {
+        **hardware(), "meter": "one-time-timeout-under-power"}, ["power-v7-recover"], True
+
     yield "recheck-after-isd-loss", base, {**hardware(), "isd_fault": "bad-ack"}, ["recheck"], True
     swapped = hardware(COM9=Supply("25240042", meter_node=True),
                        COM14=Supply("23510413", load_ohms=60))
@@ -254,7 +266,8 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
     passed = (code == 0 and (scenario / f"{name}.txt").is_file()
               and (scenario / f"{name}.png").is_file())
     live_outputs = {port for port, supply in stand.supplies.items() if supply.enabled}
-    expected_live = {"off-readback": {"COM14"}, "crash-moved-com": {"COM17"}}
+    expected_live = {"off-readback": {"COM14"}, "crash-moved-com": {"COM17"},
+                     "both-akip-already-on": {"COM9", "COM14"}}
     passed = passed and live_outputs == expected_live.get(name, set())
     if name in ("read-only-profile", "replacement-both", "active-disconnected-from-v7",
                 "duplicate-serial", "ambiguous-active"):
@@ -272,6 +285,28 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
     if name == "initial-power":
         passed = (passed and (scenario / "power-verified.png").is_file() and not pending.exists()
                   and ("COM9", "MEAS:CURR?", "0.45") in stand.commands)
+    if name == "both-akip-already-on":
+        passed = passed and not any(command.startswith("OUTP ") for _, command, _ in stand.commands)
+    if name == "akip-existing-limits":
+        passed = passed and stand.supplies["COM14"].ovp == 42 and stand.supplies["COM14"].ocp == 0.5
+    if name == "akip-ramp-before-v7":
+        # Capture the current sequencing gap. The first V7 sample is taken
+        # while the AKIP is still ramping and no AKIP voltage was read first.
+        commands = stand.commands
+        start = commands.index(("COM14", "OUTP ON", "OK"))
+        first_v7 = next(i for i in range(start, len(commands))
+                        if commands[i][:2] == ("V7", "MEAS:VOLT:DC?"))
+        passed = (passed and commands[first_v7][2] == "0.0"
+                  and not any(row[:2] == ("COM14", "MEAS:VOLT?") for row in commands[start:first_v7])
+                  and ("V7", "MEAS:VOLT:DC?", "1.0") in commands[first_v7:])
+    if name == "visa-timeout-with-main-powered":
+        commands = stand.commands
+        failed = commands.index(("V7", "MEAS:VOLT:DC?", None))
+        cleared = commands.index(("V7", "CLEAR", "OK"), failed + 1)
+        recovered = commands.index(("V7", "MEAS:VOLT:DC?", "0.0"), cleared + 1)
+        passed = (passed and ("V7", "CLOSE", "OK") in commands[failed:cleared]
+                  and ("V7", "OPEN", "OK") in commands[failed:cleared]
+                  and not any(row[:2] == ("COM9", "OUTP OFF") for row in commands[failed:recovered]))
     if name == "healthy":
         passed = passed and ("ADC", "SET 1 0 10000", "OK") in stand.commands
         passed = passed and ("ADC", "CLOSE", "OK") in stand.commands
