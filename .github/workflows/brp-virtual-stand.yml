@@ -23,68 +23,19 @@ jobs:
           arch: win64_msvc2022_64
           modules: qtserialport
           cache: true
-      - name: Configure separate hardware-mode probe without editing committed application sources
+      - name: Build operator application and isolated probe
         shell: pwsh
         run: |
-          @'
-          qt_add_executable(brp_virtual_readiness tests/virtual_stand/readiness_probe.cpp)
-          target_link_libraries(brp_virtual_readiness PRIVATE brp_ui)
-          target_compile_options(brp_virtual_readiness PRIVATE /utf-8)
-          add_dependencies(brp_virtual_readiness brp_runtime_data)
-          '@ | Add-Content -Path CMakeLists.txt -Encoding utf8
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=OFF -DBRP_ENABLE_MANUAL_TESTS=OFF -DBRP_COUNTER_SOURCE=baremetal
+          cmake -S . -B build/operator -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=OFF -DBRP_ENABLE_MANUAL_TESTS=OFF -DBRP_COUNTER_SOURCE=baremetal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build original operator application and test-only UI driver
-        shell: pwsh
-        run: |
-          cmake --build build --config Release --target brp_virtual_readiness --parallel 2
+          cmake --build build/operator --config Release --target brp_runtime_data --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Negative deployment scenarios and external ISD TCP emulator
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $report = Join-Path $PWD 'readiness-evidence'
-          New-Item -ItemType Directory -Force $report | Out-Null
-          $exe = (Get-ChildItem build -Recurse -Filter brp_virtual_readiness.exe | Select-Object -First 1).FullName
-          if (-not $exe) { throw 'Readiness executable missing' }
-          $profile = Join-Path (Split-Path $exe) 'data/stand_brp.yaml'
-          if (-not (Test-Path $profile)) { throw 'Runtime profile missing before tests' }
-          $base = (Get-Content $profile -Raw) -replace '(?m)^  host:.*$', '  host: 127.0.0.1'
-          $base = $base -replace '(?m)^  serial: ".*"$', '  serial: "CI-NOT-A-REAL-DEVICE"'
-          Get-CimInstance Win32_SerialPort | Format-List * | Out-File (Join-Path $report 'serial-inventory.txt')
-          $results = [System.Collections.Generic.List[string]]::new()
-          function Invoke-Probe([string] $name) {
-            & $exe $name
-            $code = $LASTEXITCODE
-            $results.Add("$name exit=$code")
-          }
-          Push-Location $report
-          $server = $null
-          try {
-            Remove-Item $profile
-            Invoke-Probe 'missing-profile'
-            Set-Content $profile 'schema: 999' -Encoding utf8
-            Invoke-Probe 'invalid-profile'
-            Set-Content $profile $base -Encoding utf8
-            if (Get-NetTCPConnection -LocalPort 80 -State Listen -ErrorAction SilentlyContinue) { throw 'Port 80 already in use; cannot prove isolated negative case' }
-            Invoke-Probe 'no-hardware'
-            $server = Start-Process python -ArgumentList '-m','http.server','80','--bind','127.0.0.1' -PassThru -RedirectStandardOutput (Join-Path $report 'isd-stdout.txt') -RedirectStandardError (Join-Path $report 'isd-stderr.txt')
-            $ready = $false
-            for ($i=0; $i -lt 20; $i++) {
-              try {
-                $response = Invoke-WebRequest http://127.0.0.1/ -TimeoutSec 2
-                if ($response.StatusCode -eq 200) { $ready = $true; break }
-              } catch {}
-              Start-Sleep -Milliseconds 250
-            }
-            if (-not $ready) { throw 'External ISD TCP emulator failed to bind' }
-            Invoke-Probe 'isd-only'
-          } finally {
-            if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
-            $results | Set-Content (Join-Path $report 'results.txt')
-            Pop-Location
-          }
-          if ($results.Count -ne 4 -or ($results | Where-Object { $_ -notmatch 'exit=0$' })) { throw 'One or more readiness checks failed; see artifacts' }
+          cmake -S . -B build/virtual -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=OFF -DBRP_ENABLE_MANUAL_TESTS=OFF -DBRP_COUNTER_SOURCE=baremetal -DBRP_VIRTUAL_STAND=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build/virtual --config Release --target brp_virtual_readiness --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run isolated hardware-mode scenarios
+        run: python tests/virtual_stand/run.py build/virtual/Release/brp_virtual_readiness.exe readiness-evidence
       - uses: actions/upload-artifact@v4
         if: always()
         with:

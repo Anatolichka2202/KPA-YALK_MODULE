@@ -112,6 +112,15 @@ struct IsdRouter::Impl
 {
     explicit Impl(IsdConfig value) : config(std::move(value))
     {
+#ifdef BRP_VIRTUAL_STAND
+        if (config.host != "127.0.0.1")
+            throw std::invalid_argument("Virtual stand ISD requires IPv4 loopback");
+        bool valid = false;
+        const int port = qEnvironmentVariableIntValue("BRP_VIRTUAL_ISD_PORT", &valid);
+        if (!valid || port < 1 || port > 65535)
+            throw std::invalid_argument("Invalid BRP_VIRTUAL_ISD_PORT");
+        config.port = static_cast<unsigned short>(port);
+#endif
         if (config.host.empty()) throw std::invalid_argument("ИСД host пуст");
         if (!config.port || !config.timeoutMilliseconds || !config.serviceTimeoutMilliseconds)
             throw std::invalid_argument("Некорректная конфигурация ИСД");
