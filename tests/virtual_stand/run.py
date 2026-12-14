@@ -77,6 +77,10 @@ def scenarios(base):
     yield "close-during-probe", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True)), ["close"], True
     yield "unexpected-com-device", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True),
                                                  COM8=Supply("GPS", model="SERIAL-GPS")), ["ready"], True
+    yield "silent-com-device", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True),
+                                             COM8=Supply("SILENT", fault="silent-idn")), ["ready"], True
+    yield "malformed-scpi", base, hardware(COM9=Supply("NEW-MAIN", load_ohms=60, fault="malformed-voltage")), [
+        "blocked", "Генератор питания · ошибка", "invalid measured voltage"], True
     yield "ovp-readback", base, hardware(COM14=Supply("25240042", meter_node=True, fault="ignore-ovp")), [
         "blocked", "Генератор питания · готово", "Генератор тестового напряжения · ошибка",
         "не подтвердил OVP"], True
@@ -122,6 +126,51 @@ def scenarios(base):
         "blocked", "ИСД · ошибка", "ИСД не подтвердил команду"], True
 
 
+@contextmanager
+def probe(binary, name, expectation, directory, env):
+    with (directory / "process.log").open("wb") as log:
+        process = subprocess.Popen([binary, name, *expectation], cwd=directory, env=env,
+                                   stdout=log, stderr=subprocess.STDOUT)
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+
+def wait_for(process, condition, seconds=15):
+    deadline = time.monotonic() + seconds
+    while process.poll() is None and time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def invoke(binary, name, expectation, directory, env, stand):
+    with ExitStack() as cleanup:
+        if name == "busy-instance":
+            holder_dir = directory / "lock-holder"
+            holder_dir.mkdir()
+            holder = cleanup.enter_context(probe(binary, "lock-holder", ["ready"], holder_dir, env))
+            if not wait_for(holder, lambda: ("ISD", "/type=3num=1val=0", "OK") in stand.commands):
+                return "lock-holder-did-not-start"
+        process = cleanup.enter_context(probe(binary, name, expectation, directory, env))
+        if expectation == ["recheck"] and wait_for(
+                process, (directory / "recheck-requested").exists):
+            with stand.lock:
+                stand.isd_fault = ""
+            (directory / "recheck-restored").touch()
+        try:
+            code = process.wait(timeout=60)
+            if name == "busy-instance" and holder.wait(timeout=20) != 0:
+                return "lock-holder-failed"
+            return code
+        except subprocess.TimeoutExpired:
+            return "timeout"
+
+
 def run_scenario(executable, scenario, name, contents, devices, expectation, listen):
     scenario.mkdir()
     install = scenario / "Перенос БРП" if name == "ports-swapped" else scenario / "installation"
@@ -143,10 +192,6 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
     reports = scenario / "application-reports"
     reports.mkdir()
     pending = reports / "brp-pending-power-off.json"
-    if name == "busy-instance":
-        # QLockFile metadata for a live, competing process on this host.
-        (reports / "brp-power.lock").write_text(
-            f"{os.getpid()}\npython.exe\n{socket.gethostname()}\n", encoding="utf-8")
     stand = Stand(scenario / "commands.jsonl", **devices)
     with ExitStack() as cleanup:
         isd = cleanup.enter_context(ThreadingHTTPServer(
@@ -165,26 +210,7 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
         env = dict(os.environ, BRP_VIRTUAL_ISD_PORT=str(isd.server_port),
                    BRP_VIRTUAL_DEVICE_PORT=str(rpc.server_address[1]),
                    QT_QPA_PLATFORM="offscreen", TU_REPORT_DIR=str(reports))
-        with (scenario / "process.log").open("wb") as log:
-            try:
-                with subprocess.Popen([binary, name, *expectation], cwd=scenario, env=env,
-                                      stdout=log, stderr=subprocess.STDOUT) as process:
-                    try:
-                        if name == "recheck-after-isd-loss":
-                            deadline = time.monotonic() + 15
-                            while process.poll() is None and time.monotonic() < deadline:
-                                if (scenario / "recheck-requested").exists():
-                                    with stand.lock:
-                                        stand.isd_fault = ""
-                                    (scenario / "recheck-restored").touch()
-                                    break
-                                time.sleep(0.02)
-                        code = process.wait(timeout=60)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        raise
-            except subprocess.TimeoutExpired:
-                code = "timeout"
+        code = invoke(binary, name, expectation, scenario, env, stand)
         if code == 42 and name.startswith("crash-") and pending.exists():
             before = len(stand.commands)
             shutil.copyfile(pending, scenario / "off-before-restart.json")
@@ -194,13 +220,7 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
             replay = scenario / "replay"
             replay.mkdir()
             expected = ["blocked", "COM9", "Генератор питания · ошибка"] if moved else ["ready"]
-            with (replay / "process.log").open("wb") as log:
-                try:
-                    code = subprocess.run([binary, name, *expected], cwd=replay, env=env,
-                                          stdout=log, stderr=subprocess.STDOUT,
-                                          timeout=60).returncode
-                except subprocess.TimeoutExpired:
-                    code = "replay-timeout"
+            code = invoke(binary, name, expected, replay, env, stand)
             if pending.exists() != moved:
                 code = "unexpected-off-record"
             if any(command == "OUTP ON" for _, command, _ in stand.commands[before:]):
@@ -213,13 +233,7 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
             else:
                 replay = scenario / "replay"
                 replay.mkdir()
-                with (replay / "process.log").open("wb") as log:
-                    try:
-                        code = subprocess.run([binary, name, "ready"], cwd=replay, env=env,
-                                              stdout=log, stderr=subprocess.STDOUT,
-                                              timeout=60).returncode
-                    except subprocess.TimeoutExpired:
-                        code = "replay-timeout"
+                code = invoke(binary, name, ["ready"], replay, env, stand)
                 if any(command == "OUTP ON" for _, command, _ in stand.commands[before:]):
                     code = "repeated-functional-trial"
 
@@ -242,6 +256,17 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
     if name == "initial-power":
         passed = (passed and (scenario / "initial-power.png").is_file() and not pending.exists()
                   and ("COM9", "MEAS:CURR?", "0.45") in stand.commands)
+    if name == "healthy":
+        passed = passed and ("ADC", "SET 1 0 10000", "OK") in stand.commands
+        passed = passed and ("ADC", "CLOSE", "OK") in stand.commands
+        passed = passed and ("V7", "MEAS:VOLT:DC?", "0.0") in stand.commands
+        passed = passed and sum(target == "ISD" and command.startswith("/type=") and reply == "OK"
+                                for target, command, reply in stand.commands) == 240
+        passed = passed and not any(command == "OUTP ON" for _, command, _ in stand.commands)
+    if name == "silent-com-device":
+        passed = passed and ("COM8", "*IDN?", None) in stand.commands
+    if name == "close-during-probe":
+        passed = passed and stand.on_after_close
     if name == "blank-serial-swapped":
         passed = passed and ("COM14", "VOLT:LIM 42.000", "OK") in stand.commands and not any(
             command == "OUTP ON" for _, command, _ in stand.commands)

@@ -570,21 +570,21 @@ YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, Q
         device["port"] = ""; // COM-подсказка не подтверждает, что на порту нужный прибор.
         unresolved.push_back(key);
     }
-    QStringList availablePorts;
-#ifdef BRP_VIRTUAL_STAND
-    try {
-        const auto ports = virtual_stand::exchange("PORTS");
-        availablePorts = QString::fromLatin1(ports).split(' ', Qt::SkipEmptyParts);
-    } catch (const std::exception&) {
-        // An unavailable virtual bus has no enumerable ports.
-    }
-#else
-    for (const auto& port : QSerialPortInfo::availablePorts())
-        availablePorts.append(canonicalComPort(port.portName()));
-#endif
     QHash<QString, QString> probeResults;
     QHash<QString, QString> observedIdentities;
     for (int attempt = 0; attempt < 2 && !unresolved.empty(); ++attempt) {
+        QStringList availablePorts;
+#ifdef BRP_VIRTUAL_STAND
+        try {
+            const auto ports = virtual_stand::exchange("PORTS");
+            availablePorts = QString::fromLatin1(ports).split(' ', Qt::SkipEmptyParts);
+        } catch (const std::exception&) {
+            // An unavailable virtual bus has no enumerable ports.
+        }
+#else
+        for (const auto& port : QSerialPortInfo::availablePorts())
+            availablePorts.append(canonicalComPort(port.portName()));
+#endif
         QStringList knownPorts, otherPorts;
         for (const auto& name : availablePorts) {
             if (name.isEmpty() || name.compare(excluded, Qt::CaseInsensitive) == 0) continue;

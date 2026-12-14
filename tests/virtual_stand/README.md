@@ -36,3 +36,14 @@ NI-VISA и захват АЦП требуют отдельной проверк�
 запуском потока данных. Драйвер сохраняет снимок и нажимает штатную кнопку
 остановки. Для восстановления после аварии отдельный сценарий завершает
 процесс на той же границе, сохраняет журнал OFF и запускает приложение повторно.
+
+Запуск на Windows с Qt 6.8.3 и Python из PowerShell
+
+```powershell
+cmake -S . -B build/virtual -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=OFF -DBRP_ENABLE_MANUAL_TESTS=OFF -DBRP_COUNTER_SOURCE=baremetal -DBRP_VIRTUAL_STAND=ON
+cmake --build build/virtual --config Release --target brp_virtual_readiness
+python tests/virtual_stand/run.py build/virtual/Release/brp_virtual_readiness.exe readiness-evidence
+```
+
+Используйте новый каталог артефактов для каждого запуска. Linux выполняет
+первые четыре негативных сценария. Полная матрица использует Windows DLL ABI.

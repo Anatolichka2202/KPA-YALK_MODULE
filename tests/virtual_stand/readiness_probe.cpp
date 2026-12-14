@@ -57,6 +57,9 @@ int main(int argc, char** argv)
         window.grab().save(QDir::current().filePath(scenario + ".png"));
         if (!window.close()) return 7;
         owner.reset();
+        QFile closed(QDir::current().filePath("window-closed"));
+        if (!closed.open(QIODevice::WriteOnly)) return 8;
+        closed.close();
         if (!QThreadPool::globalInstance()->waitForDone(40000)) std::_Exit(6);
         app.processEvents();
         QFile report(QDir::current().filePath(scenario + ".txt"));

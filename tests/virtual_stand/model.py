@@ -28,10 +28,14 @@ class Supply:
 
     def scpi(self, command):
         if command == "*IDN?":
+            if self.fault == "silent-idn":
+                return None
             return f"AKIP,{self.model},{self.serial},virtual"
         if command == "OUTP?":
             return "ON" if self.enabled else "OFF"
         if command == "MEAS:VOLT?":
+            if self.fault == "malformed-voltage":
+                return "27.0V"
             return str(self.measured_voltage())
         if command == "MEAS:CURR?":
             return str(self.measured_voltage() / self.load_ohms)
@@ -63,14 +67,18 @@ class Stand:
         self.isd_fault = isd_fault
         self.routes = {}
         self.commands = []
+        self.on_after_close = False
 
     def request(self, target, command):
         with self.lock:
             reply = self.dispatch(target, command)
             self.commands.append((target, command, reply))
+            if command == "OUTP ON" and (self.trace.parent / "window-closed").exists():
+                self.on_after_close = True
             with self.trace.open("a", encoding="utf-8") as trace:
                 trace.write(json.dumps({"t": time.monotonic(), "target": target,
-                                        "command": command, "reply": reply}) + "\n")
+                                        "command": command, "reply": reply,
+                                        "on_after_close": self.on_after_close}) + "\n")
             return reply
 
     def dispatch(self, target, command):
@@ -114,8 +122,10 @@ class DeviceHandler(socketserver.StreamRequestHandler):
         wire = self.rfile.readline(512).decode("ascii").rstrip("\r\n")
         target, _, command = wire.partition(" ")
         reply = self.server.stand.request(target, command)
-        if reply is not None:
-            self.wfile.write((reply + "\n").encode("ascii"))
+        if reply is None:
+            time.sleep(2)
+            return
+        self.wfile.write((reply + "\n").encode("ascii"))
 
 
 class DeviceServer(socketserver.ThreadingTCPServer):
