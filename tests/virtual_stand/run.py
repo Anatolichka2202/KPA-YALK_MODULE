@@ -61,6 +61,14 @@ def scenarios(base):
                 "meter": True, "adc": True}
 
     yield "healthy", base, hardware(), ["ready"], True
+    yield "recheck-after-isd-loss", base, {**hardware(), "isd_fault": "bad-ack"}, ["recheck"], True
+    swapped = hardware(COM9=Supply("25240042", meter_node=True),
+                       COM14=Supply("23510413", load_ohms=60))
+    no_serials = re.sub(r'(?m)^  serial: ".*"$', '  serial: ""', base)
+    yield "blank-serial-swapped", no_serials, swapped, ["ready"], True
+    yield "active-disconnected-from-v7", base, hardware(COM14=Supply("NEW-ACTIVE")), [
+        "blocked", "Генератор тестового напряжения · ошибка",
+        "Функциональная идентификация источника не подтверждена"], True
     yield "initial-power", base, hardware(), ["power"], True
     yield "crash-recover", base, hardware(), ["power-crash"], True
     yield "crash-moved-com", base, hardware(), ["power-crash"], True
@@ -159,8 +167,22 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
                    QT_QPA_PLATFORM="offscreen", TU_REPORT_DIR=str(reports))
         with (scenario / "process.log").open("wb") as log:
             try:
-                code = subprocess.run([binary, name, *expectation], cwd=scenario, env=env,
-                                      stdout=log, stderr=subprocess.STDOUT, timeout=60).returncode
+                with subprocess.Popen([binary, name, *expectation], cwd=scenario, env=env,
+                                      stdout=log, stderr=subprocess.STDOUT) as process:
+                    try:
+                        if name == "recheck-after-isd-loss":
+                            deadline = time.monotonic() + 15
+                            while process.poll() is None and time.monotonic() < deadline:
+                                if (scenario / "recheck-requested").exists():
+                                    with stand.lock:
+                                        stand.isd_fault = ""
+                                    (scenario / "recheck-restored").touch()
+                                    break
+                                time.sleep(0.02)
+                        code = process.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        raise
             except subprocess.TimeoutExpired:
                 code = "timeout"
         if code == 42 and name.startswith("crash-") and pending.exists():
@@ -220,6 +242,13 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
     if name == "initial-power":
         passed = (passed and (scenario / "initial-power.png").is_file() and not pending.exists()
                   and ("COM9", "MEAS:CURR?", "0.45") in stand.commands)
+    if name == "blank-serial-swapped":
+        passed = passed and ("COM14", "VOLT:LIM 42.000", "OK") in stand.commands and not any(
+            command == "OUTP ON" for _, command, _ in stand.commands)
+    if name == "recheck-after-isd-loss":
+        passed = (passed and (scenario / "before-recheck.png").is_file()
+                  and ("ISD", "/type=3num=1val=0", "ERR no acknowledgement") in stand.commands
+                  and ("ISD", "/type=3num=1val=0", "OK") in stand.commands)
     if name == "isd-only":
         passed = passed and ("ISD", "TCP", "OK") in stand.commands
     if name == "legacy-counter-com":

@@ -65,12 +65,12 @@ private:
 };
 }
 
-extern "C" __declspec(dllexport) DWORD WINAPI GetDllVersion()
+extern "C" DWORD WINAPI GetDllVersion()
 {
     return CURRENT_VERSION_LUSBAPI;
 }
 
-extern "C" __declspec(dllexport) LPVOID WINAPI CreateLInstance(const char* name)
+extern "C" LPVOID WINAPI CreateLInstance(const char* name)
 {
     return name && std::strcmp(name, "e2010") == 0 ? static_cast<ILE2010*>(new Module) : nullptr;
 }

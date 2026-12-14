@@ -33,7 +33,8 @@ int main(int argc, char** argv)
     const bool powerCrash = explicitExpectation && arguments[2] == "power-crash";
     const bool power = explicitExpectation && (arguments[2] == "power" || powerCrash);
     const bool closeDuringCheck = explicitExpectation && arguments[2] == "close";
-    const bool ready = explicitExpectation && (arguments[2] == "ready" || power);
+    const bool recheck = explicitExpectation && arguments[2] == "recheck";
+    const bool ready = explicitExpectation && (arguments[2] == "ready" || power || recheck);
     const bool badConfig = scenario == "missing-profile" || scenario == "invalid-profile";
     const bool isdPresent = scenario == "isd-only";
     auto owner = std::make_unique<BrpTuWindow>(false);
@@ -64,10 +65,33 @@ int main(int argc, char** argv)
         return 0;
     }
     bool complete = false;
+    bool repeated = false;
     while (timer.elapsed() < 45000) {
         app.processEvents();
         const auto text = detail->text();
-        if (explicitExpectation) {
+        if (recheck && !repeated && state->text() == QStringLiteral("СТЕНД НЕ ГОТОВ")) {
+            if (!text.contains(QStringLiteral("ИСД · ошибка")) || start->isVisible()) return 11;
+            if (!window.grab().save(QDir::current().filePath("before-recheck.png"))) return 8;
+            QFile signal(QDir::current().filePath("recheck-requested"));
+            if (!signal.open(QIODevice::WriteOnly)) return 8;
+            signal.close();
+            const auto response = QDir::current().filePath("recheck-restored");
+            while (!QFile::exists(response) && timer.elapsed() < 15000) {
+                app.processEvents();
+                QThread::msleep(20);
+            }
+            if (!QFile::exists(response)) return 11;
+            QPushButton* retry = nullptr;
+            for (auto* button : window.findChildren<QPushButton*>()) {
+                if (button->text() == QStringLiteral("Повторить проверку") && button->isVisible()) {
+                    retry = button;
+                    break;
+                }
+            }
+            if (!retry || !retry->isEnabled()) return 11;
+            repeated = true;
+            retry->click();
+        } else if (explicitExpectation) {
             complete = state->text() == (ready ? QStringLiteral("СТЕНД ГОТОВ")
                                                : QStringLiteral("СТЕНД НЕ ГОТОВ"));
             for (int i = 3; i < arguments.size(); ++i)
@@ -89,7 +113,10 @@ int main(int argc, char** argv)
     const auto evidence = state->text() + QLatin1Char('\n') + detail->text();
     const auto report = QDir::current().filePath(scenario + ".txt");
     QFile output(report);
-    if (output.open(QIODevice::WriteOnly)) output.write(evidence.toUtf8());
+    if (output.open(QIODevice::WriteOnly)) {
+        output.write(evidence.toUtf8());
+        output.close();
+    }
     window.grab().save(QDir::current().filePath(scenario + ".png"));
     std::cout << evidence.toUtf8().constData() << std::endl;
     if (!QThreadPool::globalInstance()->waitForDone(5000)) {
