@@ -92,8 +92,12 @@ struct VisaInstrument::Impl
     {
         if (config.exactResource.empty() && config.resources.empty())
             throw std::invalid_argument("VISA resource list is empty");
+#ifdef BRP_VIRTUAL_STAND
+        library = LoadLibraryExW(L"brp_virtual_visa.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+#else
         library = LoadLibraryExW(L"visa64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!library) library = LoadLibraryExW(L"visa32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+#endif
         if (!library) throw std::runtime_error("NI-VISA runtime DLL не найден в System32");
         try {
             viOpenDefaultRM = load<OpenDefaultRmFn>("viOpenDefaultRM");

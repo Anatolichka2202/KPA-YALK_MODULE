@@ -1,5 +1,6 @@
-"""Run hardware-mode readiness against a private loopback endpoint."""
+"""Run hardware-mode readiness against isolated virtual devices."""
 import argparse
+from contextlib import contextmanager, ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -8,84 +9,175 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
+
+from model import DeviceHandler, DeviceServer, Stand, Supply
 
 
 class IsdHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        # The bootstrap only opens TCP. Unexpected commands must fail.
-        self.send_error(404)
-
-    def log_message(self, fmt, *args):
-        with self.server.trace.open("a", encoding="utf-8") as trace:
-            trace.write(fmt % args + "\n")
+        reply = self.server.stand.request("ISD", self.path)
+        if reply is None:
+            time.sleep(6)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(reply.encode("ascii"))
 
     def setup(self):
         super().setup()
-        self.log_message("TCP connection from %s", self.client_address)
+        self.server.stand.request("ISD", "TCP")
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+@contextmanager
+def serve(server):
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    try:
+        yield
+    finally:
+        server.shutdown()
+        worker.join()
+
+
+def scenarios(base):
+    yield "missing-profile", None, {}, [], False
+    yield "invalid-profile", "schema: 999\n", {}, [], False
+    absent = re.sub(r'(?m)^  serial: ".*"$', '  serial: "CI-ABSENT"', base)
+    yield "no-hardware", absent, {}, [], False
+    yield "isd-only", absent, {}, [], True
+    if os.name != "nt":
+        return
+
+    def hardware(**updates):
+        devices = {"COM9": Supply("23510413", load_ohms=60),
+                   "COM14": Supply("25240042", meter_node=True)}
+        devices.update(updates)
+        return {"supplies": {port: supply for port, supply in devices.items() if supply},
+                "meter": True, "adc": True}
+
+    yield "healthy", base, hardware(), ["ready"], True
+    yield "ports-swapped", base, hardware(COM9=Supply("25240042", meter_node=True),
+                                         COM14=Supply("23510413", load_ohms=60)), ["ready"], True
+    yield "legacy-counter-com", base, hardware(COM14=None, COM15=Supply("25240042", meter_node=True)), [
+        "blocked", "Генератор тестового напряжения · ошибка", "порт не обнаружен или зарезервирован для RS-485"], True
+    yield "replacement-both", base, hardware(COM9=Supply("NEW-MAIN", load_ohms=60),
+                                            COM14=Supply("NEW-ACTIVE", meter_node=True)), ["ready"], True
+    yield "replacement-active", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True)), ["ready"], True
+    yield "replacement-main", base, hardware(COM9=Supply("NEW-MAIN", load_ohms=60)), ["ready"], True
+    yield "no-load", base, hardware(COM9=Supply("NEW-MAIN")), [
+        "blocked", "Генератор питания · ошибка", "Функциональная идентификация источника не подтверждена"], True
+    yield "duplicate-serial", base, hardware(COM9=Supply("DUP"), COM14=Supply("DUP", meter_node=True)), [
+        "blocked", "Дублирован серийный номер"], True
+    yield "ambiguous-active", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True),
+                                            COM16=Supply("OTHER", meter_node=True)), [
+        "blocked", "Несколько источников подтвердили одну роль"], True
+    yield "candidate-error", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True),
+                                           COM16=Supply("BAD-OVP", fault="ignore-ovp")), [
+        "blocked", "не подтвердил OVP"], True
+    yield "missing-main", base, hardware(COM9=None), ["blocked", "Генератор питания · ошибка"], True
+    yield "missing-active", base, hardware(COM14=None), ["blocked", "Генератор тестового напряжения · ошибка"], True
+    yield "missing-adc", base, {**hardware(), "adc": False}, ["blocked", "Е20-10 · ошибка"], True
+    yield "invalid-v7", base, {**hardware(), "meter": "invalid"}, ["blocked", "Вольтметр · ошибка"], True
+    yield "missing-v7", base, {**hardware(), "meter": False}, ["blocked", "Вольтметр · ошибка"], True
+    yield "missing-isd", base, hardware(), ["blocked", "ИСД · ошибка", "Е20-10 · готово"], False
+    yield "isd-bad-ack", base, {**hardware(), "isd_fault": "bad-ack"}, [
+        "blocked", "ИСД · ошибка", "ИСД не подтвердил команду"], True
+
+
+def run_scenario(executable, scenario, name, contents, devices, expectation, listen):
+    scenario.mkdir()
+    install = scenario / "installation"
+    shutil.copytree(executable.parent / "data", install / "data")
+    binary = install / executable.name
+    shutil.copy2(executable, binary)
+    for dll in ("brp_virtual_visa.dll", "brp_virtual_adc.dll"):
+        source = executable.with_name(dll)
+        if source.exists():
+            shutil.copy2(source, install / dll)
+    config = install / "data" / "stand_brp.yaml"
+    config.unlink()
+    if contents is not None:
+        config.write_text(contents, encoding="utf-8")
+        shutil.copyfile(config, scenario / "profile-before.yaml")
+
+    stand = Stand(scenario / "commands.jsonl", **devices)
+    with ExitStack() as cleanup:
+        isd = cleanup.enter_context(ThreadingHTTPServer(
+            ("127.0.0.1", 0), IsdHandler, bind_and_activate=False))
+        isd.allow_reuse_address = False
+        if os.name == "nt":
+            isd.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        isd.server_bind()
+        isd.stand = stand
+        if listen:
+            isd.server_activate()
+            cleanup.enter_context(serve(isd))
+        rpc = cleanup.enter_context(DeviceServer(("127.0.0.1", 0), DeviceHandler))
+        rpc.stand = stand
+        cleanup.enter_context(serve(rpc))
+        env = dict(os.environ, BRP_VIRTUAL_ISD_PORT=str(isd.server_port),
+                   BRP_VIRTUAL_DEVICE_PORT=str(rpc.server_address[1]),
+                   QT_QPA_PLATFORM="offscreen")
+        with (scenario / "process.log").open("wb") as log:
+            try:
+                code = subprocess.run([binary, name, *expectation], cwd=scenario, env=env,
+                                      stdout=log, stderr=subprocess.STDOUT, timeout=60).returncode
+            except subprocess.TimeoutExpired:
+                code = "timeout"
+        # Confirm a saved replacement profile can be used without another ON trial.
+        if code == 0 and name.startswith("replacement-"):
+            before = len(stand.commands)
+            if "NEW-" not in config.read_text(encoding="utf-8"):
+                code = "profile-not-saved"
+            else:
+                replay = scenario / "replay"
+                replay.mkdir()
+                with (replay / "process.log").open("wb") as log:
+                    try:
+                        code = subprocess.run([binary, name, "ready"], cwd=replay, env=env,
+                                              stdout=log, stderr=subprocess.STDOUT,
+                                              timeout=60).returncode
+                    except subprocess.TimeoutExpired:
+                        code = "replay-timeout"
+                if any(command == "OUTP ON" for _, command, _ in stand.commands[before:]):
+                    code = "repeated-functional-trial"
+
+    if config.exists():
+        shutil.copyfile(config, scenario / "profile-after.yaml")
+    shutil.rmtree(install)
+    passed = (code == 0 and (scenario / f"{name}.txt").is_file()
+              and (scenario / f"{name}.png").is_file()
+              and all(not supply.enabled for supply in stand.supplies.values()))
+    if name == "isd-only":
+        passed = passed and ("ISD", "TCP", "OK") in stand.commands
+    if name == "legacy-counter-com":
+        passed = passed and not any(target == "COM15" for target, _, _ in stand.commands)
+    if name == "candidate-error":
+        # The healthy candidate exists. The check fails as soon as the bad
+        # candidate exhausts its retries, even if a candidate already passed.
+        passed = passed and sum(target == "COM16" and command == "VOLT:LIM?"
+                                for target, command, _ in stand.commands) == 2
+    return passed, code
 
 
 def run(executable, evidence):
-    data = executable.parent / "data"
-    original_profile = (data / "stand_brp.yaml").read_text(encoding="utf-8")
+    original_profile = (executable.parent / "data" / "stand_brp.yaml").read_text(encoding="utf-8")
     profile = re.sub(r"(?m)^  host:.*$", "  host: 127.0.0.1", original_profile)
-    profile = re.sub(r'(?m)^  serial: ".*"$', '  serial: "CI-NOT-A-REAL-DEVICE"', profile)
+    profile = re.sub(r"(?m)^  settle_timeout_ms:.*$", "  settle_timeout_ms: 650", profile)
     evidence.mkdir(parents=True, exist_ok=True)
     results = []
-    with ThreadingHTTPServer(("127.0.0.1", 0), IsdHandler,
-                             bind_and_activate=False) as server:
-        server.allow_reuse_address = False
-        if os.name == "nt":
-            server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        server.server_bind()
-        env = dict(os.environ, BRP_VIRTUAL_ISD_PORT=str(server.server_port),
-                   QT_QPA_PLATFORM="offscreen")
-        server.trace = evidence / "isd-trace.txt"
-        server.trace.write_text(f"Bound 127.0.0.1:{server.server_port}\n", encoding="utf-8")
-        for name, contents in (
-            ("missing-profile", None),
-            ("invalid-profile", "schema: 999\n"),
-            ("no-hardware", profile),
-            ("isd-only", profile),
-        ):
-            scenario = evidence / name
-            scenario.mkdir()
-            install = scenario / "installation"
-            shutil.copytree(data, install / "data")
-            binary = install / executable.name
-            shutil.copy2(executable, binary)
-            config = install / "data" / "stand_brp.yaml"
-            config.unlink()
-            if contents is not None:
-                config.write_text(contents, encoding="utf-8")
-                shutil.copyfile(config, scenario / "profile-before.yaml")
-            worker = None
-            try:
-                if name == "isd-only":
-                    server.server_activate()
-                    worker = threading.Thread(target=server.serve_forever)
-                    worker.start()
-                with (scenario / "process.log").open("wb") as log:
-                    completed = subprocess.run([binary, name], cwd=scenario, env=env,
-                                               stdout=log, stderr=subprocess.STDOUT, timeout=60)
-                code = completed.returncode
-            except subprocess.TimeoutExpired:
-                code = "timeout"
-            finally:
-                if worker is not None:
-                    server.shutdown()
-                    worker.join()
-                if config.exists():
-                    shutil.copyfile(config, scenario / "profile-after.yaml")
-                shutil.rmtree(install)
-            passed = (code == 0 and (scenario / f"{name}.txt").is_file()
-                      and (scenario / f"{name}.png").is_file())
-            if name == "isd-only":
-                passed = passed and "TCP connection" in server.trace.read_text(encoding="utf-8")
-            result = f"{name} {'PASS' if passed else 'FAIL'} exit={code}"
-            print(result, flush=True)
-            results.append((passed, result))
-            (evidence / "results.txt").write_text(
-                "".join(line + "\n" for _, line in results), encoding="utf-8")
+    for name, contents, devices, expectation, listen in scenarios(profile):
+        passed, code = run_scenario(executable, evidence / name, name, contents,
+                                    devices, expectation, listen)
+        result = f"{name} {'PASS' if passed else 'FAIL'} exit={code}"
+        print(result, flush=True)
+        results.append((passed, result))
+        (evidence / "results.txt").write_text(
+            "".join(line + "\n" for _, line in results), encoding="utf-8")
     return all(passed for passed, _ in results)
 
 

@@ -1,3 +1,6 @@
+#ifdef BRP_VIRTUAL_STAND
+#include "tests/virtual_stand/wire.h"
+#endif
 #include "hardware/akip1160.h"
 
 #include <QByteArray>
@@ -49,8 +52,18 @@ public:
     {
         QElapsedTimer exchangeClock;
         exchangeClock.start();
+#ifndef BRP_VIRTUAL_STAND
         std::unique_ptr<QSerialPort> temporary;
+#endif
         try {
+#ifdef BRP_VIRTUAL_STAND
+            const auto response = virtual_stand::exchange(
+                QByteArray::fromStdString(config_.portName + " " + command),
+                static_cast<int>(config_.timeoutMilliseconds));
+            if (response.isEmpty() || response.startsWith("ERR "))
+                throw std::runtime_error(response.isEmpty() ? "Empty SCPI reply" : response.toStdString());
+            return expectReply ? response.trimmed().toStdString() : std::string{};
+#else
             if (!keepSession_ || !port_ || !port_->isOpen()) {
                 auto opened = std::make_unique<QSerialPort>(QString::fromStdString(config_.portName));
                 opened->setBaudRate(config_.baudRate);
@@ -104,6 +117,7 @@ public:
             if (reply.trimmed().isEmpty())
                 throw std::runtime_error("AKIP-1160/6 empty SCPI reply");
             return reply.trimmed().toStdString();
+#endif
         } catch (const std::exception& error) {
             // После нарушения обмена не переиспользуем открытый порт.
             port_.reset();

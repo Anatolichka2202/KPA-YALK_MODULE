@@ -192,7 +192,11 @@ bool E2010SampleSource::open()
 {
     if (open_.load()) return true;
 
+#ifdef BRP_VIRTUAL_STAND
+    lusbapiDll_ = LoadLibraryExW(L"brp_virtual_adc.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+#else
     lusbapiDll_ = LoadLibraryA("Lusbapi64.dll");
+#endif
     if (!lusbapiDll_) {
         notifyError("E2010: failed to load Lusbapi64.dll");
         return false;

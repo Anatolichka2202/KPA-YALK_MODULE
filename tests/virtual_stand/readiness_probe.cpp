@@ -23,10 +23,13 @@ int main(int argc, char** argv)
 {
     QApplication app(argc, argv);
     QStandardPaths::setTestModeEnabled(true);
-    QApplication::setApplicationName("BRP-readiness-probe");
     QApplication::setOrganizationName("BRP-isolated-CI");
-    if (argc != 2) return 2;
-    const QString scenario = QString::fromLocal8Bit(argv[1]);
+    const auto arguments = app.arguments();
+    if (arguments.size() < 2) return 2;
+    const QString scenario = arguments[1];
+    QApplication::setApplicationName("BRP-readiness-" + scenario);
+    const bool explicitExpectation = arguments.size() >= 3;
+    const bool ready = explicitExpectation && arguments[2] == "ready";
     const bool badConfig = scenario == "missing-profile" || scenario == "invalid-profile";
     const bool isdPresent = scenario == "isd-only";
     BrpTuWindow window(false);
@@ -48,7 +51,13 @@ int main(int argc, char** argv)
     while (timer.elapsed() < 45000) {
         app.processEvents();
         const auto text = detail->text();
-        if (state->text() == QStringLiteral("СТЕНД НЕ ГОТОВ")) {
+        if (explicitExpectation) {
+            complete = state->text() == (ready ? QStringLiteral("СТЕНД ГОТОВ")
+                                               : QStringLiteral("СТЕНД НЕ ГОТОВ"));
+            for (int i = 3; i < arguments.size(); ++i)
+                complete = complete && text.contains(arguments[i]);
+            if (complete) break;
+        } else if (state->text() == QStringLiteral("СТЕНД НЕ ГОТОВ")) {
             if (badConfig)
                 complete = text.contains(QStringLiteral("Конфигурация · ошибка"));
             else
@@ -72,6 +81,6 @@ int main(int argc, char** argv)
         std::_Exit(6);
     }
     app.processEvents();
-    if (!complete || start->isVisible()) return 5;
+    if (!complete || start->isVisible() != ready) return 5;
     return 0;
 }
