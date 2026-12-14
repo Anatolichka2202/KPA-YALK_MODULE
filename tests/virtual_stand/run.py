@@ -1,5 +1,6 @@
 """Run hardware-mode readiness against isolated virtual devices."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import threading
 import time
+import traceback
 
 from model import DeviceHandler, DeviceServer, Stand, Supply
 
@@ -219,8 +221,10 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
                 stand.supplies["COM17"] = stand.supplies.pop("COM9")
             replay = scenario / "replay"
             replay.mkdir()
-            expected = ["blocked", "COM9", "Генератор питания · ошибка"] if moved else ["ready"]
+            expected = ["blocked", "ERR device unavailable", "Генератор питания · ошибка"] if moved else ["ready"]
             code = invoke(binary, name, expected, replay, env, stand)
+            if moved and ("COM9", "*IDN?", "ERR device unavailable") not in stand.commands[before:]:
+                code = "stale-port-not-probed"
             if pending.exists() != moved:
                 code = "unexpected-off-record"
             if any(command == "OUTP ON" for _, command, _ in stand.commands[before:]):
@@ -254,7 +258,7 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
         passed = passed and pending.exists() and sum(
             command == "OUTP ON" for _, command, _ in stand.commands) == 1
     if name == "initial-power":
-        passed = (passed and (scenario / "initial-power.png").is_file() and not pending.exists()
+        passed = (passed and (scenario / "power-verified.png").is_file() and not pending.exists()
                   and ("COM9", "MEAS:CURR?", "0.45") in stand.commands)
     if name == "healthy":
         passed = passed and ("ADC", "SET 1 0 10000", "OK") in stand.commands
@@ -286,20 +290,30 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
     return passed, code
 
 
-def run(executable, evidence):
+def run(executable, evidence, jobs):
     original_profile = (executable.parent / "data" / "stand_brp.yaml").read_text(encoding="utf-8")
     profile = re.sub(r"(?m)^  host:.*$", "  host: 127.0.0.1", original_profile)
     profile = re.sub(r"(?m)^  settle_timeout_ms:.*$", "  settle_timeout_ms: 650", profile)
     evidence.mkdir(parents=True, exist_ok=True)
+    def execute(case):
+        name, contents, devices, expectation, listen = case
+        directory = evidence / name
+        try:
+            passed, code = run_scenario(executable, directory, name, contents,
+                                        devices, expectation, listen)
+        except Exception:
+            directory.mkdir(exist_ok=True)
+            (directory / "harness-error.txt").write_text(traceback.format_exc(), encoding="utf-8")
+            passed, code = False, "harness-error"
+        return passed, f"{name} {'PASS' if passed else 'FAIL'} exit={code}"
+
     results = []
-    for name, contents, devices, expectation, listen in scenarios(profile):
-        passed, code = run_scenario(executable, evidence / name, name, contents,
-                                    devices, expectation, listen)
-        result = f"{name} {'PASS' if passed else 'FAIL'} exit={code}"
-        print(result, flush=True)
-        results.append((passed, result))
-        (evidence / "results.txt").write_text(
-            "".join(line + "\n" for _, line in results), encoding="utf-8")
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for passed, result in pool.map(execute, scenarios(profile)):
+            print(result, flush=True)
+            results.append((passed, result))
+            (evidence / "results.txt").write_text(
+                "".join(line + "\n" for _, line in results), encoding="utf-8")
     return all(passed for passed, _ in results)
 
 
@@ -307,5 +321,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("evidence", type=Path)
+    parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args()
-    raise SystemExit(0 if run(args.executable.resolve(), args.evidence.resolve()) else 1)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    raise SystemExit(0 if run(args.executable.resolve(), args.evidence.resolve(), args.jobs) else 1)

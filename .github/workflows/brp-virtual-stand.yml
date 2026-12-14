@@ -35,7 +35,7 @@ jobs:
           cmake --build build/virtual --config Release --target brp_virtual_readiness --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run isolated hardware-mode scenarios
-        run: python tests/virtual_stand/run.py build/virtual/Release/brp_virtual_readiness.exe readiness-evidence
+        run: python tests/virtual_stand/run.py build/virtual/Release/brp_virtual_readiness.exe readiness-evidence --jobs 3
       - uses: actions/upload-artifact@v4
         if: always()
         with:
