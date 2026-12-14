@@ -24,6 +24,7 @@ jobs:
           modules: qtserialport
           cache: true
       - name: Build operator application and isolated probe
+        id: build
         shell: pwsh
         run: |
           cmake -S . -B build/operator -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=OFF -DBRP_ENABLE_MANUAL_TESTS=OFF -DBRP_COUNTER_SOURCE=baremetal
@@ -34,7 +35,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build/virtual --config Release --target brp_virtual_readiness --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the healthy stand and first power before the fault matrix
+        id: smoke
+        run: python tests/virtual_stand/run.py build/virtual/Release/brp_virtual_readiness.exe readiness-smoke --scenario healthy --scenario initial-power --jobs 2
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.smoke.outcome != 'skipped' }}
+        with:
+          name: brp-readiness-smoke-evidence
+          path: readiness-smoke/
       - name: Run isolated hardware-mode scenarios
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python tests/virtual_stand/run.py build/virtual/Release/brp_virtual_readiness.exe readiness-evidence --jobs 3
       - uses: actions/upload-artifact@v4
         if: always()

@@ -136,7 +136,7 @@ int main(int argc, char** argv)
             QThread::msleep(20);
         }
         if (!window.property("virtualStandPowerVerified").toBool()) return 9;
-        if (!window.grab().save(QDir::current().filePath("initial-power.png"))) return 8;
+        if (!window.grab().save(QDir::current().filePath("power-verified.png"))) return 8;
         if (powerCrash) std::_Exit(42);
         auto* stop = action(window, "tuStopAction");
         if (!stop || !stop->isEnabled()) return 10;

@@ -290,11 +290,18 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
     return passed, code
 
 
-def run(executable, evidence, jobs):
+def run(executable, evidence, jobs, selected):
     original_profile = (executable.parent / "data" / "stand_brp.yaml").read_text(encoding="utf-8")
     profile = re.sub(r"(?m)^  host:.*$", "  host: 127.0.0.1", original_profile)
     profile = re.sub(r"(?m)^  settle_timeout_ms:.*$", "  settle_timeout_ms: 650", profile)
+    cases = list(scenarios(profile))
+    if selected:
+        unknown = set(selected) - {case[0] for case in cases}
+        if unknown:
+            raise SystemExit("Unavailable scenarios: " + ", ".join(sorted(unknown)))
+        cases = [case for case in cases if case[0] in selected]
     evidence.mkdir(parents=True, exist_ok=True)
+
     def execute(case):
         name, contents, devices, expectation, listen = case
         directory = evidence / name
@@ -309,7 +316,7 @@ def run(executable, evidence, jobs):
 
     results = []
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        for passed, result in pool.map(execute, scenarios(profile)):
+        for passed, result in pool.map(execute, cases):
             print(result, flush=True)
             results.append((passed, result))
             (evidence / "results.txt").write_text(
@@ -322,7 +329,8 @@ if __name__ == "__main__":
     parser.add_argument("executable", type=Path)
     parser.add_argument("evidence", type=Path)
     parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--scenario", action="append")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    raise SystemExit(0 if run(args.executable.resolve(), args.evidence.resolve(), args.jobs) else 1)
+    raise SystemExit(0 if run(args.executable.resolve(), args.evidence.resolve(), args.jobs, args.scenario) else 1)
