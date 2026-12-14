@@ -55,7 +55,8 @@ int main(int argc, char** argv)
                 complete = text.contains(QStringLiteral("Е20-10 · ошибка"))
                     && text.contains(QStringLiteral("Вольтметр · ошибка"))
                     && text.contains(isdPresent ? QStringLiteral("ИСД · готово") : QStringLiteral("ИСД · ошибка"))
-                    && text.contains(QStringLiteral("Генератор питания · ошибка"));
+                    && text.contains(QStringLiteral("Генератор питания · не проверено"))
+                    && text.contains(isdPresent ? QStringLiteral("Генератор тестового напряжения · ошибка") : QStringLiteral("Генератор тестового напряжения · не проверено"));
             if (complete) break;
         }
         QThread::msleep(20);
