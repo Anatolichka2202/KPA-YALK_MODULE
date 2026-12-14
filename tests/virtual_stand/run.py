@@ -214,6 +214,9 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
         env = dict(os.environ, BRP_VIRTUAL_ISD_PORT=str(isd.server_port),
                    BRP_VIRTUAL_DEVICE_PORT=str(rpc.server_address[1]),
                    QT_QPA_PLATFORM="offscreen", TU_REPORT_DIR=str(reports))
+        if os.name == "nt":
+            env.setdefault("QT_QPA_FONTDIR", str(Path(os.environ["SystemRoot"]) / "Fonts"))
+
         code = invoke(binary, name, expectation, scenario, env, stand)
         if code == 42 and name.startswith("crash-") and pending.exists():
             before = len(stand.commands)
