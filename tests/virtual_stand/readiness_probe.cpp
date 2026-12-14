@@ -11,6 +11,7 @@
 #include <QDir>
 #include <iostream>
 #include <cstdlib>
+#include <memory>
 
 static QPushButton* action(QWidget& root, const char* property)
 {
@@ -29,10 +30,14 @@ int main(int argc, char** argv)
     const QString scenario = arguments[1];
     QApplication::setApplicationName("BRP-readiness-" + scenario);
     const bool explicitExpectation = arguments.size() >= 3;
-    const bool ready = explicitExpectation && arguments[2] == "ready";
+    const bool powerCrash = explicitExpectation && arguments[2] == "power-crash";
+    const bool power = explicitExpectation && (arguments[2] == "power" || powerCrash);
+    const bool closeDuringCheck = explicitExpectation && arguments[2] == "close";
+    const bool ready = explicitExpectation && (arguments[2] == "ready" || power);
     const bool badConfig = scenario == "missing-profile" || scenario == "invalid-profile";
     const bool isdPresent = scenario == "isd-only";
-    BrpTuWindow window(false);
+    auto owner = std::make_unique<BrpTuWindow>(false);
+    auto& window = *owner;
     window.resize(1440, 900);
     window.show();
     app.processEvents();
@@ -47,6 +52,17 @@ int main(int argc, char** argv)
     check->click();
     QElapsedTimer timer;
     timer.start();
+    if (closeDuringCheck) {
+        window.grab().save(QDir::current().filePath(scenario + ".png"));
+        if (!window.close()) return 7;
+        owner.reset();
+        if (!QThreadPool::globalInstance()->waitForDone(40000)) std::_Exit(6);
+        app.processEvents();
+        QFile report(QDir::current().filePath(scenario + ".txt"));
+        if (!report.open(QIODevice::WriteOnly)) return 8;
+        report.write("Window destroyed while readiness worker was active\n");
+        return 0;
+    }
     bool complete = false;
     while (timer.elapsed() < 45000) {
         app.processEvents();
@@ -82,5 +98,21 @@ int main(int argc, char** argv)
     }
     app.processEvents();
     if (!complete || start->isVisible() != ready) return 5;
+    if (power) {
+        start->click();
+        timer.restart();
+        while (!window.property("virtualStandPowerVerified").toBool() && timer.elapsed() < 15000) {
+            app.processEvents();
+            QThread::msleep(20);
+        }
+        if (!window.property("virtualStandPowerVerified").toBool()) return 9;
+        if (!window.grab().save(QDir::current().filePath("initial-power.png"))) return 8;
+        if (powerCrash) std::_Exit(42);
+        auto* stop = action(window, "tuStopAction");
+        if (!stop || !stop->isEnabled()) return 10;
+        stop->click();
+        if (!QThreadPool::globalInstance()->waitForDone(10000)) std::_Exit(6);
+        app.processEvents();
+    }
     return 0;
 }

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -60,6 +61,31 @@ def scenarios(base):
                 "meter": True, "adc": True}
 
     yield "healthy", base, hardware(), ["ready"], True
+    yield "initial-power", base, hardware(), ["power"], True
+    yield "crash-recover", base, hardware(), ["power-crash"], True
+    yield "crash-moved-com", base, hardware(), ["power-crash"], True
+    yield "busy-instance", base, hardware(), [
+        "blocked", "Управление питанием занято другим экземпляром БРП"], True
+    yield "close-during-probe", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True)), ["close"], True
+    yield "unexpected-com-device", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True),
+                                                 COM8=Supply("GPS", model="SERIAL-GPS")), ["ready"], True
+    yield "ovp-readback", base, hardware(COM14=Supply("25240042", meter_node=True, fault="ignore-ovp")), [
+        "blocked", "Генератор питания · готово", "Генератор тестового напряжения · ошибка",
+        "не подтвердил OVP"], True
+    yield "ocp-readback", base, hardware(COM14=Supply("25240042", meter_node=True, fault="ignore-ocp")), [
+        "blocked", "Генератор питания · готово", "Генератор тестового напряжения · ошибка",
+        "не подтвердил OCP"], True
+    yield "voltage-readback", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True, fault="ignore-voltage")), [
+        "blocked", "не подтвердил напряжение"], True
+    yield "on-readback", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True, fault="ignore-on")), [
+        "blocked", "не подтвердил включение выхода"], True
+    yield "off-readback", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True, fault="ignore-off")), [
+        "blocked", "аварийный OFF не подтверждён"], True
+    yield "settling", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True, settle=0.25)), ["ready"], True
+    yield "isd-timeout", base, {**hardware(), "isd_fault": "timeout"}, [
+        "blocked", "ИСД · ошибка"], True
+    yield "read-only-profile", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True)), [
+        "blocked", "Конфигурация · ошибка"], True
     yield "ports-swapped", base, hardware(COM9=Supply("25240042", meter_node=True),
                                          COM14=Supply("23510413", load_ohms=60)), ["ready"], True
     yield "legacy-counter-com", base, hardware(COM14=None, COM15=Supply("25240042", meter_node=True)), [
@@ -90,7 +116,7 @@ def scenarios(base):
 
 def run_scenario(executable, scenario, name, contents, devices, expectation, listen):
     scenario.mkdir()
-    install = scenario / "installation"
+    install = scenario / "Перенос БРП" if name == "ports-swapped" else scenario / "installation"
     shutil.copytree(executable.parent / "data", install / "data")
     binary = install / executable.name
     shutil.copy2(executable, binary)
@@ -103,7 +129,16 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
     if contents is not None:
         config.write_text(contents, encoding="utf-8")
         shutil.copyfile(config, scenario / "profile-before.yaml")
+        if name == "read-only-profile":
+            config.chmod(stat.S_IREAD)
 
+    reports = scenario / "application-reports"
+    reports.mkdir()
+    pending = reports / "brp-pending-power-off.json"
+    if name == "busy-instance":
+        # QLockFile metadata for a live, competing process on this host.
+        (reports / "brp-power.lock").write_text(
+            f"{os.getpid()}\npython.exe\n{socket.gethostname()}\n", encoding="utf-8")
     stand = Stand(scenario / "commands.jsonl", **devices)
     with ExitStack() as cleanup:
         isd = cleanup.enter_context(ThreadingHTTPServer(
@@ -121,13 +156,33 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
         cleanup.enter_context(serve(rpc))
         env = dict(os.environ, BRP_VIRTUAL_ISD_PORT=str(isd.server_port),
                    BRP_VIRTUAL_DEVICE_PORT=str(rpc.server_address[1]),
-                   QT_QPA_PLATFORM="offscreen")
+                   QT_QPA_PLATFORM="offscreen", TU_REPORT_DIR=str(reports))
         with (scenario / "process.log").open("wb") as log:
             try:
                 code = subprocess.run([binary, name, *expectation], cwd=scenario, env=env,
                                       stdout=log, stderr=subprocess.STDOUT, timeout=60).returncode
             except subprocess.TimeoutExpired:
                 code = "timeout"
+        if code == 42 and name.startswith("crash-") and pending.exists():
+            before = len(stand.commands)
+            shutil.copyfile(pending, scenario / "off-before-restart.json")
+            moved = name == "crash-moved-com"
+            if moved:
+                stand.supplies["COM17"] = stand.supplies.pop("COM9")
+            replay = scenario / "replay"
+            replay.mkdir()
+            expected = ["blocked", "COM9", "Генератор питания · ошибка"] if moved else ["ready"]
+            with (replay / "process.log").open("wb") as log:
+                try:
+                    code = subprocess.run([binary, name, *expected], cwd=replay, env=env,
+                                          stdout=log, stderr=subprocess.STDOUT,
+                                          timeout=60).returncode
+                except subprocess.TimeoutExpired:
+                    code = "replay-timeout"
+            if pending.exists() != moved:
+                code = "unexpected-off-record"
+            if any(command == "OUTP ON" for _, command, _ in stand.commands[before:]):
+                code = "unexpected-on-during-recovery"
         # Confirm a saved replacement profile can be used without another ON trial.
         if code == 0 and name.startswith("replacement-"):
             before = len(stand.commands)
@@ -148,10 +203,23 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
 
     if config.exists():
         shutil.copyfile(config, scenario / "profile-after.yaml")
+        if name == "read-only-profile":
+            config.chmod(stat.S_IREAD | stat.S_IWRITE)
     shutil.rmtree(install)
     passed = (code == 0 and (scenario / f"{name}.txt").is_file()
-              and (scenario / f"{name}.png").is_file()
-              and all(not supply.enabled for supply in stand.supplies.values()))
+              and (scenario / f"{name}.png").is_file())
+    live_outputs = {port for port, supply in stand.supplies.items() if supply.enabled}
+    expected_live = {"off-readback": {"COM14"}, "crash-moved-com": {"COM17"}}
+    passed = passed and live_outputs == expected_live.get(name, set())
+    if name == "read-only-profile":
+        passed = passed and (scenario / "profile-before.yaml").read_bytes() == (
+            scenario / "profile-after.yaml").read_bytes()
+    if name == "off-readback":
+        passed = passed and pending.exists() and sum(
+            command == "OUTP ON" for _, command, _ in stand.commands) == 1
+    if name == "initial-power":
+        passed = (passed and (scenario / "initial-power.png").is_file() and not pending.exists()
+                  and ("COM9", "MEAS:CURR?", "0.45") in stand.commands)
     if name == "isd-only":
         passed = passed and ("ISD", "TCP", "OK") in stand.commands
     if name == "legacy-counter-com":

@@ -3285,7 +3285,14 @@ struct BrpTuWindow::Impl {
                     .arg(result.state.measuredCurrentA, 0, 'f', 3);
                 page->appendPowerSample(result.state, std::nullopt);
                 const auto event = runPowerProfile->external ? "POWER_EXTERNAL" : "POWER_ON";
-                if (recordPower(event, message, RunVerdict::Ok)) startFormalInterface();
+                if (recordPower(event, message, RunVerdict::Ok)) {
+#ifdef BRP_VIRTUAL_STAND
+                    // The readiness probe stops after verified first power, before capture.
+                    window.setProperty("virtualStandPowerVerified", true);
+#else
+                    startFormalInterface();
+#endif
+                }
                 else endSession(QStringLiteral("Не удалось сохранить состояние питания БРП."), RunVerdict::Error);
             }
         });
