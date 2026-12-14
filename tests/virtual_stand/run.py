@@ -70,7 +70,7 @@ def scenarios(base):
     yield "blank-serial-swapped", no_serials, swapped, ["ready"], True
     yield "active-disconnected-from-v7", base, hardware(COM14=Supply("NEW-ACTIVE")), [
         "blocked", "Генератор тестового напряжения · ошибка",
-        "Функциональная идентификация источника не подтверждена"], True
+        "В7: уровень не установился в окне точки"], True
     yield "initial-power", base, hardware(), ["power"], True
     yield "crash-recover", base, hardware(), ["power-crash"], True
     yield "crash-moved-com", base, hardware(), ["power-crash"], True
@@ -105,7 +105,9 @@ def scenarios(base):
     yield "legacy-counter-com", base, hardware(COM14=None, COM15=Supply("25240042", meter_node=True)), [
         "blocked", "Генератор тестового напряжения · ошибка", "порт не обнаружен или зарезервирован для RS-485"], True
     yield "replacement-both", base, hardware(COM9=Supply("NEW-MAIN", load_ohms=60),
-                                            COM14=Supply("NEW-ACTIVE", meter_node=True)), ["ready"], True
+                                            COM14=Supply("NEW-ACTIVE", meter_node=True)), [
+        "blocked", "Генератор тестового напряжения · ошибка",
+        "В7: уровень не установился в окне точки"], True
     yield "replacement-active", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True)), ["ready"], True
     yield "replacement-main", base, hardware(COM9=Supply("NEW-MAIN", load_ohms=60)), ["ready"], True
     yield "no-load", base, hardware(COM9=Supply("NEW-MAIN")), [
@@ -230,7 +232,7 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
             if any(command == "OUTP ON" for _, command, _ in stand.commands[before:]):
                 code = "unexpected-on-during-recovery"
         # Confirm a saved replacement profile can be used without another ON trial.
-        if code == 0 and name.startswith("replacement-"):
+        if code == 0 and name in ("replacement-main", "replacement-active"):
             before = len(stand.commands)
             if "NEW-" not in config.read_text(encoding="utf-8"):
                 code = "profile-not-saved"
@@ -251,9 +253,16 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
     live_outputs = {port for port, supply in stand.supplies.items() if supply.enabled}
     expected_live = {"off-readback": {"COM14"}, "crash-moved-com": {"COM17"}}
     passed = passed and live_outputs == expected_live.get(name, set())
-    if name == "read-only-profile":
+    if name in ("read-only-profile", "replacement-both", "active-disconnected-from-v7",
+                "duplicate-serial", "ambiguous-active"):
         passed = passed and (scenario / "profile-before.yaml").read_bytes() == (
             scenario / "profile-after.yaml").read_bytes()
+    if name in ("active-disconnected-from-v7", "replacement-both"):
+        failed_candidate = "COM14" if name == "active-disconnected-from-v7" else "COM9"
+        attempts = [command for target, command, _ in stand.commands
+                    if target == failed_candidate and command in ("OUTP ON", "OUTP OFF")]
+        passed = passed and attempts == ["OUTP ON", "OUTP OFF"] * 2
+        passed = passed and not any(command == "VOLT 27.000" for _, command, _ in stand.commands)
     if name == "off-readback":
         passed = passed and pending.exists() and sum(
             command == "OUTP ON" for _, command, _ in stand.commands) == 1

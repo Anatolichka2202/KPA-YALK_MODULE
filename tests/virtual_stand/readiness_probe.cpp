@@ -111,6 +111,8 @@ int main(int argc, char** argv)
                     && text.contains(isdPresent ? QStringLiteral("Генератор тестового напряжения · ошибка") : QStringLiteral("Генератор тестового напряжения · не проверено"));
             if (complete) break;
         }
+        if ((!recheck || repeated) && (state->text() == QStringLiteral("СТЕНД ГОТОВ")
+            || state->text() == QStringLiteral("СТЕНД НЕ ГОТОВ"))) break;
         QThread::msleep(20);
     }
     const auto evidence = state->text() + QLatin1Char('\n') + detail->text();
