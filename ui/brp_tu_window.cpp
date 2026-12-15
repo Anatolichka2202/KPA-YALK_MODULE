@@ -1,5 +1,6 @@
 #ifdef BRP_VIRTUAL_STAND
 #include "tests/virtual_stand/wire.h"
+#include "tests/virtual_stand/stream.h"
 #endif
 #include "brp_tu_window.h"
 #include "app/tu_report_writer.h"
@@ -3289,6 +3290,7 @@ struct BrpTuWindow::Impl {
 #ifdef BRP_VIRTUAL_STAND
                     // The readiness probe stops after verified first power, before capture.
                     window.setProperty("virtualStandPowerVerified", true);
+                    if (qEnvironmentVariableIsSet("BRP_VIRTUAL_RUNTIME")) startFormalInterface();
 #else
                     startFormalInterface();
 #endif
@@ -5073,6 +5075,12 @@ struct BrpTuWindow::Impl {
                     adcConfig["fifo_poll_ms"] = "500";
                 if (currentStage < 0 && adcChannel && adcChannel->currentIndex() >= 0)
                     adcConfig["channel"] = std::to_string(adcChannel->currentData().toInt());
+#ifdef BRP_VIRTUAL_STAND
+                if (qEnvironmentVariableIsSet("BRP_VIRTUAL_RUNTIME")) {
+                    source = virtual_stand::createStream();
+                    if (!source->open()) throw std::runtime_error("Virtual ADC stream did not open");
+                } else
+#endif
                 source = createE2010SampleSource(adcConfig);
             }
 

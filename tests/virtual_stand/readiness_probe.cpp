@@ -33,10 +33,12 @@ int main(int argc, char** argv)
     const bool explicitExpectation = arguments.size() >= 3;
     const bool powerCrash = explicitExpectation && arguments[2] == "power-crash";
     const bool powerV7 = explicitExpectation && arguments[2] == "power-v7-recover";
+    const QString runtime = explicitExpectation && arguments[2].startsWith("runtime-")
+        ? arguments[2].mid(8) : QString{};
     const bool power = explicitExpectation && (arguments[2] == "power" || powerCrash || powerV7);
     const bool closeDuringCheck = explicitExpectation && arguments[2] == "close";
     const bool recheck = explicitExpectation && arguments[2] == "recheck";
-    const bool ready = explicitExpectation && (arguments[2] == "ready" || power || recheck);
+    const bool ready = explicitExpectation && (arguments[2] == "ready" || power || recheck || !runtime.isEmpty());
     const bool badConfig = scenario == "missing-profile" || scenario == "invalid-profile";
     const bool isdPresent = scenario == "isd-only";
     auto owner = std::make_unique<BrpTuWindow>(false);
@@ -132,6 +134,43 @@ int main(int argc, char** argv)
     }
     app.processEvents();
     if (!complete || start->isVisible() != ready) return 5;
+    if (!runtime.isEmpty()) {
+        auto* result = window.findChild<QLabel*>("brpCompletionVerdict");
+        auto* cause = window.findChild<QLabel*>("brpCompletionCause");
+        auto* retry = window.findChild<QPushButton*>("brpRetryStage");
+        auto* stop = action(window, "tuStopAction");
+        auto* point = action(window, "brpPointAction");
+        if (!result || !cause || !retry || !stop || !point) return 13;
+        start->click();
+        timer.restart();
+        bool stopped = false;
+        bool retried = false;
+        while (timer.elapsed() < 145000) {
+            app.processEvents();
+            if (result->isVisible() || (runtime == "close" && !window.isVisible())) break;
+            if (!stopped && QFile::exists("runtime-stimulus-on")) {
+                if (runtime == "stop") { stop->click(); stopped = true; }
+                if (runtime == "close") { window.close(); stopped = true; }
+                if (runtime == "crash") std::_Exit(42);
+            }
+            if (retry->isVisible() && retry->isEnabled() && runtime == "v7-offline" && !retried) {
+                window.grab().save("runtime-pause.png");
+                QFile restored("runtime-v7-restored");
+                if (!restored.open(QIODevice::WriteOnly)) return 8;
+                restored.close();
+                retry->click();
+                retried = true;
+            }
+            if (point->isVisible() && point->isEnabled()) point->click();
+            QThread::msleep(20);
+        }
+        QFile final("runtime-result.txt");
+        if (!final.open(QIODevice::WriteOnly)) return 8;
+        final.write((result->text() + '\n' + cause->text()).toUtf8());
+        if (window.isVisible()) window.grab().save("runtime-result.png");
+        if (runtime == "close") return stopped && !window.isVisible() ? 0 : 14;
+        return result->isVisible() && (runtime != "v7-offline" || retried) ? 0 : 14;
+    }
     if (power) {
         start->click();
         timer.restart();

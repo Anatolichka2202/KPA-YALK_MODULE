@@ -57,7 +57,7 @@ class Supply:
 
 
 class Stand:
-    def __init__(self, trace, supplies=None, meter=False, adc=False, isd_fault=""):
+    def __init__(self, trace, supplies=None, meter=False, adc=False, isd_fault="", runtime=""):
         self.trace = trace
         self.lock = threading.Lock()
         self.supplies = supplies or {}
@@ -70,11 +70,39 @@ class Stand:
         self.routes = {}
         self.commands = []
         self.on_after_close = False
+        self.runtime = runtime
+        self.stream_open = False
+        self.hub_online = True
+        self.frame_polls = 0
+        self.runtime_fault_triggered = False
+        self.hub_return = None
+
+    def relay(self, number):
+        return bool(self.routes.get(("2", str(number)), 0))
+
+    def source_voltage(self):
+        return sum(s.measured_voltage() for s in self.supplies.values() if s.meter_node)
+
+    def channel_levels(self):
+        voltage = self.source_voltage()
+        analog = [(1,5,3.3), (2,6,3.3), (3,7,3.3), (4,8,3.3),
+                  (9,13,40), (10,14,40), (41,45,40)]
+        values = [round(min(1, voltage / scale) * 1023) if self.relay(signal)
+                  and self.relay(return_path) else 0 for signal, return_path, scale in analog]
+        values += [int(voltage > 7 and self.relay(signal) and self.relay(return_path))
+                   for signal, return_path in ((34,38), (33,37))]
+        values += [int(not self.relay(relay)) for relay in (25,26,27,28,30,29)]
+        return " ".join(map(str, values))
 
     def request(self, target, command):
         with self.lock:
             reply = self.dispatch(target, command)
+            if (target, command) == ("STREAM", "INPUTS") and reply and not reply.startswith("ERR"):
+                return reply
             self.commands.append((target, command, reply))
+            if (self.stream_open and command == "OUTP ON" and target in self.supplies
+                    and self.supplies[target].meter_node):
+                (self.trace.parent / "runtime-stimulus-on").touch()
             if command == "OUTP ON" and (self.trace.parent / "window-closed").exists():
                 self.on_after_close = True
             with self.trace.open("a", encoding="utf-8") as trace:
@@ -84,8 +112,31 @@ class Stand:
             return reply
 
     def dispatch(self, target, command):
+        if self.hub_return is not None and time.monotonic() >= self.hub_return:
+            self.hub_online = True
+            self.stream_open = False
+            self.hub_return = None
         if target == "PORTS":
-            return " ".join(self.supplies)
+            return " ".join(self.supplies) if self.hub_online else ""
+        if target != "ISD" and not self.hub_online:
+            return "ERR hub offline"
+        if target == "STREAM" and self.runtime:
+            if command == "OPEN" and not self.stream_open:
+                self.stream_open = True
+                return "OK"
+            if command == "CLOSE":
+                self.stream_open = False
+                return "OK"
+            if command == "INPUTS" and self.stream_open:
+                self.frame_polls += 1
+                if self.runtime in ("hub-loss", "adc-loss") and self.frame_polls == 60:
+                    self.runtime_fault_triggered = True
+                    if self.runtime == "hub-loss":
+                        self.hub_online = False
+                        self.hub_return = time.monotonic() + 8
+                        return "ERR hub offline"
+                    return "ERR ADC disconnected"
+                return self.channel_levels()
         if target == "ISD":
             if command in ("TCP", "/"):
                 return "OK"
@@ -112,8 +163,13 @@ class Stand:
                     return None
                 if self.meter == "invalid":
                     return "OVERLOAD"
-                return str(sum(s.measured_voltage() for s in self.supplies.values()
-                               if s.meter_node and not self.routes.get(("2", "1"), 0)))
+                if self.runtime in ("v7-once", "v7-offline") and self.stream_open and any(
+                        supply.enabled and supply.meter_node for supply in self.supplies.values()):
+                    if not self.runtime_fault_triggered or (self.runtime == "v7-offline"
+                            and not (self.trace.parent / "runtime-v7-restored").exists()):
+                        self.runtime_fault_triggered = True
+                        return None
+                return str(self.source_voltage() if self.runtime or not self.relay(1) else 0.0)
         if target == "ADC" and self.adc:
             if command == "OPEN 0" and not self.adc_open:
                 self.adc_open = True

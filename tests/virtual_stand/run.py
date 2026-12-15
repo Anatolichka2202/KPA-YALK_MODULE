@@ -1,5 +1,6 @@
 """Run hardware-mode readiness against isolated virtual devices."""
 import argparse
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -63,6 +64,12 @@ def scenarios(base):
                 "meter": True, "adc": True}
 
     yield "healthy", base, hardware(), ["ready"], True
+    runtime_profile = re.sub(r"(?m)^  settle_timeout_ms:.*$", "  settle_timeout_ms: 2500", base)
+    runtime_profile = re.sub(r"(?m)^  timeout_ms:.*$", "  timeout_ms: 750", runtime_profile)
+    for mode in ("full", "v7-once", "v7-offline", "stop", "close", "crash", "adc-loss", "hub-loss"):
+        yield ("run-" + mode, runtime_profile, {**hardware(), "runtime": mode},
+               ["runtime-" + mode], True)
+
     yield "both-akip-already-on", base, hardware(
         COM9=Supply("NEW-MAIN", load_ohms=60, enabled=True, voltage=27, ovp=35, ocp=1.5),
         COM14=Supply("NEW-ACTIVE", meter_node=True, enabled=True, voltage=2, ovp=18, ocp=0.8)), [
@@ -179,7 +186,7 @@ def invoke(binary, name, expectation, directory, env, stand):
                 stand.isd_fault = ""
             (directory / "recheck-restored").touch()
         try:
-            code = process.wait(timeout=60)
+            code = process.wait(timeout=160 if expectation and expectation[0].startswith("runtime-") else 60)
             if name == "busy-instance" and holder.wait(timeout=20) != 0:
                 return "lock-holder-failed"
             return code
@@ -229,7 +236,18 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
         if os.name == "nt":
             env.setdefault("QT_QPA_FONTDIR", str(Path(os.environ["SystemRoot"]) / "Fonts"))
 
+        if stand.runtime:
+            env["BRP_VIRTUAL_RUNTIME"] = "1"
         code = invoke(binary, name, expectation, scenario, env, stand)
+        if stand.runtime == "crash" and code == 42 and pending.exists():
+            shutil.copyfile(pending, scenario / "off-before-restart.json")
+            stand.stream_open = False
+            env.pop("BRP_VIRTUAL_RUNTIME")
+            restored = scenario / "replay"
+            restored.mkdir()
+            code = invoke(binary, name, ["ready"], restored, env, stand)
+            if pending.exists():
+                code = "off-journal-not-cleared"
         if code == 42 and name.startswith("crash-") and pending.exists():
             before = len(stand.commands)
             shutil.copyfile(pending, scenario / "off-before-restart.json")
@@ -268,7 +286,26 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
     live_outputs = {port for port, supply in stand.supplies.items() if supply.enabled}
     expected_live = {"off-readback": {"COM14"}, "crash-moved-com": {"COM17"},
                      "both-akip-already-on": {"COM9", "COM14"}}
+    if stand.runtime == "hub-loss" and pending.exists():
+        expected_live[name] = {"COM9"}
     passed = passed and live_outputs == expected_live.get(name, set())
+    if stand.runtime:
+        reports_json = list(reports.glob("TU_*.json"))
+        passed = passed and bool(reports_json) and ("STREAM", "OPEN", "OK") in stand.commands
+        if reports_json:
+            report = json.loads(reports_json[0].read_text(encoding="utf-8"))
+            steps = report["steps"]
+            if stand.runtime in ("full", "v7-once", "v7-offline"):
+                passed = (passed and len(steps) > 30 and report["verdict"] == "OK"
+                          and all(step["verdict"] == "OK" for step in steps))
+            elif stand.runtime in ("adc-loss", "hub-loss"):
+                passed = passed and stand.runtime_fault_triggered and report["verdict"] == "ERROR"
+            elif stand.runtime == "crash":
+                passed = passed and (scenario / "off-before-restart.json").is_file()
+        if stand.runtime in ("v7-once", "v7-offline"):
+            passed = passed and stand.runtime_fault_triggered and ("V7", "CLEAR", "OK") in stand.commands
+        if stand.runtime == "v7-offline":
+            passed = passed and (scenario / "runtime-pause.png").is_file()
     if name in ("read-only-profile", "replacement-both", "active-disconnected-from-v7",
                 "duplicate-serial", "ambiguous-active"):
         passed = passed and (scenario / "profile-before.yaml").read_bytes() == (
