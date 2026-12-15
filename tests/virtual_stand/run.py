@@ -136,8 +136,10 @@ def scenarios(base):
         "blocked", "Конфигурация · ошибка"], True
     yield "ports-swapped", base, hardware(COM9=Supply("25240042", meter_node=True),
                                          COM14=Supply("23510413", load_ohms=60)), ["ready"], True
-    yield "legacy-counter-com", base, hardware(COM14=None, COM15=Supply("25240042", meter_node=True)), [
-        "blocked", "Генератор тестового напряжения · ошибка", "порт не обнаружен или зарезервирован для RS-485"], True
+    yield "legacy-counter-com", base, hardware(
+        COM14=None, COM15=Supply("25240042", meter_node=True)), ["ready"], True
+    yield "legacy-counter-com-main", base, hardware(
+        COM9=None, COM15=Supply("23510413", load_ohms=60)), ["power"], True
     yield "replacement-both", base, hardware(COM9=Supply("NEW-MAIN", load_ohms=60),
                                             COM14=Supply("NEW-ACTIVE", meter_node=True)), [
         "blocked", "Генератор тестового напряжения · ошибка",
@@ -427,8 +429,14 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
                   and ("ISD", "/type=3num=1val=0", "OK") in stand.commands)
     if name == "isd-only":
         passed = passed and ("ISD", "TCP", "OK") in stand.commands
-    if name == "legacy-counter-com":
-        passed = passed and not any(target == "COM15" for target, _, _ in stand.commands)
+    if name in ("legacy-counter-com", "legacy-counter-com-main"):
+        role = "akip" if name.endswith("-main") else "stimulus_akip"
+        saved = (scenario / "profile-after.yaml").read_text(encoding="utf-8")
+        passed = passed and ("COM15", "*IDN?", f"AKIP,AKIP-1160/6,"
+                             f"{devices['supplies']['COM15'].serial},virtual") in stand.commands
+        passed = passed and re.search(rf"(?m)^{role}:\r?\n(?:  [^\n]*\n)*?  port: COM15\s*$", saved) is not None
+        if role == "akip":
+            passed = passed and ("COM15", "MEAS:CURR?", "0.45") in stand.commands
     if name == "candidate-error":
         # The healthy candidate exists. The check fails as soon as the bad
         # candidate exhausts its retries, even if a candidate already passed.
@@ -457,7 +465,6 @@ def run(executable, evidence, jobs, selected):
         "replacement-both": "Отрицательный замер одного кандидата прерывает поиск ролей",
         "candidate-error": "Отказ одного кандидата прерывает поиск ролей",
         "blank-serial-swapped": "Пустые SN допускают ошибочное назначение по COM",
-        "legacy-counter-com": "Старый COM счётчика исключён из поиска АКИП",
         "close-during-probe": "После закрытия окна отправляется пробный ON",
         "run-adc-loss": "При потере потока требуется новый запуск маршрута",
         "run-hub-loss": "Станция завершает прогон, отдельный запуск восстанавливает OFF",

@@ -532,6 +532,11 @@ QString canonicalComPort(QString port)
     return port;
 }
 
+QString reservedCounterPort(const QString& rs485)
+{
+    return BRP_COUNTER_BAREMETAL ? QString{} : canonicalComPort(rs485);
+}
+
 QString counterPortError(const QString& port)
 {
     if (port.isEmpty()) return QStringLiteral("Выберите COM-порт RS-485.");
@@ -578,11 +583,12 @@ tu::hardware::AkipConfig locatePendingOffDevice(const tu::hardware::AkipConfig& 
     const auto oldPort = canonicalComPort(QString::fromStdString(recorded.portName));
     if (!ports.contains(oldPort, Qt::CaseInsensitive)) ports.prepend(oldPort);
 
+    const auto excluded = reservedCounterPort(rs485);
     QStringList matches;
     for (const auto& entry : ports) {
         const auto port = canonicalComPort(entry);
         if (port.isEmpty() || matches.contains(port, Qt::CaseInsensitive)
-            || (!BRP_COUNTER_BAREMETAL && port.compare(canonicalComPort(rs485), Qt::CaseInsensitive) == 0))
+            || port.compare(excluded, Qt::CaseInsensitive) == 0)
             continue;
         auto candidate = recorded;
         candidate.portName = port.toStdString();
@@ -610,7 +616,7 @@ YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, Q
                               QHash<QString, QString>* observed = nullptr)
 {
     auto resolved = YAML::Clone(profile);
-    const auto excluded = canonicalComPort(rs485);
+    const auto excluded = reservedCounterPort(rs485);
     QStringList preferred;
     std::vector<const char*> unresolved;
     for (const char* key : {"akip", "stimulus_akip"}) {
@@ -679,7 +685,8 @@ YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, Q
             candidates.sort(Qt::CaseInsensitive);
             if (!candidates.isEmpty()) details.append(candidates);
             else details << QStringLiteral("%1: %2").arg(port,
-                probeResults.value(port, QStringLiteral("порт не обнаружен или зарезервирован для RS-485")));
+                probeResults.value(port, excluded.compare(port, Qt::CaseInsensitive) == 0
+                    ? QStringLiteral("порт зарезервирован для RS-485") : QStringLiteral("порт не обнаружен")));
         }
         *diagnostic = details.join(QStringLiteral("\n"));
     }
@@ -699,7 +706,7 @@ void verifyStimulusSupplyOff(const YAML::Node& profile, const QString& rs485, bo
     if (port.isEmpty() && !stimulus["serial"].as<std::string>("").empty())
         throw std::runtime_error("Генератор тестового напряжения не найден по модели и серийному номеру.");
     if (port.isEmpty() || identity.empty() || port.compare(mainPort, Qt::CaseInsensitive) == 0
-        || port.compare(canonicalComPort(rs485), Qt::CaseInsensitive) == 0)
+        || port.compare(reservedCounterPort(rs485), Qt::CaseInsensitive) == 0)
         throw std::runtime_error("Для генератора тестового напряжения требуется отдельный COM-порт и модель прибора.");
 
     tu::hardware::Akip1160 supply(akipDevice(stimulus), true);
@@ -1242,7 +1249,7 @@ BrpPowerProfile loadPowerProfile(const YAML::Node& stand, const QString& rs485)
     if (port.isEmpty() && !power["serial"].as<std::string>("").empty())
         throw std::runtime_error("Генератор питания не найден по модели и серийному номеру.");
     if (port.isEmpty()) throw std::runtime_error("Укажите COM-порт АКИП в профиле БРП.");
-    if (canonicalComPort(rs485).compare(port, Qt::CaseInsensitive) == 0)
+    if (reservedCounterPort(rs485).compare(port, Qt::CaseInsensitive) == 0)
         throw std::runtime_error("АКИП и RS-485 требуют разных COM-портов.");
     profile.device = akipDevice(power);
     if (profile.device.expectedIdentity.empty()) throw std::runtime_error("В профиле АКИП отсутствует модель прибора.");
@@ -1536,7 +1543,7 @@ PowerTelemetry readPowerTelemetry(const YAML::Node& profile, const QString& rs48
                 if (!devices[index]) throw std::runtime_error("Порт не настроен");
                 const auto port = canonicalComPort(
                     QString::fromStdString(devices[index]["port"].as<std::string>()));
-                if (port.isEmpty() || port.compare(canonicalComPort(rs485), Qt::CaseInsensitive) == 0
+                if (port.isEmpty() || port.compare(reservedCounterPort(rs485), Qt::CaseInsensitive) == 0
                     || (index == 1 && port.compare(mainPort, Qt::CaseInsensitive) == 0))
                     throw std::runtime_error("Нужен отдельный COM-порт");
                 if (index == 0) mainPort = port;
