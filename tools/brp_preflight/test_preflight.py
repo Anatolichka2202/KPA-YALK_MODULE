@@ -122,6 +122,16 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual({item.port for item in devices}, {"COM9", "COM15"})
         self.assertEqual([call.args[0] for call in serial_probe.call_args_list], ["COM9", "COM4", "COM15"])
 
+    def test_adjacent_installation_takes_precedence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "data").mkdir()
+            (root / "data/stand_brp.yaml").write_bytes(SEED)
+            (root / "tu_app.exe").touch()
+            with patch("brp_preflight.sys.frozen", True, create=True), \
+                 patch("brp_preflight.sys.executable", str(root / "BRP-Setup.exe")):
+                self.assertEqual(installation(), root.resolve())
+
     def test_folder_executable_and_shortcut(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

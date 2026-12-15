@@ -69,6 +69,10 @@ def installation(path=None):
         raise Blocked(f"Нужны {EXE} и {PROFILE} в комплекте поставки: {path}")
 
     tool_directory = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+    # A launcher placed in the selected delivery takes priority over
+    # other installed copies and artifacts left from older releases.
+    if (tool_directory / EXE).is_file() and (tool_directory / PROFILE).is_file():
+        return tool_directory
     roots = [Path.cwd(), tool_directory]
     if os.name == "nt":
         roots.append(Path("C:/Orbita"))
@@ -290,13 +294,26 @@ def prepare_station(status, directory=None):
         if updates:
             backup_and_replace(profile, raw, changed)
     status("Подготовка завершена. Запускаю БРП")
-    if getattr(sys, "frozen", False):
-        # PyInstaller adds its private DLL directory to the search path.
-        # The separate Qt application must load its own libraries.
-        import ctypes
-        ctypes.windll.kernel32.SetDllDirectoryW(None)
-    subprocess.Popen([str(directory / EXE)], cwd=directory)
-    return directory
+    child = launch_brp(directory)
+    try:
+        code = child.wait(timeout=1.5)
+    except subprocess.TimeoutExpired:
+        return directory
+    raise Blocked(f"БРП закрылся при запуске (код {code}). Проверьте комплект программы.")
+
+
+def launch_brp(directory):
+    if not getattr(sys, "frozen", False):
+        return subprocess.Popen([str(directory / EXE)], cwd=directory)
+
+    # The Qt application must load its own libraries, not the launcher's DLLs.
+    import ctypes
+    set_directory = ctypes.windll.kernel32.SetDllDirectoryW
+    set_directory(None)
+    try:
+        return subprocess.Popen([str(directory / EXE)], cwd=directory)
+    finally:
+        set_directory(sys._MEIPASS)
 
 
 def power_settings(config, roles):
