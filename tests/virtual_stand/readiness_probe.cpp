@@ -37,7 +37,7 @@ int main(int argc, char** argv)
         ? arguments[2].mid(8) : QString{};
     const bool power = explicitExpectation && (arguments[2] == "power" || powerCrash || powerV7);
     const bool closeDuringCheck = explicitExpectation && arguments[2] == "close";
-    const bool recheck = explicitExpectation && arguments[2] == "recheck";
+    const bool recheck = explicitExpectation && arguments[2].startsWith("recheck");
     const bool ready = explicitExpectation && (arguments[2] == "ready" || power || recheck || !runtime.isEmpty());
     const bool badConfig = scenario == "missing-profile" || scenario == "invalid-profile";
     const bool isdPresent = scenario == "isd-only";
@@ -77,7 +77,9 @@ int main(int argc, char** argv)
         app.processEvents();
         const auto text = detail->text();
         if (recheck && !repeated && state->text() == QStringLiteral("СТЕНД НЕ ГОТОВ")) {
-            if (!text.contains(QStringLiteral("ИСД · ошибка")) || start->isVisible()) return 11;
+            const auto component = arguments[2] == "recheck-hub"
+                ? QStringLiteral("Вольтметр · ошибка") : QStringLiteral("ИСД · ошибка");
+            if (!text.contains(component) || start->isVisible()) return 11;
             if (!window.grab().save(QDir::current().filePath("before-recheck.png"))) return 8;
             QFile signal(QDir::current().filePath("recheck-requested"));
             if (!signal.open(QIODevice::WriteOnly)) return 8;
@@ -145,15 +147,16 @@ int main(int argc, char** argv)
         timer.restart();
         bool stopped = false;
         bool retried = false;
+        const bool requiresRetry = runtime == "v7-offline" || runtime == "isd-ack-lost";
         while (timer.elapsed() < 145000) {
             app.processEvents();
-            if (result->isVisible() || (runtime == "close" && !window.isVisible())) break;
+            if (runtime == "close" ? !window.isVisible() : result->isVisible()) break;
             if (!stopped && QFile::exists("runtime-stimulus-on")) {
                 if (runtime == "stop") { stop->click(); stopped = true; }
                 if (runtime == "close") { window.close(); stopped = true; }
                 if (runtime == "crash") std::_Exit(42);
             }
-            if (retry->isVisible() && retry->isEnabled() && runtime == "v7-offline" && !retried) {
+            if (retry->isVisible() && retry->isEnabled() && requiresRetry && !retried) {
                 window.grab().save("runtime-pause.png");
                 QFile restored("runtime-v7-restored");
                 if (!restored.open(QIODevice::WriteOnly)) return 8;
@@ -169,7 +172,7 @@ int main(int argc, char** argv)
         final.write((result->text() + '\n' + cause->text()).toUtf8());
         if (window.isVisible()) window.grab().save("runtime-result.png");
         if (runtime == "close") return stopped && !window.isVisible() ? 0 : 14;
-        return result->isVisible() && (runtime != "v7-offline" || retried) ? 0 : 14;
+        return result->isVisible() && (!requiresRetry || retried) ? 0 : 14;
     }
     if (power) {
         start->click();

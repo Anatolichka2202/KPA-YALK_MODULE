@@ -64,9 +64,22 @@ def scenarios(base):
                 "meter": True, "adc": True}
 
     yield "healthy", base, hardware(), ["ready"], True
+    yield "usb-hub-late", base, {**hardware(), "hub_online": False}, ["recheck-hub"], True
+    for main_on, active_on in ((True, False), (False, True), (True, True)):
+        name = f"known-outputs-{int(main_on)}{int(active_on)}"
+        expected = ["blocked", "Генератор тестового напряжения · ошибка"] if active_on else ["ready"]
+        yield name, base, hardware(
+            COM9=Supply("23510413", load_ohms=60, voltage=27, enabled=main_on),
+            COM14=Supply("25240042", meter_node=True, voltage=1, enabled=active_on)), expected, True
+    yield "isd-partial-baseline", base, {**hardware(), "isd_fault": "partial-ack"}, [
+        "blocked", "ИСД · ошибка"], True
+    yield "ambiguous-main", base, hardware(COM9=Supply("NEW-MAIN", load_ohms=60),
+                                           COM16=Supply("OTHER-MAIN", load_ohms=50)), [
+        "blocked", "Несколько источников подтвердили одну роль"], True
+
     runtime_profile = re.sub(r"(?m)^  settle_timeout_ms:.*$", "  settle_timeout_ms: 2500", base)
     runtime_profile = re.sub(r"(?m)^  timeout_ms:.*$", "  timeout_ms: 750", runtime_profile)
-    for mode in ("full", "v7-once", "v7-offline", "stop", "close", "crash", "adc-loss", "hub-loss"):
+    for mode in ("full", "v7-once", "v7-offline", "stop", "close", "crash", "adc-loss", "hub-loss", "hub-moved", "isd-ack-lost", "akip-off-stuck"):
         yield ("run-" + mode, runtime_profile, {**hardware(), "runtime": mode},
                ["runtime-" + mode], True)
 
@@ -180,10 +193,11 @@ def invoke(binary, name, expectation, directory, env, stand):
             if not wait_for(holder, lambda: ("ISD", "/type=3num=1val=0", "OK") in stand.commands):
                 return "lock-holder-did-not-start"
         process = cleanup.enter_context(probe(binary, name, expectation, directory, env))
-        if expectation == ["recheck"] and wait_for(
+        if expectation and expectation[0].startswith("recheck") and wait_for(
                 process, (directory / "recheck-requested").exists):
             with stand.lock:
                 stand.isd_fault = ""
+                stand.hub_online = True
             (directory / "recheck-restored").touch()
         try:
             code = process.wait(timeout=160 if expectation and expectation[0].startswith("runtime-") else 60)
@@ -239,15 +253,31 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
         if stand.runtime:
             env["BRP_VIRTUAL_RUNTIME"] = "1"
         code = invoke(binary, name, expectation, scenario, env, stand)
-        if stand.runtime == "crash" and code == 42 and pending.exists():
-            shutil.copyfile(pending, scenario / "off-before-restart.json")
-            stand.stream_open = False
-            env.pop("BRP_VIRTUAL_RUNTIME")
-            restored = scenario / "replay"
-            restored.mkdir()
-            code = invoke(binary, name, ["ready"], restored, env, stand)
+        recover_crash = stand.runtime == "crash" and code == 42
+        recover_hub = stand.runtime.startswith("hub-") and code == 0
+        if recover_crash or recover_hub:
             if pending.exists():
-                code = "off-journal-not-cleared"
+                shutil.copyfile(pending, scenario / "off-before-restart.json")
+            else:
+                code = "missing-off-journal"
+            if code != "missing-off-journal":
+                before = len(stand.commands)
+                moved = stand.runtime == "hub-moved"
+                with stand.lock:
+                    stand.hub_online = True
+                    stand.stream_open = False
+                    if moved:
+                        stand.supplies["COM17"] = stand.supplies.pop("COM9")
+                        stand.supplies["COM18"] = stand.supplies.pop("COM14")
+                env.pop("BRP_VIRTUAL_RUNTIME")
+                restored = scenario / "replay"
+                restored.mkdir()
+                expected = ["blocked", "ERR device unavailable"] if moved else ["ready"]
+                code = invoke(binary, name, expected, restored, env, stand)
+                if pending.exists() != moved:
+                    code = "unexpected-off-journal-after-return"
+                if any(command == "OUTP ON" for _, command, _ in stand.commands[before:]):
+                    code = "unexpected-on-during-recovery"
         if code == 42 and name.startswith("crash-") and pending.exists():
             before = len(stand.commands)
             shutil.copyfile(pending, scenario / "off-before-restart.json")
@@ -286,8 +316,12 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
     live_outputs = {port for port, supply in stand.supplies.items() if supply.enabled}
     expected_live = {"off-readback": {"COM14"}, "crash-moved-com": {"COM17"},
                      "both-akip-already-on": {"COM9", "COM14"}}
-    if stand.runtime == "hub-loss" and pending.exists():
-        expected_live[name] = {"COM9"}
+    if name.startswith("known-outputs-"):
+        expected_live[name] = {port for port, bit in zip(("COM9", "COM14"), name[-2:]) if bit == "1"}
+    if stand.runtime == "hub-moved":
+        expected_live[name] = {"COM17", "COM18"}
+    if stand.runtime == "akip-off-stuck":
+        expected_live[name] = {"COM14"}
     passed = passed and live_outputs == expected_live.get(name, set())
     if stand.runtime:
         reports_json = list(reports.glob("TU_*.json"))
@@ -295,17 +329,25 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
         if reports_json:
             report = json.loads(reports_json[0].read_text(encoding="utf-8"))
             steps = report["steps"]
-            if stand.runtime in ("full", "v7-once", "v7-offline"):
+            if stand.runtime in ("full", "v7-once", "v7-offline", "isd-ack-lost"):
                 passed = (passed and len(steps) > 30 and report["verdict"] == "OK"
                           and all(step["verdict"] == "OK" for step in steps))
-            elif stand.runtime in ("adc-loss", "hub-loss"):
+            elif stand.runtime in ("adc-loss", "hub-loss", "hub-moved", "akip-off-stuck"):
                 passed = passed and stand.runtime_fault_triggered and report["verdict"] == "ERROR"
             elif stand.runtime == "crash":
                 passed = passed and (scenario / "off-before-restart.json").is_file()
         if stand.runtime in ("v7-once", "v7-offline"):
             passed = passed and stand.runtime_fault_triggered and ("V7", "CLEAR", "OK") in stand.commands
-        if stand.runtime == "v7-offline":
-            passed = passed and (scenario / "runtime-pause.png").is_file()
+        if stand.runtime in ("v7-offline", "isd-ack-lost"):
+            passed = (passed and stand.runtime_fault_triggered
+                      and (scenario / "runtime-pause.png").is_file())
+        if stand.runtime in ("stop", "close"):
+            passed = (passed and report["verdict"] == "ABORTED"
+                      and (scenario / "runtime-stimulus-on").is_file())
+        if stand.runtime == "akip-off-stuck":
+            passed = passed and pending.exists() and sum(
+                target == "COM14" and command == "OUTP ON"
+                for target, command, _ in stand.commands) == 1
     if name in ("read-only-profile", "replacement-both", "active-disconnected-from-v7",
                 "duplicate-serial", "ambiguous-active"):
         passed = passed and (scenario / "profile-before.yaml").read_bytes() == (
@@ -344,6 +386,15 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
         passed = (passed and ("V7", "CLOSE", "OK") in commands[failed:cleared]
                   and ("V7", "OPEN", "OK") in commands[failed:cleared]
                   and not any(row[:2] == ("COM9", "OUTP OFF") for row in commands[failed:recovered]))
+    if name == "usb-hub-late":
+        passed = (passed and (scenario / "before-recheck.png").is_file()
+                  and ("V7", "FIND", "ERR hub offline") in stand.commands
+                  and ("ADC", "OPEN 0", "OK") in stand.commands)
+    if name == "isd-partial-baseline":
+        paths = [(command, reply) for target, command, reply in stand.commands if target == "ISD"]
+        passed = (passed and ("/type=3num=7val=0", "OK") in paths
+                  and ("/type=3num=8val=0", "ERR no acknowledgement") in paths
+                  and not any(command == "OUTP ON" for _, command, _ in stand.commands))
     if name == "healthy":
         passed = passed and ("ADC", "SET 1 0 10000", "OK") in stand.commands
         passed = passed and ("ADC", "CLOSE", "OK") in stand.commands
@@ -385,6 +436,25 @@ def run(executable, evidence, jobs, selected):
             raise SystemExit("Unavailable scenarios: " + ", ".join(sorted(unknown)))
         cases = [case for case in cases if case[0] in selected]
     evidence.mkdir(parents=True, exist_ok=True)
+    gaps = {
+        "known-outputs-10": "Готовность оставляет управляемый основной выход ON",
+        "known-outputs-01": "Включённый активный источник блокирует готовность",
+        "known-outputs-11": "Программа оставляет оба выхода в исходном ON",
+        "both-akip-already-on": "При новых SN поиск ролей прекращается без OFF",
+        "akip-ramp-before-v7": "В7 опрашивается до фактического замера АКИП",
+        "replacement-both": "Отрицательный замер одного кандидата прерывает поиск ролей",
+        "candidate-error": "Отказ одного кандидата прерывает поиск ролей",
+        "blank-serial-swapped": "Пустые SN допускают ошибочное назначение по COM",
+        "legacy-counter-com": "Старый COM счётчика исключён из поиска АКИП",
+        "crash-moved-com": "Восстановление OFF обращается к старому COM",
+        "close-during-probe": "После закрытия окна отправляется пробный ON",
+        "run-adc-loss": "При потере потока требуется новый запуск маршрута",
+        "run-hub-loss": "Станция завершает прогон, отдельный запуск восстанавливает OFF",
+        "run-hub-moved": "После возврата USB с новыми COM восстановление OFF блокируется",
+    }
+    selected_gaps = {case[0]: gaps[case[0]] for case in cases if case[0] in gaps}
+    (evidence / "station-gaps.json").write_text(
+        json.dumps(selected_gaps, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     def execute(case):
         name, contents, devices, expectation, listen = case

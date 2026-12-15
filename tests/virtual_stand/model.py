@@ -20,11 +20,16 @@ class Supply:
     enabled_at: float = 0.0
     settle: float = 0.0
     fault: str = ""
+    ramp: float = 0.0
 
     def measured_voltage(self):
         if not self.enabled or time.monotonic() - self.enabled_at < self.settle:
             return 0.0
-        return min(self.voltage, self.ovp, self.ocp * self.load_ohms)
+        level = min(self.voltage, self.ovp, self.ocp * self.load_ohms)
+        if self.ramp:
+            elapsed = time.monotonic() - self.enabled_at - self.settle
+            level *= min(1.0, max(0.0, elapsed / self.ramp))
+        return level
 
     def scpi(self, command):
         if command == "*IDN?":
@@ -57,7 +62,7 @@ class Supply:
 
 
 class Stand:
-    def __init__(self, trace, supplies=None, meter=False, adc=False, isd_fault="", runtime=""):
+    def __init__(self, trace, supplies=None, meter=False, adc=False, isd_fault="", runtime="", hub_online=True):
         self.trace = trace
         self.lock = threading.Lock()
         self.supplies = supplies or {}
@@ -72,10 +77,8 @@ class Stand:
         self.on_after_close = False
         self.runtime = runtime
         self.stream_open = False
-        self.hub_online = True
-        self.frame_polls = 0
+        self.hub_online = hub_online
         self.runtime_fault_triggered = False
-        self.hub_return = None
 
     def relay(self, number):
         return bool(self.routes.get(("2", str(number)), 0))
@@ -112,10 +115,6 @@ class Stand:
             return reply
 
     def dispatch(self, target, command):
-        if self.hub_return is not None and time.monotonic() >= self.hub_return:
-            self.hub_online = True
-            self.stream_open = False
-            self.hub_return = None
         if target == "PORTS":
             return " ".join(self.supplies) if self.hub_online else ""
         if target != "ISD" and not self.hub_online:
@@ -128,12 +127,11 @@ class Stand:
                 self.stream_open = False
                 return "OK"
             if command == "INPUTS" and self.stream_open:
-                self.frame_polls += 1
-                if self.runtime in ("hub-loss", "adc-loss") and self.frame_polls == 60:
+                if (self.runtime in ("hub-loss", "hub-moved", "adc-loss") and not self.runtime_fault_triggered
+                        and (self.trace.parent / "runtime-stimulus-on").exists()):
                     self.runtime_fault_triggered = True
-                    if self.runtime == "hub-loss":
+                    if self.runtime.startswith("hub-"):
                         self.hub_online = False
-                        self.hub_return = time.monotonic() + 8
                         return "ERR hub offline"
                     return "ERR ADC disconnected"
                 return self.channel_levels()
@@ -145,6 +143,12 @@ class Stand:
                 return "ERR unsupported route"
             kind, channel, value, work = match.groups()
             self.routes[kind, channel] = int(value) if work != "0" else 0
+            if (self.runtime == "isd-ack-lost" and self.stream_open and kind == "2"
+                    and value == "1" and not self.runtime_fault_triggered):
+                self.runtime_fault_triggered = True
+                return None
+            if self.isd_fault == "partial-ack":
+                return "ERR no acknowledgement" if command == "/type=3num=8val=0" else "OK"
             return {"bad-ack": "ERR no acknowledgement", "timeout": None}.get(
                 self.isd_fault, "OK")
         if target == "V7" and self.meter:
@@ -181,7 +185,12 @@ class Stand:
                 if command in ("LOAD", "DESCRIPTION", "GET", "STOP", "SET 1 0 10000"):
                     return "OK"
         if target in self.supplies:
-            return self.supplies[target].scpi(command)
+            supply = self.supplies[target]
+            if (self.runtime == "akip-off-stuck" and self.stream_open and supply.enabled
+                    and supply.meter_node and command == "OUTP OFF"):
+                self.runtime_fault_triggered = True
+                return "OK"
+            return supply.scpi(command)
         return "ERR device unavailable"
 
 
