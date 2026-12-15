@@ -219,10 +219,15 @@ PowerState Akip1160::readState() const
 PowerState Akip1160::readOutput() const
 {
     PowerState state;
-    state.measuredVoltageV = serial_->measuredVoltage();
+    state.measuredVoltageV = measuredVoltage();
     state.measuredCurrentA = serial_->measuredCurrent();
     state.outputEnabled = serial_->outputEnabled();
     return state;
+}
+
+double Akip1160::measuredVoltage() const
+{
+    return serial_->measuredVoltage();
 }
 
 bool Akip1160::outputEnabled() const

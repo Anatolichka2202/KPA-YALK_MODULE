@@ -172,7 +172,8 @@ unsigned standDryRelay(unsigned nominal, bool swapServiceContacts) noexcept;
 // Отмена возвращает false. Таймаут или потеря выхода прерывают операцию до захвата.
 bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
                           const std::atomic_bool& cancelled, unsigned timeoutMs,
-                          unsigned pollMs, unsigned consecutiveSamples);
+                          unsigned pollMs, unsigned consecutiveSamples,
+                          const char* instrument = "В7");
 
 struct PnaStimulus {
     double highVoltageV;

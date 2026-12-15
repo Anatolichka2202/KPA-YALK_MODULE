@@ -92,6 +92,9 @@ def scenarios(base):
     ramp_profile = re.sub(r"(?m)^  settle_timeout_ms:.*$", "  settle_timeout_ms: 1800", base)
     yield "akip-ramp-before-v7", ramp_profile, hardware(
         COM14=Supply("NEW-ACTIVE", meter_node=True, settle=0.65)), ["ready"], True
+    yield "akip-no-rise", base, hardware(
+        COM14=Supply("NEW-ACTIVE", meter_node=True, settle=10)), [
+        "blocked", "АКИП: уровень не установился"], True
     yield "visa-timeout-with-main-powered", base, {
         **hardware(), "meter": "one-time-timeout-under-power"}, ["power-v7-recover"], True
 
@@ -382,16 +385,21 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
         passed = passed and not any(command.startswith("OUTP ") for _, command, _ in stand.commands)
     if name == "akip-existing-limits":
         passed = passed and stand.supplies["COM14"].ovp == 42 and stand.supplies["COM14"].ocp == 0.5
-    if name == "akip-ramp-before-v7":
-        # Capture the current sequencing gap. The first V7 sample is taken
-        # while the AKIP is still ramping and no AKIP voltage was read first.
+    if name in ("akip-ramp-before-v7", "akip-no-rise"):
         commands = stand.commands
         start = commands.index(("COM14", "OUTP ON", "OK"))
-        first_v7 = next(i for i in range(start, len(commands))
-                        if commands[i][:2] == ("V7", "MEAS:VOLT:DC?"))
-        passed = (passed and commands[first_v7][2] == "0.0"
-                  and not any(row[:2] == ("COM14", "MEAS:VOLT?") for row in commands[start:first_v7])
-                  and ("V7", "MEAS:VOLT:DC?", "1.0") in commands[first_v7:])
+        first_off = commands.index(("COM14", "OUTP OFF", "OK"), start)
+        measurement = ("V7", "MEAS:VOLT:DC?", "1.0")
+        if name == "akip-no-rise":
+            passed = passed and not any(
+                row[:2] == ("V7", "MEAS:VOLT:DC?") for row in commands[start:])
+            passed = passed and ("COM14", "OUTP?", "OFF") in commands[first_off:]
+        else:
+            first_v7 = next(i for i in range(start, first_off)
+                            if commands[i][:2] == ("V7", "MEAS:VOLT:DC?"))
+            passed = (passed and commands[first_v7] == measurement
+                      and ("COM14", "MEAS:VOLT?", "0.0") in commands[start:first_v7]
+                      and ("COM14", "MEAS:VOLT?", "1.0") in commands[start:first_v7])
     if name == "visa-timeout-with-main-powered":
         commands = stand.commands
         failed = commands.index(("V7", "MEAS:VOLT:DC?", None))
@@ -461,7 +469,6 @@ def run(executable, evidence, jobs, selected):
         "known-outputs-01": "Включённый активный источник блокирует готовность",
         "known-outputs-11": "Программа оставляет оба выхода в исходном ON",
         "both-akip-already-on": "При новых SN поиск ролей прекращается без OFF",
-        "akip-ramp-before-v7": "В7 опрашивается до фактического замера АКИП",
         "replacement-both": "Отрицательный замер одного кандидата прерывает поиск ролей",
         "candidate-error": "Отказ одного кандидата прерывает поиск ролей",
         "blank-serial-swapped": "Пустые SN допускают ошибочное назначение по COM",

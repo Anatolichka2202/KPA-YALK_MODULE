@@ -721,6 +721,14 @@ void verifyStimulusSupplyOff(const YAML::Node& profile, const QString& rs485, bo
     supply.configureProtectionOff(stimulus["ovp_v"].as<double>(), stimulus["ocp_a"].as<double>());
 }
 
+bool waitForAkipVoltage(const tu::hardware::Akip1160& supply, double target, double sourceWindow,
+                        const std::atomic_bool& cancelled, unsigned timeoutMs, unsigned pollMs)
+{
+    return waitForStableVoltage([&] {
+        return std::abs(supply.measuredVoltage() - target) <= sourceWindow;
+    }, cancelled, timeoutMs, pollMs, 1, "АКИП");
+}
+
 void switchYagrSignal(tu::hardware::IsdRouter& isd, unsigned signal, unsigned sourceBus,
                       unsigned targetBus, bool enabled)
 {
@@ -905,6 +913,10 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                 if (!on) publish(result, QStringLiteral("АКИП OFF подтверждён. ИСД размыкает реле."));
             },
             [&] {
+                mark("akip_settling_started");
+                if (!waitForAkipVoltage(supply, target, std::max(0.1, targetWindow), cancelled, timeoutMs, pollMs))
+                    return;
+                mark("akip_settling_confirmed");
                 QElapsedTimer settling;
                 settling.start();
                 const auto inWindow = [&](double reading) {
@@ -1070,6 +1082,7 @@ DrivenAnalogResult driveDiscreteVoltagePoint(const QDir& root, const YAML::Node&
             [&](bool on) { switchYagrSignal(isd, route.signalRelay, route.sourceBusRelay, route.targetBusRelay, on); },
             [&](bool on) { supply.setOutput(on); },
             [&] {
+                if (!waitForAkipVoltage(supply, target, 0.4, cancelled, timeout, poll)) return;
                 publish(signalName + QStringLiteral(": ожидание устойчивого напряжения В7."));
                 if (!waitForStableVoltage([&] {
                     const auto previous = result.before;
@@ -1436,6 +1449,7 @@ YAML::Node identifyReplacementPower(const QDir& root, const YAML::Node& discover
                 || stable < 2 || stable > 10)
                 throw std::runtime_error("Недопустимые параметры стабилизации В7.");
             std::atomic_bool cancelled{false};
+            waitForAkipVoltage(supply, 1.0, 0.1, cancelled, timeout, poll);
             const bool matched = waitForStableVoltage([&] {
                 const double volts = meterSession.readVoltage();
                 return std::isfinite(volts) && std::abs(volts - 1.0) <= 0.1;

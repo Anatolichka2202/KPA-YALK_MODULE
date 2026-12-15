@@ -82,7 +82,7 @@ bool PnaStimulus::voltageMatches(unsigned expected, double volts) const noexcept
 
 bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
                           const std::atomic_bool& cancelled, unsigned timeoutMs,
-                          unsigned pollMs, unsigned consecutiveSamples)
+                          unsigned pollMs, unsigned consecutiveSamples, const char* instrument)
 {
     if (!sampleInWindow || !timeoutMs || !pollMs || !consecutiveSamples)
         throw std::invalid_argument("Invalid voltage stabilization parameters");
@@ -98,7 +98,7 @@ bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
         if (cancelled.load()) return false;
         if (Clock::now() >= deadline) {
             if (inWindow)
-                throw std::runtime_error("В7: ответ в допустимом окне, но превышено время обмена; подтверждений "
+                throw std::runtime_error(std::string(instrument) + ": ответ в допустимом окне, но превышено время обмена; подтверждений "
                     + std::to_string(stable) + "/" + std::to_string(consecutiveSamples));
             break;
         }
@@ -109,8 +109,8 @@ bool waitForStableVoltage(const std::function<bool()>& sampleInWindow,
             std::this_thread::sleep_until(std::min(next, Clock::now() + std::chrono::milliseconds(20)));
     }
     if (cancelled.load()) return false;
-    throw std::runtime_error(std::string(lastInWindow ? "В7: уровень не успел установиться" :
-        "В7: уровень не установился в окне точки") + "; подтверждений "
+    throw std::runtime_error(std::string(instrument) + (lastInWindow ? ": уровень не успел установиться" :
+        ": уровень не установился в окне точки") + "; подтверждений "
         + std::to_string(stable) + "/" + std::to_string(consecutiveSamples)
         + ", опросов " + std::to_string(completed));
 }

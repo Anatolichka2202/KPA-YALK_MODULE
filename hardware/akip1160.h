@@ -28,6 +28,7 @@ public:
     std::string probe() const;
     PowerState readState() const;
     PowerState readOutput() const;
+    double measuredVoltage() const;
     bool outputEnabled() const;
     double overcurrentProtection() const;
     // Только при подтверждённом OFF; уставки из утверждённого профиля.
