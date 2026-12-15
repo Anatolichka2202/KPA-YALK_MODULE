@@ -106,6 +106,8 @@ def scenarios(base):
     yield "initial-power", base, hardware(), ["power"], True
     yield "crash-recover", base, hardware(), ["power-crash"], True
     yield "crash-moved-com", base, hardware(), ["power-crash"], True
+    yield "crash-duplicate-sn", base, hardware(), ["power-crash"], True
+    yield "crash-unknown-sn", base, hardware(), ["power-crash"], True
     yield "busy-instance", base, hardware(), [
         "blocked", "Управление питанием занято другим экземпляром БРП"], True
     yield "close-during-probe", base, hardware(COM14=Supply("NEW-ACTIVE", meter_node=True)), ["close"], True
@@ -272,28 +274,39 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
                 env.pop("BRP_VIRTUAL_RUNTIME")
                 restored = scenario / "replay"
                 restored.mkdir()
-                expected = ["blocked", "ERR device unavailable"] if moved else ["ready"]
-                code = invoke(binary, name, expected, restored, env, stand)
-                if pending.exists() != moved:
+                code = invoke(binary, name, ["ready"], restored, env, stand)
+                if pending.exists():
                     code = "unexpected-off-journal-after-return"
                 if any(command == "OUTP ON" for _, command, _ in stand.commands[before:]):
                     code = "unexpected-on-during-recovery"
         if code == 42 and name.startswith("crash-") and pending.exists():
             before = len(stand.commands)
             shutil.copyfile(pending, scenario / "off-before-restart.json")
-            moved = name == "crash-moved-com"
+            moved = name != "crash-recover"
             if moved:
                 stand.supplies["COM17"] = stand.supplies.pop("COM9")
+            expected = ["ready"]
+            if name == "crash-duplicate-sn":
+                stand.supplies["COM19"] = Supply("23510413", load_ohms=70)
+                expected = ["blocked", "несколько АКИП с SN"]
+            elif name == "crash-unknown-sn":
+                stand.supplies["COM17"].serial = "REPLACEMENT"
+                expected = ["blocked", "не найден АКИП SN"]
             replay = scenario / "replay"
             replay.mkdir()
-            expected = ["blocked", "ERR device unavailable", "Генератор питания · ошибка"] if moved else ["ready"]
             code = invoke(binary, name, expected, replay, env, stand)
-            if moved and ("COM9", "*IDN?", "ERR device unavailable") not in stand.commands[before:]:
-                code = "stale-port-not-probed"
-            if pending.exists() != moved:
+            blocked = expected[0] == "blocked"
+            commands = stand.commands[before:]
+            if pending.exists() != blocked:
                 code = "unexpected-off-record"
-            if any(command == "OUTP ON" for _, command, _ in stand.commands[before:]):
+            if any(command == "OUTP ON" for _, command, _ in commands):
                 code = "unexpected-on-during-recovery"
+            if blocked and any(command == "OUTP OFF" for _, command, _ in commands):
+                code = "off-sent-to-unconfirmed-identity"
+            if not blocked:
+                port = "COM17" if moved else "COM9"
+                if (port, "OUTP OFF", "OK") not in commands or (port, "OUTP?", "OFF") not in commands:
+                    code = "off-not-confirmed-at-current-port"
         # Confirm a saved replacement profile can be used without another ON trial.
         if code == 0 and name in ("replacement-main", "replacement-active"):
             before = len(stand.commands)
@@ -314,12 +327,11 @@ def run_scenario(executable, scenario, name, contents, devices, expectation, lis
     passed = (code == 0 and (scenario / f"{name}.txt").is_file()
               and (scenario / f"{name}.png").is_file())
     live_outputs = {port for port, supply in stand.supplies.items() if supply.enabled}
-    expected_live = {"off-readback": {"COM14"}, "crash-moved-com": {"COM17"},
+    expected_live = {"off-readback": {"COM14"}, "crash-duplicate-sn": {"COM17"},
+                     "crash-unknown-sn": {"COM17"},
                      "both-akip-already-on": {"COM9", "COM14"}}
     if name.startswith("known-outputs-"):
         expected_live[name] = {port for port, bit in zip(("COM9", "COM14"), name[-2:]) if bit == "1"}
-    if stand.runtime == "hub-moved":
-        expected_live[name] = {"COM17", "COM18"}
     if stand.runtime == "akip-off-stuck":
         expected_live[name] = {"COM14"}
     passed = passed and live_outputs == expected_live.get(name, set())
@@ -446,11 +458,9 @@ def run(executable, evidence, jobs, selected):
         "candidate-error": "Отказ одного кандидата прерывает поиск ролей",
         "blank-serial-swapped": "Пустые SN допускают ошибочное назначение по COM",
         "legacy-counter-com": "Старый COM счётчика исключён из поиска АКИП",
-        "crash-moved-com": "Восстановление OFF обращается к старому COM",
         "close-during-probe": "После закрытия окна отправляется пробный ON",
         "run-adc-loss": "При потере потока требуется новый запуск маршрута",
         "run-hub-loss": "Станция завершает прогон, отдельный запуск восстанавливает OFF",
-        "run-hub-moved": "После возврата USB с новыми COM восстановление OFF блокируется",
     }
     selected_gaps = {case[0]: gaps[case[0]] for case in cases if case[0] in gaps}
     (evidence / "station-gaps.json").write_text(

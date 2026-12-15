@@ -554,6 +554,58 @@ tu::hardware::AkipConfig akipDevice(const YAML::Node& node)
     return config;
 }
 
+QStringList availableAkipPorts()
+{
+    QStringList availablePorts;
+#ifdef BRP_VIRTUAL_STAND
+    try {
+        const auto ports = virtual_stand::exchange("PORTS");
+        availablePorts = QString::fromLatin1(ports).split(' ', Qt::SkipEmptyParts);
+    } catch (const std::exception&) {
+        // An unavailable virtual bus has no enumerable ports.
+    }
+#else
+    for (const auto& port : QSerialPortInfo::availablePorts())
+        availablePorts.append(canonicalComPort(port.portName()));
+#endif
+    return availablePorts;
+}
+
+tu::hardware::AkipConfig locatePendingOffDevice(const tu::hardware::AkipConfig& recorded,
+                                                const QString& rs485)
+{
+    auto ports = availableAkipPorts();
+    const auto oldPort = canonicalComPort(QString::fromStdString(recorded.portName));
+    if (!ports.contains(oldPort, Qt::CaseInsensitive)) ports.prepend(oldPort);
+
+    QStringList matches;
+    for (const auto& entry : ports) {
+        const auto port = canonicalComPort(entry);
+        if (port.isEmpty() || matches.contains(port, Qt::CaseInsensitive)
+            || (!BRP_COUNTER_BAREMETAL && port.compare(canonicalComPort(rs485), Qt::CaseInsensitive) == 0))
+            continue;
+        auto candidate = recorded;
+        candidate.portName = port.toStdString();
+        candidate.timeoutMilliseconds = 900;
+        try {
+            const auto identity = tu::hardware::Akip1160(candidate).probe();
+            if (tu::hardware::matchesAkipIdentity(identity, recorded)) matches.append(port);
+        } catch (const std::exception&) {
+            // The previous address may now be absent or assigned to another device.
+        }
+    }
+    const auto serial = QString::fromStdString(recorded.expectedSerial);
+    if (matches.isEmpty())
+        throw std::runtime_error(QStringLiteral("Для восстановления OFF не найден АКИП SN %1 (прежний порт %2).")
+            .arg(serial, oldPort).toUtf8().toStdString());
+    if (matches.size() != 1)
+        throw std::runtime_error(QStringLiteral("OFF заблокирован: несколько АКИП с SN %1 на портах %2.")
+            .arg(serial, matches.join(QStringLiteral(", "))).toUtf8().toStdString());
+    auto resolved = recorded;
+    resolved.portName = matches.front().toStdString();
+    return resolved;
+}
+
 YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, QString* diagnostic = nullptr,
                               QHash<QString, QString>* observed = nullptr)
 {
@@ -574,20 +626,8 @@ YAML::Node discoverPowerPorts(const YAML::Node& profile, const QString& rs485, Q
     QHash<QString, QString> probeResults;
     QHash<QString, QString> observedIdentities;
     for (int attempt = 0; attempt < 2 && !unresolved.empty(); ++attempt) {
-        QStringList availablePorts;
-#ifdef BRP_VIRTUAL_STAND
-        try {
-            const auto ports = virtual_stand::exchange("PORTS");
-            availablePorts = QString::fromLatin1(ports).split(' ', Qt::SkipEmptyParts);
-        } catch (const std::exception&) {
-            // An unavailable virtual bus has no enumerable ports.
-        }
-#else
-        for (const auto& port : QSerialPortInfo::availablePorts())
-            availablePorts.append(canonicalComPort(port.portName()));
-#endif
         QStringList knownPorts, otherPorts;
-        for (const auto& name : availablePorts) {
+        for (const auto& name : availableAkipPorts()) {
             if (name.isEmpty() || name.compare(excluded, Qt::CaseInsensitive) == 0) continue;
             if (preferred.contains(name, Qt::CaseInsensitive)) knownPorts.append(name);
             else otherPorts.append(name);
@@ -1564,9 +1604,9 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
                 && !previousDevice.expectedSerial.empty() && previousDevice.expectedSerial == oldMain;
             const bool ownedActive = !previousDevice.expectedSerial.empty()
                 && previousDevice.expectedSerial == oldActive;
-            if (!ownedMain && !ownedActive)
+            if (ownedMain == ownedActive)
                 throw std::runtime_error("Невозможно подтвердить принадлежность источника из записи восстановления.");
-            tu::hardware::Akip1160 previous(previousDevice, true);
+            tu::hardware::Akip1160 previous(locatePendingOffDevice(previousDevice, rs485), true);
             previous.probe();
             if (previous.outputEnabled()) previous.setOutput(false);
             if (obligation.route) {
