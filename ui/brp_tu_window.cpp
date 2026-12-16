@@ -89,6 +89,12 @@ using tu::RunVerdict;
 constexpr int groupsPerSecond = 128;
 const auto rs485Address = QStringLiteral("M16P2");
 constexpr int counterTimeoutMs = 5000;
+constexpr double powerLimitLowV = 24.0;
+constexpr double powerLimitHighV = 35.0;
+constexpr double powerLimitNominalV = 27.0;
+constexpr qint64 powerLimitHoldMs = 30000;
+constexpr qint64 powerLimitIntermissionMs = 10000;
+constexpr qint64 powerLimitRecoveryTimeoutMs = 20000;
 
 struct CaptureStopResult {
     QString powerError;
@@ -1231,12 +1237,16 @@ void requireExternalPower(const tu::hardware::AkipConfig& device, const tu::hard
     throw std::runtime_error(reason.toUtf8().toStdString());
 }
 
+bool meetsManagedPower(const BrpPowerProfile& profile, const tu::hardware::PowerState& state)
+{
+    return state.outputEnabled && std::isfinite(state.measuredVoltageV)
+        && state.measuredVoltageV >= powerLimitLowV && state.measuredVoltageV <= powerLimitHighV
+        && std::abs(state.measuredVoltageV - profile.voltage) <= profile.nominalWindow;
+}
+
 void requireManagedPower(const BrpPowerProfile& profile, const tu::hardware::PowerState& state)
 {
-    if (state.outputEnabled && std::isfinite(state.measuredVoltageV)
-        && state.measuredVoltageV >= 24 && state.measuredVoltageV <= 35
-        && std::abs(state.measuredVoltageV - profile.voltage) <= profile.nominalWindow)
-        return;
+    if (meetsManagedPower(profile, state)) return;
     throw std::runtime_error(QStringLiteral("Генератор питания: выход %1, %2 В, фактический ток %3 А; ожидается %4 ± %5 В.")
         .arg(state.outputEnabled ? QStringLiteral("ON") : QStringLiteral("OFF"))
         .arg(state.measuredVoltageV, 0, 'f', 3).arg(state.measuredCurrentA, 0, 'f', 3)
@@ -1271,6 +1281,38 @@ PowerStartResult startBrpPower(const BrpPowerProfile& profile, const std::atomic
         }
         if (cancelled.load()) return result;
         result.state = supply.readOutput();
+        requireManagedPower(profile, result.state);
+    } catch (const std::exception& error) {
+        result.error = QString::fromUtf8(error.what());
+    }
+    return result;
+}
+
+PowerStartResult adjustBrpPower(BrpPowerProfile profile, double volts, const std::atomic_bool& cancelled)
+{
+    PowerStartResult result;
+    try {
+        tu::hardware::Akip1160 supply(profile.device, true);
+        supply.probe();
+        if (cancelled.load()) return result;
+        if (!supply.outputEnabled())
+            throw std::runtime_error("Выход питания выключен; изменение уставки прервано.");
+        // Питание уже принадлежит прогону, а обязательство OFF было записано
+        // до включения. Меняем только уставку, не переключая выход.
+        supply.setVoltage(volts);
+        const auto started = std::chrono::steady_clock::now();
+        const auto deadline = started + std::chrono::milliseconds(profile.settleMs) + std::chrono::seconds(5);
+        profile.voltage = volts;
+        do {
+            if (cancelled.load()) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (cancelled.load()) return result;
+            result.state = supply.readOutput();
+            if (!result.state.outputEnabled)
+                throw std::runtime_error("Выход АКИП выключился при изменении уставки.");
+            if (std::chrono::steady_clock::now() >= started + std::chrono::milliseconds(profile.settleMs)
+                && meetsManagedPower(profile, result.state)) return result;
+        } while (std::chrono::steady_clock::now() < deadline);
         requireManagedPower(profile, result.state);
     } catch (const std::exception& error) {
         result.error = QString::fromUtf8(error.what());
@@ -1675,7 +1717,7 @@ struct BrpTuWindow::Impl {
         QObject::connect(page, &TestPage::bbPrSignalRequested, &window,
             [this] { triggerBbPr(); });
         QObject::connect(page, &TestPage::skipCurrentStepRequested, &window, [this] {
-            if (currentStage < 3 || pendingDecision || forcedOkActive) return;
+            if (currentStage < 3 || pendingDecision || forcedOkActive || powerLimitsRun) return;
             forcedOkActive = true;
             const tu::RunEvent event{std::chrono::system_clock::now(),
                 run.steps[currentStage].nodeId, "OPERATOR_OVERRIDE",
@@ -3028,7 +3070,8 @@ struct BrpTuWindow::Impl {
         if (tuAddressChannels.empty() || currentStage >= 0 || bridge || stoppingStream || powerWatcher || unconfirmedPowerDevice
             || powerTelemetryWatcher || preparingIsd || manualIsdBusy || bbPrBusy
             || checkingRecovery || probing || meterBusy) return;
-        const int scope = page->flow()->testScope();
+        const bool includePowerLimits = page->flow()->powerLimitsSelected();
+        const int scope = includePowerLimits ? 0 : page->flow()->testScope();
         const auto selectedAddresses = page->flow()->selectedTestAddresses();
         if (scope == -1 && selectedAddresses.isEmpty()) return;
         if (!simulation) {
@@ -3036,6 +3079,10 @@ struct BrpTuWindow::Impl {
                 if (!discoveredStand.IsMap())
                     throw std::runtime_error("Сначала выполните обнаружение оборудования.");
                 runPowerProfile = loadPowerProfile(discoveredStand, page->flow()->rs485Port());
+                if (includePowerLimits && (runPowerProfile->external
+                    || runPowerProfile->voltage != powerLimitNominalV
+                    || runPowerProfile->device.overvoltageLimitV < powerLimitHighV))
+                    throw std::runtime_error("Для проверки 24–35 В нужен управляемый АКИП с номиналом 27 В и OVP не ниже 35 В.");
             } catch (const std::exception& error) {
                 page->flow()->setEquipmentStatus(QStringLiteral("АКИП"), false, QString::fromUtf8(error.what()));
                 return;
@@ -3076,6 +3123,13 @@ struct BrpTuWindow::Impl {
         }
 
         run = {};
+        powerLimitsRun = includePowerLimits;
+        if (simulation && powerLimitsRun) {
+            BrpPowerProfile profile{};
+            profile.voltage = powerLimitNominalV;
+            profile.nominalWindow = 0.4;
+            runPowerProfile = profile;
+        }
         run.configuration = {{"frame_checks_sha256", frameChecksDigest}, {"brp_addresses_sha256", addressGroupDigest}};
         if (!simulation) {
             run.configuration.emplace("stand_profile_discovery_sha256", discoveredStandDigest);
@@ -3093,7 +3147,10 @@ struct BrpTuWindow::Impl {
         run.objectSerial = serialNumber.toStdString();
         run.scenarioId = simulation ? "brp.m16.sim" : "brp.m16";
         run.scenarioTitle = simulation ? "Имитация · кадровые проверки" : "Кадровые проверки";
-        if (scope == -1) {
+        if (powerLimitsRun) {
+            run.scenarioId += ".power_limits";
+            run.scenarioTitle = simulation ? "Имитация · питание 24–35 В" : "Питание БРП · 24–35 В";
+        } else if (scope == -1) {
             run.scenarioId += ".selected";
             run.scenarioTitle += " · Выборочный инженерный прогон (не весь БРП)";
             run.configuration.emplace("engineering_test_selection", selectedAddresses.join(QLatin1Char(';')).toStdString());
@@ -3122,8 +3179,8 @@ struct BrpTuWindow::Impl {
             return check.cell;
         };
         const auto inScope = [&](const FrameCheck& check) {
-            return scope == 0 || scope == -1 || (scope == 3 && check.cell == "ЯГР1")
-                || (scope == 4 && check.cell == "ЯГР2");
+            return !powerLimitsRun && (scope == 0 || scope == -1 || (scope == 3 && check.cell == "ЯГР1")
+                || (scope == 4 && check.cell == "ЯГР2"));
         };
         const auto includesChannel = [&](const FrameCheck& check, std::size_t channel) {
             return scope != -1 || selectedAddresses.contains(QString::fromStdString(check.addresses.at(channel)));
@@ -3189,6 +3246,12 @@ struct BrpTuWindow::Impl {
                     digitalExpectations.push_back(state);
                 }
             }
+        }
+
+        if (powerLimitsRun) {
+            run.steps.push_back({"power_low", "Нижняя граница питания · 24 В", "3.2.1.2"});
+            run.steps.push_back({"power_high", "Верхняя граница питания · 35 В", "3.2.1.2"});
+            run.steps[3].equipmentGroup = run.steps[4].equipmentGroup = "Границы питания";
         }
 
         // Проверяем запись первого протокола перед активацией оборудования.
@@ -3294,10 +3357,12 @@ struct BrpTuWindow::Impl {
         if (simulation) {
             if (!simulatedPowerActive) return;
             tu::hardware::PowerState main;
-            main.measuredVoltageV = 27;
+            main.measuredVoltageV = powerLimitsRun && powerLimitPhase == PowerLimitPhase::Holding
+                ? powerLimitTarget() : powerLimitNominalV;
             main.measuredCurrentA = 0.4;
             main.outputEnabled = true;
             page->appendPowerSample(main, tu::hardware::PowerState{});
+            observePowerLimitReading(main, {});
             return;
         }
         // Не открываем второй сеанс COM, пока приборами владеет проверка.
@@ -3305,12 +3370,15 @@ struct BrpTuWindow::Impl {
         if (!profile.IsMap() || !profile["akip"]) return;
         auto* watcher = new QFutureWatcher<PowerTelemetry>(&window);
         powerTelemetryWatcher = watcher;
-        QObject::connect(watcher, &QFutureWatcher<PowerTelemetry>::finished, &window, [this, watcher] {
+        const auto sampleEpoch = powerSampleEpoch;
+        QObject::connect(watcher, &QFutureWatcher<PowerTelemetry>::finished, &window, [this, watcher, sampleEpoch] {
             const auto sample = watcher->result();
             powerTelemetryWatcher = nullptr;
             watcher->deleteLater();
-            if (currentStage < 0 || stoppingStream || checkingRecovery || pointActive || powerWatcher) return;
+            if (currentStage < 0 || stoppingStream || checkingRecovery || pointActive || powerWatcher
+                || sampleEpoch != powerSampleEpoch) return;
             if (sample.values[0]) lastMainPowerSample = sample.values[0];
+            observePowerLimitReading(sample.values[0], sample.errors[0]);
             page->appendPowerSample(sample.values[0], sample.values[1], sample.errors[0], sample.errors[1]);
         });
         watcher->setFuture(QtConcurrent::run([profile, rs485 = selectedPort()] {
@@ -3462,13 +3530,13 @@ struct BrpTuWindow::Impl {
 
     void updateScenario()
     {
-        const bool canPulse = currentStage >= 3 && !pendingDecision && !equipmentFaultPaused && (simulation || isdReady)
+        const bool canPulse = !powerLimitsRun && currentStage >= 3 && !pendingDecision && !equipmentFaultPaused && (simulation || isdReady)
             && !bbPrBusy && !pointActive && !meterBusy && !coverageActive && !reading
             && !preparingIsd && !probing;
         page->setBbPrSignalAvailable(canPulse);
         if (currentStage >= 0)
-            page->setProgress(stageProgress, pointCanStart(),
-                currentStage >= 3 && !pendingDecision && !forcedOkActive);
+            page->setProgress(powerLimitsRun && currentStage >= 3 ? QString{} : stageProgress,
+                pointCanStart(), !powerLimitsRun && currentStage >= 3 && !pendingDecision && !forcedOkActive);
     }
 
     bool persistRun()
@@ -3555,8 +3623,164 @@ struct BrpTuWindow::Impl {
                 QStringLiteral("Общий план · контроль адресов M16"), QStringLiteral("код"),
                 streamMode == 0 ? QStringLiteral("RS-485 / ЯФК") : QStringLiteral("ЯСМ"));
             beginCoverage();
+        } else if (powerLimitsRun) {
+            page->setStage(currentStage, QString::fromStdString(run.steps[currentStage].title), {});
+            powerLimitOutcome.clear();
+            powerLimitPassed = false;
+            setPowerLimitVoltage(false);
         } else {
             enterMeasurementStage();
+        }
+    }
+
+    double powerLimitTarget() const
+    {
+        return currentStage == 3 ? powerLimitLowV : powerLimitHighV;
+    }
+
+    void setPowerLimitVoltage(bool restore)
+    {
+        const double volts = restore ? powerLimitNominalV : powerLimitTarget();
+        if (!recordStageEvent(restore ? "POWER_RETURN_NOMINAL" : "POWER_LIMIT_SET",
+                QStringLiteral("Уставка питания %1 В.").arg(volts))) return;
+        powerLimitPhase = PowerLimitPhase::Adjusting;
+        ++powerSampleEpoch;
+        powerLimitReadingError.clear();
+        {
+            std::lock_guard<std::mutex> lock(dataMutex);
+            powerFrames.reset();
+        }
+        setProgress({});
+        page->setPowerLimitStatus(restore ? QStringLiteral("Возврат к 27 В")
+                                          : QStringLiteral("Установка %1 В").arg(volts),
+                                  QStringLiteral("Ожидание подтверждения фактического напряжения"));
+
+        auto* watcher = new QFutureWatcher<PowerStartResult>(&window);
+        powerWatcher = watcher;
+        cancelPower.store(false);
+        QObject::connect(watcher, &QFutureWatcherBase::finished, &window, [this, watcher, restore] {
+            const auto result = watcher->result();
+            powerWatcher = nullptr;
+            watcher->deleteLater();
+            if (auto stop = std::exchange(powerLimitStop, std::nullopt)) {
+                endSession(stop->message, stop->verdict, stop->stageAlreadyRecorded);
+                return;
+            }
+            if (!result.error.isEmpty()) {
+                const auto reason = QStringLiteral("Питание АКИП: %1").arg(result.error);
+                if (restore) endSession(powerLimitOutcome + QStringLiteral(" Возврат на 27 В не подтверждён. ") + reason);
+                else {
+                    powerLimitOutcome = reason;
+                    setPowerLimitVoltage(true);
+                }
+                return;
+            }
+            // Граница отсчётов берётся после аппаратного подтверждения напряжения.
+            // Уже накопленные кадры не засчитываются ни на границе, ни после возврата.
+            bool observing = false;
+            {
+                std::lock_guard<std::mutex> lock(dataMutex);
+                const auto fence = simulation ? std::optional<uint64_t>(0)
+                    : source ? source->freshSampleFence() : std::nullopt;
+                if (fence) {
+                    powerFrames.emplace();
+                    powerFrames->fence = *fence;
+                    observing = true;
+                }
+            }
+            if (!observing) {
+                if (restore) endSession(QStringLiteral("После возврата на 27 В не удалось начать свежий захват M16."));
+                else {
+                    powerLimitOutcome = QStringLiteral("Нет границы свежего захвата M16 на %1 В.").arg(powerLimitTarget());
+                    setPowerLimitVoltage(true);
+                }
+                return;
+            }
+            if (!restore) powerLimitMeasuredV = result.state.measuredVoltageV;
+            lastMainPowerSample = result.state;
+            page->setMainPowerSample(result.state);
+            powerLimitClock.start();
+            powerLimitPhase = restore ? PowerLimitPhase::Recovering : PowerLimitPhase::Holding;
+            updatePowerLimit();
+        });
+        auto lastPoll = powerTelemetryWatcher ? powerTelemetryWatcher->future() : QFuture<PowerTelemetry>{};
+        watcher->setFuture(QtConcurrent::run([this, profile = *runPowerProfile, lastPoll, volts]() mutable {
+            if (lastPoll.isValid()) lastPoll.waitForFinished();
+            if (!simulation) return adjustBrpPower(profile, volts, cancelPower);
+            PowerStartResult simulated;
+            simulated.state.measuredVoltageV = volts;
+            simulated.state.measuredCurrentA = 0.4;
+            simulated.state.outputEnabled = true;
+            return simulated;
+        }));
+    }
+
+    void observePowerLimitReading(const std::optional<tu::hardware::PowerState>& state, const QString& error)
+    {
+        const bool holding = powerLimitPhase == PowerLimitPhase::Holding;
+        if (!holding && powerLimitPhase != PowerLimitPhase::Recovering) return;
+        auto profile = *runPowerProfile;
+        profile.voltage = holding ? powerLimitTarget() : powerLimitNominalV;
+        if (!state || !meetsManagedPower(profile, *state)) {
+            powerLimitReadingError = !error.isEmpty() ? error
+                : state && state->outputEnabled
+                    ? QStringLiteral("выход АКИП вышел из окна, измерено %1 В").arg(state->measuredVoltageV, 0, 'f', 3)
+                    : QStringLiteral("нет подтверждения включённого выхода АКИП");
+        }
+        if (holding && state) powerLimitMeasuredV = state->measuredVoltageV;
+    }
+
+    void updatePowerLimit()
+    {
+        const bool holding = powerLimitPhase == PowerLimitPhase::Holding;
+        if (!holding && powerLimitPhase != PowerLimitPhase::Recovering) return;
+        const auto elapsed = powerLimitClock.elapsed();
+        const auto duration = holding ? powerLimitHoldMs : currentStage == 3 ? powerLimitIntermissionMs : 0;
+        const auto remaining = std::max<qint64>(0, duration - elapsed);
+        PowerLimitFrames frames;
+        {
+            std::lock_guard<std::mutex> lock(dataMutex);
+            if (!powerFrames) return;
+            frames = *powerFrames;
+        }
+        const bool fresh = frames.groups && std::chrono::steady_clock::now() - frames.last < std::chrono::seconds(1);
+        const bool hasM16 = fresh && frames.seenCompleteWindow && frames.lastWindowHealthy;
+        const auto receiveText = hasM16 ? QStringLiteral("M16 поступает") : QStringLiteral("ожидание свежих кадров M16");
+        const auto phase = holding ? QStringLiteral("Выдержка · %1 В").arg(powerLimitTarget())
+                                   : QStringLiteral("Штатные 27 В");
+        const auto detail = remaining ? QStringLiteral("Осталось %1 с · %2").arg((remaining + 999) / 1000).arg(receiveText)
+                                      : receiveText;
+        page->setPowerLimitStatus(phase, detail);
+
+        if (holding) {
+            if (remaining > 0 && powerLimitReadingError.isEmpty()) return;
+            powerLimitOutcome = QStringLiteral("Уставка %1 В, фактически %2 В. Выдержка %3 с. ")
+                .arg(powerLimitTarget()).arg(powerLimitMeasuredV, 0, 'f', 3)
+                .arg(double(std::min(elapsed, duration)) / 1000.0, 0, 'f', 1);
+            powerLimitPassed = powerLimitReadingError.isEmpty() && hasM16 && frames.windowsHealthy;
+            powerLimitOutcome += powerLimitPassed ? QStringLiteral("M16 подтверждён на границе.")
+                : !powerLimitReadingError.isEmpty() ? QStringLiteral("Питание не подтверждено: %1.").arg(powerLimitReadingError)
+                : QStringLiteral("Поток M16 на границе не подтверждён.");
+            setPowerLimitVoltage(true);
+            return;
+        }
+
+        if (!powerLimitReadingError.isEmpty()) {
+            endSession(powerLimitOutcome + QStringLiteral(" Штатное питание не подтверждено: %1.").arg(powerLimitReadingError));
+            return;
+        }
+        if (!remaining && hasM16) {
+            powerLimitPhase = PowerLimitPhase::Idle;
+            {
+                std::lock_guard<std::mutex> lock(dataMutex);
+                powerFrames.reset();
+            }
+            completeStage(powerLimitPassed ? RunVerdict::Ok : RunVerdict::Fail,
+                powerLimitOutcome + QStringLiteral(" После возврата на 27 В получены свежие кадры M16."),
+                {}, false, true);
+        } else if (elapsed >= powerLimitRecoveryTimeoutMs) {
+            endSession(powerLimitOutcome + QStringLiteral(" После возврата на 27 В свежие кадры M16 не подтверждены."),
+                       RunVerdict::Fail);
         }
     }
 
@@ -3568,13 +3792,14 @@ struct BrpTuWindow::Impl {
         const int expected = digitalExpectations.at(index);
         const bool automatic = target && usesAutomaticVoltage(check);
         const auto& step = run.steps[currentStage];
-        page->setStage(currentStage, QStringLiteral("%1 · %2")
-                .arg(QString::fromStdString(step.equipmentGroup), QString::fromStdString(step.title)),
+        const auto& scale = checks[check].scale;
+        page->setStage(currentStage, QString::fromStdString(step.title),
             QString::fromStdString(checks[check].addresses.at(channel)),
             expected < 0 ? QStringLiteral("В") : QStringLiteral("бит"),
             expected < 0 ? QStringLiteral("ЯГР мин., В") : QStringLiteral("M16 мин."),
             expected < 0 ? QStringLiteral("ЯГР макс., В") : QStringLiteral("M16 макс."),
-            automatic && automaticMeasurementShown);
+            automatic && automaticMeasurementShown,
+            scale ? std::optional(std::pair{scale->minVolts, scale->maxVolts}) : std::nullopt);
         waitingForPoint = true;
         if (!simulation && expected >= 0 && (checks[check].pnaStimulus || checks[check].commandStimulus)) {
             if (!pointCanStart()) {
@@ -3696,6 +3921,7 @@ struct BrpTuWindow::Impl {
             simulatedVoltagePoint.reset();
             minimumTrace.clear();
             maximumTrace.clear();
+            traceInterruptions.clear();
         }
         const auto spec = checks.at(check).pnaStimulus ? *checks.at(check).pnaStimulus : *checks.at(check).commandStimulus;
         const auto signalName = QString::fromStdString(checks.at(check).title);
@@ -3725,7 +3951,7 @@ struct BrpTuWindow::Impl {
                 }
                 showCapturedPointTrace();
                 if (result.codes.linkOutage && result.cleanupConfirmed && result.error.isEmpty()) {
-                    finishPoint(pointName() + QStringLiteral(" Обрыв связи: 0x2AA в течение 50 циклов M16."), RunVerdict::Fail);
+                    finishPoint(pointName() + QStringLiteral(" Обрыв связи: все слова канала за 50 циклов M16 — заполнители 0x02AA."), RunVerdict::Fail);
                     return;
                 }
                 if (!result.error.isEmpty() || !result.cleanupConfirmed || result.codes.incomplete
@@ -3821,6 +4047,7 @@ struct BrpTuWindow::Impl {
             simulatedVoltagePoint.reset();
             minimumTrace.clear();
             maximumTrace.clear();
+            traceInterruptions.clear();
         }
         pointActive = true;
         ++pointId;
@@ -3853,7 +4080,7 @@ struct BrpTuWindow::Impl {
             }
             if (currentStage >= 3) showCapturedPointTrace();
             if (result.codes.linkOutage && result.cleanupConfirmed && result.error.isEmpty()) {
-                finishPoint(pointName() + QStringLiteral(" Обрыв связи: 0x2AA в течение 50 циклов M16."), RunVerdict::Fail);
+                finishPoint(pointName() + QStringLiteral(" Обрыв связи: все слова канала за 50 циклов M16 — заполнители 0x02AA."), RunVerdict::Fail);
                 return;
             }
             if (!result.error.isEmpty() || !result.cleanupConfirmed || result.codes.incomplete || !result.codes.count) {
@@ -4015,6 +4242,7 @@ struct BrpTuWindow::Impl {
             simulatedVoltagePoint.reset();
             minimumTrace.clear();
             maximumTrace.clear();
+            traceInterruptions.clear();
         }
         page->startVoltagePlot();
         automaticMeasurementShown = false;
@@ -4082,7 +4310,7 @@ struct BrpTuWindow::Impl {
             } else if (stopRequest) {
                 endSession(stopRequest->message, stopRequest->verdict, stopRequest->stageAlreadyRecorded);
             } else if (result.codes.linkOutage && result.cleanupConfirmed && result.error.isEmpty()) {
-                finishPoint(pointName() + QStringLiteral(" Обрыв связи: 0x2AA в течение 50 циклов M16."), RunVerdict::Fail);
+                finishPoint(pointName() + QStringLiteral(" Обрыв связи: все слова канала за 50 циклов M16 — заполнители 0x02AA."), RunVerdict::Fail);
             } else if (result.codes.linkMostlyMissing && result.before && !result.codes.usableLinkWindowCodes.empty()
                        && result.cleanupConfirmed && result.error.isEmpty()
                        && ([&] {
@@ -4092,7 +4320,7 @@ struct BrpTuWindow::Impl {
                            return std::all_of(observed.begin(), observed.end(),
                                [&](unsigned code) { return std::abs(scale.volts(code) - *result.before) > limit; });
                        })()) {
-                finishPoint(pointName() + QStringLiteral(" Обрыв связи: не менее 90% слов 0x2AA за 50 циклов; остальные данные вне допуска В7."), RunVerdict::Fail);
+                finishPoint(pointName() + QStringLiteral(" Обрыв связи: за 50 циклов M16 не менее 90 % слов канала — заполнители 0x02AA. Пригодные показания вне допуска относительно В7."), RunVerdict::Fail);
             } else if (!result.error.isEmpty()) {
                 QString detail = pointName() + QStringLiteral(" Ошибка стенда. %1").arg(result.error);
                 if (result.stimulus) detail += stimulusDetail(*result.stimulus);
@@ -4175,12 +4403,14 @@ struct BrpTuWindow::Impl {
     void showCapturedPointTrace()
     {
         QVector<double> minimum, maximum;
+        QVector<bool> interruptions;
         {
             std::lock_guard<std::mutex> lock(dataMutex);
             minimum = minimumTrace;
             maximum = maximumTrace;
+            interruptions = traceInterruptions;
         }
-        if (!minimum.isEmpty()) page->setSeries(minimum, maximum);
+        if (!minimum.isEmpty()) page->setSeries(minimum, maximum, interruptions);
     }
 
     void showAutomaticMeasurement(const DrivenAnalogResult& sample)
@@ -5069,7 +5299,8 @@ struct BrpTuWindow::Impl {
                 : CounterCheck{};
             counterExpired = false;
             commonOverviewActive = interfaceForScenario;
-            commonLatest.assign(tuAddressChannels.size(), {});
+            commonLatest.fill({}, static_cast<qsizetype>(tuAddressChannels.size()));
+            commonStatistics.fill({}, commonLatest.size());
             commonCounterTrace.clear();
             commonLastGroup = {};
             commonGroups = commonGaps = 0;
@@ -5288,6 +5519,22 @@ struct BrpTuWindow::Impl {
 #else
         const auto& words = receivedWords;
 #endif
+        if (powerFrames && (simulation || (origin && *origin >= powerFrames->fence))
+            && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4 && words.size() == groupWords) {
+            auto& frames = *powerFrames;
+            const auto receivedAt = std::chrono::steady_clock::now();
+            if (frames.groups && receivedAt - frames.last >= std::chrono::seconds(1))
+                frames.windowsHealthy = false;
+            frames.last = receivedAt;
+            ++frames.groups;
+            frames.window.observe(group, cycle, words.size());
+            if (frames.window.complete()) {
+                frames.seenCompleteWindow = true;
+                frames.lastWindowHealthy = frames.window.healthy();
+                frames.windowsHealthy &= frames.lastWindowHealthy;
+                frames.window = {};
+            }
+        }
         if (yasm) yasm->consume(words, group, cycle);
         if (counterBurstFence && origin && *origin >= *counterBurstFence)
             counterFenceReady = true;
@@ -5318,18 +5565,46 @@ struct BrpTuWindow::Impl {
         if (commonOverviewActive && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4
             && words.size() == groupWords) {
             const int ordinal = (cycle - 1) * 32 + group - 1;
-            if (commonOrdinal >= 0 && ordinal != (commonOrdinal + 1) % groupsPerSecond) ++commonGaps;
+            const bool gap = commonOrdinal >= 0 && ordinal != (commonOrdinal + 1) % groupsPerSecond;
+            if (gap) ++commonGaps;
             commonOrdinal = ordinal;
             commonGroup = group;
             commonCycle = cycle;
             ++commonGroups;
             commonLastGroup = std::chrono::steady_clock::now();
-            // Overview is best-effort: avoid scanning every address during a measurement.
-            if (!reading && !coverageActive && (commonGroups % 8 == 1)) {
-                for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
-                    const auto [check, channel] = tuAddressChannels[i];
-                    commonLatest[i] = {};
-                    commonLatest[i].consume(words, checks[check], channel, group, cycle, 0, !simulation);
+            // Один и тот же расчёт статистики по десяти полным группам
+            // используется для инженерной и операторской гистограмм.
+            for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
+                const auto [checkIndex, channel] = tuAddressChannels[i];
+                const auto& check = checks[checkIndex];
+                const auto layout = check.layouts[channel];
+                const auto mask = (1u << check.bits) - 1;
+                const auto shift = check.shifts[channel];
+                auto& reading = commonLatest[static_cast<qsizetype>(i)];
+                auto& window = commonStatistics[static_cast<qsizetype>(i)];
+                const bool analog = check.bits != 1;
+                if (gap) window = {};
+                reading = {};
+                reading.interrupted = gap;
+                for (auto slot = layout.firstWord; slot < words.size(); slot += layout.stride) {
+                    const auto raw = words[slot];
+                    if (!simulation && raw == 0x02AA) {
+                        reading.interrupted = true;
+                        continue;
+                    }
+                    const auto code = ((raw & 0x7ffu) >> shift) & mask;
+                    reading.current = code;
+                    reading.minimum = std::min(reading.minimum.value_or(code), code);
+                    reading.maximum = std::max(reading.maximum.value_or(code), code);
+                    if (analog) window.add(code);
+                }
+                if (analog) {
+                    window.finishGroup();
+                    if (const auto& statistics = window.statistics; reading.current && statistics) {
+                        reading.minimum = static_cast<unsigned>(statistics->minimum);
+                        reading.maximum = static_cast<unsigned>(statistics->maximum);
+                        reading.mean = statistics->mean;
+                    }
                 }
             }
         }
@@ -5355,8 +5630,7 @@ struct BrpTuWindow::Impl {
                 const double missing = std::numeric_limits<double>::quiet_NaN();
                 if (gap) {
                     raw.emplace_back(rawTrendGroupStart, missing);
-                    point.groups = point.count = point.sum = 0;
-                    point.statistics.reset();
+                    point.window = {};
 #if BRP_ENABLE_MANUAL_TESTS
                     point.observationWindowCount = 0;
                     point.comparison = {};
@@ -5373,29 +5647,19 @@ struct BrpTuWindow::Impl {
                     point.comparison.add(yafkGroup.observeAt(slot), point.latest);
 #endif
                     raw.emplace_back(stamp, point.latest);
-                    point.minimum = point.count ? std::min(point.minimum, point.latest) : point.latest;
-                    point.maximum = point.count ? std::max(point.maximum, point.latest) : point.latest;
-                    point.sum += point.latest;
-                    ++point.count;
+                    point.window.add(point.latest);
                     received = true;
                 }
                 if (received) point.latestAt = receivedAt;
                 while (!raw.empty() && (raw.size() > 65536 || raw.front().x() < rawTrendGroupStart - 15.0))
                     raw.pop_front();
-                if (++point.groups == 10) {
+                if (point.window.finishGroup()) {
 #if BRP_ENABLE_MANUAL_TESTS
-                    point.observationWindowCount = point.count;
+                    point.observationWindowCount = point.window.completedCount;
                     point.completedComparison = point.comparison;
                     point.comparison = {};
 #endif
-                    // Публикуем законченные окна по десять групп.
-                    if (point.count)
-                        point.statistics = brp::ui::HistoryPlot::BarStatistics{
-                            static_cast<double>(point.sum) / point.count,
-                            double(point.minimum), double(point.maximum)};
-                    else
-                        point.statistics.reset();
-                    point.groups = point.count = point.sum = 0;
+
                 }
             }
         }
@@ -5449,6 +5713,7 @@ struct BrpTuWindow::Impl {
         }
         ++groupCount;
         const auto& check = checks.at(activeCheck);
+        bool missingWords = false;
         CodeRange groupCodes;
         groupCodes.collectRaw = codes.collectRaw;
         const auto elapsedNs = captureClock.nsecsElapsed();
@@ -5466,6 +5731,7 @@ struct BrpTuWindow::Impl {
                 yafkCapture->append({word.rawWord, value, static_cast<unsigned>(slot), group, cycle, elapsedNs});
             }
             if (examined) captureLinkQuality.appendGroup(missing, examined);
+            missingWords = missing > 0;
             const auto& accepted = yafkCapture->accepted();
             for (auto i = start; i < accepted.size(); ++i) {
                 const auto& s = accepted[i];
@@ -5496,10 +5762,16 @@ struct BrpTuWindow::Impl {
             codes.lastGroupAt = receivedAt;
         }
         codes.merge(groupCodes);
-        // Один элемент на группу: кривые показывают крайние отсчёты адреса.
-        if (groupCodes.count && (check.scale || check.bits == 1)) {
-            minimumTrace.append(check.scale ? check.scale->volts(groupCodes.minimum) : groupCodes.minimum);
-            maximumTrace.append(check.scale ? check.scale->volts(groupCodes.maximum) : groupCodes.maximum);
+        // Пропуски сохраняют своё положение только в визуальном ряду.
+        // Расчётная выборка по-прежнему формируется отдельно.
+        if (check.scale) {
+            const auto missing = std::numeric_limits<double>::quiet_NaN();
+            minimumTrace.append(groupCodes.count ? check.scale->volts(groupCodes.minimum) : missing);
+            maximumTrace.append(groupCodes.count ? check.scale->volts(groupCodes.maximum) : missing);
+            traceInterruptions.append(missingWords || !groupCodes.count);
+        } else if (groupCodes.count && check.bits == 1) {
+            minimumTrace.append(groupCodes.minimum);
+            maximumTrace.append(groupCodes.maximum);
         }
     }
 
@@ -5527,8 +5799,7 @@ struct BrpTuWindow::Impl {
         // All QString formatting and widget calls are outside that critical section.
         const int stage = currentStage;
         bool fresh = false, gate = false;
-        int mode = 0, cycle = 0, group = 0;
-        unsigned groups = 0, gaps = 0;
+        bool hadGroups = false;
         std::size_t coverageCount = 0, present = 0;
         QString counterStatus;
         M16PresenceWindow windowSnapshot;
@@ -5548,13 +5819,11 @@ struct BrpTuWindow::Impl {
                     saw = QVector<double>(commonCounterTrace.begin(), commonCounterTrace.end());
                 }
             }
-            mode = streamMode;
-            if (passiveCounter) counterStatus = passiveCounterStatus(now);
+            if (passiveCounter && stage <= 2)
+                counterStatus = gatePassed ? QStringLiteral("RS-485 RX · M16P2 · последовательность подтверждена")
+                                           : QStringLiteral("RS-485 RX · M16P2 · ожидание");
             gate = gatePassed;
-            cycle = commonCycle;
-            group = commonGroup;
-            groups = commonGroups;
-            gaps = commonGaps;
+            hadGroups = commonGroups != 0;
             if (stage == 2) {
                 present = static_cast<std::size_t>(std::count_if(coverage.begin(), coverage.end(), [](const auto& point) {
                     return presentInBothWindows(point.samples);
@@ -5565,36 +5834,23 @@ struct BrpTuWindow::Impl {
             readings.resize(static_cast<qsizetype>(tuAddressChannels.size()));
             for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
                 auto& reading = readings[static_cast<qsizetype>(i)];
-                if (fresh && i < commonLatest.size() && commonLatest[i].count) {
-                    reading.minimum = commonLatest[i].minimum;
-                    reading.maximum = commonLatest[i].maximum;
-                }
+                if (fresh) reading = commonLatest[static_cast<qsizetype>(i)];
+                else reading.interrupted = hadGroups;
                 if (currentStage == 2 && i < coverage.size()) {
                     const auto& windows = coverage[i].samples;
                     reading.presenceWindows = int(windows[0].count > 0) + int(windows[1].count > 0);
                 }
             }
         }
-        summary = QStringLiteral("<b>M16: %1</b> · цикл %2/4 · группа %3/32 · принято %4 · разрывов %5 · интерфейс: %6")
-            .arg(fresh ? QStringLiteral("свежие группы") : QStringLiteral("нет свежих данных"))
-            .arg(cycle).arg(group).arg(groups).arg(gaps)
-            .arg(!counterStatus.isEmpty() ? counterStatus : mode == 1
-                ? (gate ? QStringLiteral("ЯСМ: последовательность подтверждена") : QStringLiteral("ЯСМ: ожидание"))
-                : gate ? QStringLiteral("RS-485: два периода подтверждены, передача завершена")
-                    : QStringLiteral("RS-485: ожидание двух периодов"));
-        if (stage == 2) {
-            summary += QStringLiteral("<br>Наличие адресов: %1/%2 · групп %3 · пропусков %4 · разрывов %5")
-                .arg(static_cast<qulonglong>(present)).arg(static_cast<qulonglong>(coverageCount))
-                .arg(windowSnapshot.received())
-                .arg(windowSnapshot.missing()).arg(windowSnapshot.interruptions());
-            if (windowSnapshot.complete()) {
-                const bool ok = fresh && windowSnapshot.healthy() && coverageCount != 0
-                    && static_cast<std::size_t>(present) == coverageCount;
-                summary += ok ? QStringLiteral(" · <b style='color:#65dba1'>НОРМА: все адреса присутствуют</b>")
-                    : QStringLiteral(" · <b style='color:#ef7474'>%1</b>").arg(
-                        brp::ui::coverageMessage(fresh, windowSnapshot.healthy(),
-                            coverageCount != 0 && static_cast<std::size_t>(present) == coverageCount).toHtmlEscaped());
-            }
+        summary = fresh ? QStringLiteral("M16 · приём данных")
+            : hadGroups ? QStringLiteral("M16 · потеря связи") : QStringLiteral("M16 · ожидание данных");
+        if (stage <= 2 && !counterStatus.isEmpty()) summary += QStringLiteral("  |  ") + counterStatus;
+        else if (stage == 0 && gate) summary += QStringLiteral("  |  Последовательность подтверждена");
+        if (stage == 2 && windowSnapshot.complete()) {
+            const bool allPresent = coverageCount != 0 && present == coverageCount;
+            summary += QStringLiteral("  |  ") + (fresh && windowSnapshot.healthy() && allPresent
+                ? QStringLiteral("Все адреса присутствуют")
+                : brp::ui::coverageMessage(fresh, windowSnapshot.healthy(), allPresent));
         }
         page->setTelemetrySnapshot(summary, readings);
         // Keep the interface plot unchanged during measurements.
@@ -5694,9 +5950,14 @@ struct BrpTuWindow::Impl {
         else if (manualBoardTime && manualBoardTime->text() != boardText) manualBoardTime->setText(boardText);
 
         updateCommonOverview();
+        if (powerLimitsRun && currentStage >= 3) {
+            updatePowerLimit();
+            return;
+        }
 
         if (analogWatcher) {
             QVector<double> minimum, maximum;
+            QVector<bool> interruptions;
             int groups, targetGroups;
             QString adaptiveProgress;
             {
@@ -5704,6 +5965,7 @@ struct BrpTuWindow::Impl {
                 if (!reading) return;
                 minimum = minimumTrace;
                 maximum = maximumTrace;
+                interruptions = traceInterruptions;
                 groups = groupCount;
                 targetGroups = captureGroupTarget;
 #if BRP_ENABLE_MANUAL_TESTS
@@ -5715,7 +5977,7 @@ struct BrpTuWindow::Impl {
                         .arg(static_cast<qulonglong>(yafkCapture->currentMissingRun()));
 #endif
             }
-            if (!minimum.isEmpty()) page->setSeries(minimum, maximum);
+            if (!minimum.isEmpty()) page->setSeries(minimum, maximum, interruptions);
             if (!analogStop)
                 setProgress(adaptiveProgress.isEmpty()
                     ? QStringLiteral("Захват M16: %1 из %2 групп.").arg(groups).arg(targetGroups)
@@ -5767,7 +6029,7 @@ struct BrpTuWindow::Impl {
                 const auto age = now - updatedAt;
                 const bool fresh = received && age < std::chrono::seconds(2);
                 const double value = averaged ? average->latest : channel.value;
-                const auto statistics = received && averaged ? average->statistics : std::nullopt;
+                const auto statistics = received && averaged ? average->window.statistics : std::nullopt;
                 const auto name = activeMonitorNames.value(address);
                 const auto label = name.isEmpty() ? address : QStringLiteral("%1 · %2").arg(name, address);
                 QString measurement = received ? QString::number(value) : QStringLiteral("нет отсчёта");
@@ -6058,6 +6320,7 @@ struct BrpTuWindow::Impl {
         bool finished;
         int groups, targetGroups;
         QVector<double> minimum, maximum;
+        QVector<bool> interruptions;
         {
             std::lock_guard<std::mutex> lock(dataMutex);
             if (!reading) return;
@@ -6072,10 +6335,11 @@ struct BrpTuWindow::Impl {
             if (currentStage >= 2) {
                 minimum = minimumTrace;
                 maximum = maximumTrace;
+                interruptions = traceInterruptions;
             }
         }
         if (currentStage >= 2) {
-            page->setSeries(minimum, maximum);
+            page->setSeries(minimum, maximum, interruptions);
             setProgress(finished ? QStringLiteral("Считывается второе показание В7.")
                                  : QStringLiteral("Группы M16: %1 из %2").arg(groups).arg(targetGroups));
         }
@@ -6337,6 +6601,7 @@ struct BrpTuWindow::Impl {
         captureGapReason.clear();
         minimumTrace.clear();
         maximumTrace.clear();
+        traceInterruptions.clear();
         groupCount = 0;
         groupGap = false;
         if (!restarting) {
@@ -6512,7 +6777,20 @@ struct BrpTuWindow::Impl {
             const auto workingLimit = compared.toleranceVolts
                 ? std::optional((check.scale->maxVolts - check.scale->minVolts) * workingVoltageToleranceFraction)
                 : std::nullopt;
-            page->setVoltageSeries(raw, averages, before, after, workingLimit);
+            QVector<double> minimum, maximum;
+            QVector<bool> interruptions;
+            {
+                std::lock_guard<std::mutex> lock(dataMutex);
+                interruptions = traceInterruptions;
+                if (interruptions.contains(true)) {
+                    minimum = minimumTrace;
+                    maximum = maximumTrace;
+                }
+            }
+            // Для захвата с пропусками сохраняем тренд по группам. Плотная
+            // расчётная выборка здесь скрыла бы потерю связи на оси времени.
+            if (interruptions.contains(true)) page->keepVoltageTrend(minimum, maximum, interruptions);
+            else page->setVoltageSeries(raw, averages, before, after, workingLimit);
         }
 #if BRP_ENABLE_MANUAL_TESTS
         else if (manualVoltagePlot) {
@@ -6627,7 +6905,8 @@ struct BrpTuWindow::Impl {
                     : QStringLiteral("Опора В7 · стабильное показание перед захватом M16");
             }
             page->setVoltage(voltage(format(referenceBefore)), voltage(format(result.volts)),
-                selectedError ? voltage(format(*selectedError)) : QStringLiteral("—"), referenceSource);
+                selectedError ? voltage(format(*selectedError)) : QStringLiteral("—"), referenceSource,
+                compared.toleranceVolts ? voltage(QString::number(workingLimit, 'f', 4)) : QString{});
             const auto& address = checks.at(activeCheck).addresses.at(activeChannel);
             tu::MeasurementResult value;
             value.parameterKey = address;
@@ -6688,6 +6967,11 @@ struct BrpTuWindow::Impl {
 
     void shutdown()
     {
+        powerLimitPhase = PowerLimitPhase::Idle;
+        {
+            std::lock_guard<std::mutex> lock(dataMutex);
+            powerFrames.reset();
+        }
         if (interfaceForScenario) page->clearTelemetrySnapshot();
         if (monitorCounterLabel) monitorCounterLabel->hide();
         if (monitorPlot) monitorPlot->clear();
@@ -6839,6 +7123,12 @@ struct BrpTuWindow::Impl {
             return;
         }
         if (powerWatcher) {
+            if (powerLimitPhase == PowerLimitPhase::Adjusting) {
+                if (!powerLimitStop || result == RunVerdict::Error)
+                    powerLimitStop = DeferredStop{message, result, stageAlreadyRecorded};
+                page->setPowerLimitStatus(QStringLiteral("Завершение"),
+                                          QStringLiteral("Ожидание ответа АКИП"));
+            }
             cancelPowerMessage = message;
             cancelPower.store(true);
             setProgress(QStringLiteral("Отмена подготовки питания. Ожидание подтверждения АКИП."));
@@ -6894,7 +7184,33 @@ struct BrpTuWindow::Impl {
     std::vector<int> digitalExpectations;
     // Записывается только под dataMutex, читается на UI-потоке снимком.
     bool commonOverviewActive = false;
-    std::vector<CodeRange> commonLatest;
+    struct AnalogBarWindow {
+        void add(unsigned code)
+        {
+            minimum = count ? std::min(minimum, code) : code;
+            maximum = count ? std::max(maximum, code) : code;
+            sum += code;
+            ++count;
+        }
+
+        bool finishGroup()
+        {
+            if (++groups < 10) return false;
+            completedCount = count;
+            // После десятой группы публикуется фактически набранная статистика.
+            // Непригодные слова не участвуют ни в среднем, ни в экстремумах.
+            statistics = count ? std::optional(brp::ui::HistoryPlot::BarStatistics{
+                double(sum) / count, double(minimum), double(maximum)}) : std::nullopt;
+            groups = count = sum = 0;
+            return true;
+        }
+
+        unsigned groups = 0, count = 0, sum = 0;
+        unsigned minimum = 0, maximum = 0, completedCount = 0;
+        std::optional<brp::ui::HistoryPlot::BarStatistics> statistics;
+    };
+    QVector<TelemetryChannelReading> commonLatest;
+    QVector<AnalogBarWindow> commonStatistics;
     std::deque<unsigned> commonCounterTrace;
     std::chrono::steady_clock::time_point commonLastGroup{};
     unsigned commonGroups = 0, commonGaps = 0;
@@ -6907,6 +7223,7 @@ struct BrpTuWindow::Impl {
     bool coverageActive = false;
     QElapsedTimer coverageClock;
     QVector<double> minimumTrace, maximumTrace;
+    QVector<bool> traceInterruptions;
     int currentStage = -1;
     bool waitingForPoint = false;
     bool pendingDecision = false;
@@ -6941,9 +7258,8 @@ struct BrpTuWindow::Impl {
     struct AnalogMonitorPoint {
         orbita::M16GroupChannel layout;
         unsigned shift;
-        unsigned groups = 0, count = 0, sum = 0;
-        unsigned minimum = 0, maximum = 0, latest = 0;
-        std::optional<brp::ui::HistoryPlot::BarStatistics> statistics;
+        AnalogBarWindow window;
+        unsigned latest = 0;
         std::chrono::steady_clock::time_point latestAt{};
 #if BRP_ENABLE_MANUAL_TESTS
         unsigned observationWindowCount = 0;
@@ -7027,6 +7343,26 @@ struct BrpTuWindow::Impl {
     bool automaticMeasurementShown = false;
     bool stimulusShownForPoint = false;
     std::optional<BrpPowerProfile> runPowerProfile;
+    enum class PowerLimitPhase { Idle, Adjusting, Holding, Recovering };
+    PowerLimitPhase powerLimitPhase = PowerLimitPhase::Idle;
+    bool powerLimitsRun = false;
+    bool powerLimitPassed = false;
+    unsigned powerSampleEpoch = 0;
+    QElapsedTimer powerLimitClock;
+    QString powerLimitOutcome, powerLimitReadingError;
+    double powerLimitMeasuredV = 0;
+    std::optional<DeferredStop> powerLimitStop;
+    // Наблюдение записывается только потоком декодера под dataMutex.
+    struct PowerLimitFrames {
+        uint64_t fence = 0;
+        M16PresenceWindow window;
+        std::chrono::steady_clock::time_point last{};
+        bool seenCompleteWindow = false;
+        bool lastWindowHealthy = false;
+        bool windowsHealthy = true;
+        unsigned groups = 0;
+    };
+    std::optional<PowerLimitFrames> powerFrames;
     std::optional<tu::hardware::AkipConfig> poweredDevice;
     std::atomic_bool cancelPower{false};
     QString cancelPowerMessage;

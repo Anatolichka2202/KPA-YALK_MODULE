@@ -11,9 +11,11 @@
 #include <QGridLayout>
 #include <QVariant>
 #include <QLabel>
+#include <QResizeEvent>
 #include <QPushButton>
 #include <QShortcut>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QStackedWidget>
 #include <QStyle>
 #include <QVBoxLayout>
@@ -23,6 +25,94 @@
 using namespace brp::ui;
 
 namespace {
+
+class DiscreteIndicator final : public QLabel
+{
+public:
+    DiscreteIndicator(const TelemetryChannelDefinition& channel, QWidget* parent)
+        : QLabel(parent), name_(channel.name), address_(channel.address)
+    {
+        setObjectName(QStringLiteral("brpTelemetryChannel"));
+        setProperty("telemetryAddress", address_);
+        setProperty("telemetryDiscrete", true);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        setMinimumHeight(std::max(28, fontMetrics().height() + 10));
+        setReading({});
+    }
+
+    void setActive(bool active)
+    {
+        if (active_ == active) return;
+        active_ = active;
+        update();
+    }
+
+    void setReading(const TelemetryChannelReading& reading)
+    {
+        const bool available = reading.minimum.has_value() && reading.maximum.has_value();
+        const int next = !available ? -1 : *reading.minimum != *reading.maximum ? 2 : int(*reading.maximum);
+        setProperty("telemetryAvailable", available);
+        setProperty("telemetryMinimum", available ? QVariant(*reading.minimum) : QVariant());
+        setProperty("telemetryMaximum", available ? QVariant(*reading.maximum) : QVariant());
+        const auto value = next < 0 ? QStringLiteral("нет данных")
+            : next == 2 ? QStringLiteral("0 и 1") : QString::number(next);
+        auto detail = QStringLiteral("%1 · %2").arg(name_, value);
+        if (reading.interrupted && available) detail += QStringLiteral(" · есть пропуски");
+        if (reading.presenceWindows) detail += QStringLiteral(" · %1/2 окон").arg(*reading.presenceWindows);
+        setAccessibleName(detail);
+        setToolTip(detail + QLatin1Char('\n') + address_);
+        state_ = next;
+        interrupted_ = reading.interrupted;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const auto accent = QColor("#a0c9bb");
+        const auto gap = QColor("#d2b595");
+        painter.setPen(active_ ? accent : QColor("#384852"));
+        painter.setBrush(active_ ? QColor("#293e43") : QColor("#22313a"));
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 5, 5);
+
+        const double trackWidth = std::min(width() * .46, double(fontMetrics().horizontalAdvance(QStringLiteral("0  1")) + 34));
+        const double trackHeight = std::min(height() - 6, fontMetrics().height() + 4);
+        const QRectF track(width() - trackWidth - 6, (height() - trackHeight) * .5, trackWidth, trackHeight);
+        const QRectF label(8, 0, std::max(0.0, track.left() - 12), height());
+        painter.setPen(QColor("#eaf4fb"));
+        painter.drawText(label, Qt::AlignVCenter,
+            painter.fontMetrics().elidedText(name_, Qt::ElideRight, int(label.width())));
+        painter.setPen(interrupted_ ? gap : QColor("#384852"));
+        painter.setBrush(QColor("#172129"));
+        painter.drawRoundedRect(track, trackHeight / 2, trackHeight / 2);
+        // Положение бегунка обозначает устойчивый бит. Для смеси и пропуска
+        // оставляем отдельные обозначения, без видимости выбранного бита.
+        if (state_ == 0 || state_ == 1) {
+            const double half = track.width() * .5;
+            QRectF selected(track.left() + state_ * half, track.top(), half, track.height());
+            selected.adjust(2, 2, -2, -2);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(state_ == 1 ? QColor("#79a598") : QColor("#526571"));
+            painter.drawRoundedRect(selected, selected.height() / 2, selected.height() / 2);
+            for (int bit = 0; bit <= 1; ++bit) {
+                painter.setPen(bit != state_ ? QColor("#92a5b0")
+                    : bit == 1 ? QColor("#172129") : QColor("#eaf4fb"));
+                painter.drawText(QRectF(track.left() + bit * half, track.top(), half, track.height()),
+                    Qt::AlignCenter, QString::number(bit));
+            }
+        } else {
+            painter.setPen(state_ == 2 || interrupted_ ? gap : QColor("#92a5b0"));
+            painter.drawText(track, Qt::AlignCenter, state_ == 2 ? QStringLiteral("0↔1") : QStringLiteral("—"));
+        }
+    }
+
+private:
+    QString name_, address_;
+    int state_ = -1;
+    bool active_ = false, interrupted_ = false;
+};
 
 QString appStyle()
 {
@@ -34,7 +124,7 @@ QFrame[instrument="true"] { background:#22313a; border:1px solid #384852; border
 QFrame[flatPanel="true"] { background:#0e1e2c; border:0; border-right:1px solid #1a3346; }
 QFrame[tuStageHeader="true"] { background:#0a1721; border:0; border-bottom:1px solid #1a3346; border-radius:0; }
 QFrame[tuRow="true"] { background:#0a1722; border:1px solid #1a3346; border-radius:6px; }
-QFrame[tuRowActive="true"] { background:#102c46; border:1px solid #58a5ff; border-radius:6px; }
+QFrame[tuRowActive="true"] { background:#293e43; border:1px solid #a0c9bb; border-radius:6px; }
 QLabel[muted="true"] { color:#8ea6b7; }
 QLabel[caption="true"] { color:#8ea6b7; font-size:11px; font-weight:700; }
 QLabel[tuId="true"] { color:#67d8eb; font-size:11px; font-weight:800; }
@@ -142,7 +232,7 @@ struct TestPage::Impl {
         layout->setSpacing(0);
 
         auto* header = new QFrame(runtimePageWidget);
-        header->setFixedHeight(52);
+        header->setFixedHeight(48);
         header->setProperty("panel", true);
         auto* headerLayout = new QHBoxLayout(header);
         headerLayout->setContentsMargins(16, 8, 16, 8);
@@ -180,11 +270,11 @@ struct TestPage::Impl {
         layout->addWidget(header);
 
         runtimeContextStrip = new QFrame(runtimePageWidget);
-        runtimeContextStrip->setMinimumHeight(78);
+        runtimeContextStrip->setMinimumHeight(56);
         runtimeContextStrip->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
         runtimeContextStrip->setProperty("panel", true);
         auto* contextLayout = new QHBoxLayout(runtimeContextStrip);
-        contextLayout->setContentsMargins(16, 10, 16, 10);
+        contextLayout->setContentsMargins(16, 8, 16, 8);
         auto* contextColumn = new QVBoxLayout;
         contextColumn->setSpacing(2);
         contextCaption = caption(QStringLiteral("ТЕКУЩИЙ ЭТАП"), runtimeContextStrip);
@@ -200,17 +290,19 @@ struct TestPage::Impl {
         contextColumn->addWidget(context);
         boardTime = muted({}, runtimeContextStrip);
         boardTime->setObjectName(QStringLiteral("brpRunBoardTime"));
+        boardTime->hide();
         contextColumn->addWidget(boardTime);
         contextLayout->addLayout(contextColumn, 1);
         auto* progressColumn = new QVBoxLayout;
         progressColumn->setSpacing(2);
-        progressCaption = caption(QStringLiteral("ХОД / ДАННЫЕ"), runtimeContextStrip);
+        progressCaption = caption({}, runtimeContextStrip);
         progressCaption->setObjectName(QStringLiteral("tuRuntimeProgressCaption"));
         progressCaption->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         progressColumn->addWidget(progressCaption);
         progressText = muted(QStringLiteral("—"), runtimeContextStrip);
         progressText->setObjectName(QStringLiteral("tuRuntimeProgress"));
-        progressText->setWordWrap(true);
+        progressText->setWordWrap(false);
+        progressText->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         progressText->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         progressColumn->addWidget(progressText);
         contextLayout->addLayout(progressColumn, 1);
@@ -219,7 +311,7 @@ struct TestPage::Impl {
         body->setSpacing(0);
 
         sidebarStack = new QStackedWidget(runtimePageWidget);
-        sidebarStack->setFixedWidth(270);
+        sidebarStack->setFixedWidth(224);
 
         tuSidebar = new QFrame(sidebarStack);
         tuSidebar->setProperty("flatPanel", true);
@@ -228,6 +320,7 @@ struct TestPage::Impl {
         tuLayout->setSpacing(8);
         tuTitle = heading(QStringLiteral("ЭТАПЫ ПРОВЕРКИ"), 12, tuSidebar);
         tuTitle->setObjectName(QStringLiteral("tuRuntimeTitle"));
+        tuTitle->setWordWrap(true);
         tuLayout->addWidget(tuTitle);
         tuSerial = muted(QStringLiteral("БРП"), tuSidebar);
         tuSerial->setObjectName(QStringLiteral("tuRuntimeSerial"));
@@ -263,7 +356,41 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         stageColumn->setContentsMargins(0, 0, 0, 0);
         stageColumn->setSpacing(0);
         stageColumn->addWidget(runtimeContextStrip);
-        stageColumn->addWidget(stageStack, 1);
+        auto* stageViewport = new QScrollArea(runtimePageWidget);
+        stageViewport->setObjectName(QStringLiteral("brpStageViewport"));
+        stageViewport->verticalScrollBar()->setStyleSheet(QStringLiteral(
+            "QScrollBar:vertical{background:#172129;width:8px;margin:0;}"
+            "QScrollBar::handle:vertical{background:#384852;border-radius:4px;min-height:24px;}"
+            "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"));
+        stageViewport->setFrameShape(QFrame::NoFrame);
+        stageViewport->setWidgetResizable(true);
+        stageViewport->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        stageViewport->setWidget(stageStack);
+        stageColumn->addWidget(stageViewport, 1);
+        stageColumn->addWidget(buildInstrumentPanel(runtimePageWidget));
+        auto* stageActions = new QWidget(runtimePageWidget);
+        stageActions->setObjectName(QStringLiteral("brpStageActions"));
+        auto* actions = new QHBoxLayout(stageActions);
+        actions->setContentsMargins(12, 4, 12, 8);
+        actions->setSpacing(8);
+        actions->addStretch();
+        confirm = new QPushButton(QStringLiteral("Точка готова · измерить"), stageActions);
+        confirm->setObjectName(QStringLiteral("brpMeasureAction"));
+        confirm->setProperty("brpPointAction", true);
+        retry = new QPushButton(QStringLiteral("Повторить пункт"), stageActions);
+        retry->setObjectName(QStringLiteral("brpRetryStage"));
+        proceed = new QPushButton(QStringLiteral("Продолжить с НЕ НОРМА"), stageActions);
+        proceed->setObjectName(QStringLiteral("brpContinueStage"));
+        retry->hide();
+        proceed->hide();
+        actions->addWidget(retry);
+        actions->addWidget(proceed);
+        actions->addWidget(confirm);
+        stageActions->setMinimumHeight(confirm->sizeHint().height() + 12);
+        stageColumn->addWidget(stageActions);
+        QObject::connect(retry, &QPushButton::clicked, q, &TestPage::retryStageRequested);
+        QObject::connect(proceed, &QPushButton::clicked, q, &TestPage::continueStageRequested);
+        QObject::connect(confirm, &QPushButton::clicked, q, &TestPage::pointReady);
         body->addLayout(stageColumn, 1);
         layout->addLayout(body, 1);
 
@@ -290,14 +417,13 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
     {
         auto* stagePage = new QWidget(stageStack);
         auto* stagePageLayout = new QVBoxLayout(stagePage);
-        stagePageLayout->setContentsMargins(18, 14, 18, 14);
-        stagePageLayout->setSpacing(10);
-        stageHeading = heading({}, 18, stagePage);
-        stageHeading->setObjectName(QStringLiteral("brpStageHeading"));
-        stageHeading->setWordWrap(true);
-        stagePageLayout->addWidget(stageHeading);
+        stagePageLayout->setContentsMargins(12, 8, 12, 8);
+        stagePageLayout->setSpacing(6);
         previousVoltage = muted({}, stagePage);
         previousVoltage->setObjectName(QStringLiteral("brpPreviousVoltage"));
+        auto previousPolicy = previousVoltage->sizePolicy();
+        previousPolicy.setRetainSizeWhenHidden(true);
+        previousVoltage->setSizePolicy(previousPolicy);
         previousVoltage->hide();
         stagePageLayout->addWidget(previousVoltage);
         plot = new HistoryPlot(stagePage);
@@ -307,107 +433,124 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         auto* telemetryLayout = new QVBoxLayout(telemetryPanel);
         telemetryLayout->setContentsMargins(0, 0, 0, 0);
         telemetryLayout->setSpacing(4);
-        commonOverview = new QLabel(telemetryPanel);
+        commonOverview = new QLabel(runtimeContextStrip);
         commonOverview->setObjectName(QStringLiteral("brpCommonOverview"));
-        commonOverview->setTextFormat(Qt::RichText);
-        commonOverview->setWordWrap(true);
-        commonOverview->setStyleSheet(QStringLiteral("QLabel#brpCommonOverview { background:#1d2a33; border:1px solid #384852; border-radius:6px; padding:4px; font-size:11px; }"));
-        telemetryLayout->addWidget(commonOverview);
+        commonOverview->setTextFormat(Qt::PlainText);
+        commonOverview->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        commonOverview->hide();
         telemetryHistogram = new HistoryPlot(telemetryPanel);
         telemetryHistogram->setObjectName(QStringLiteral("brpTelemetryHistogram"));
         telemetryHistogram->setOperatorStyle(true);
-        telemetryHistogram->configure(QStringLiteral("Телеметрия Орбиты · максимум за группу"), QStringLiteral("код"), {});
-        telemetryHistogram->setMinimumHeight(145);
+        telemetryHistogram->configure(QStringLiteral("Аналоговые каналы"), QStringLiteral("код"), {});
+        telemetryHistogram->setFixedHeight(145);
         telemetryHistogram->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         telemetryLayout->addWidget(telemetryHistogram, 1);
-        analogGrid = new QGridLayout;
-        analogGrid->setContentsMargins(0, 0, 0, 0);
-        analogGrid->setHorizontalSpacing(2);
-        analogGrid->setVerticalSpacing(2);
-        telemetryLayout->addLayout(analogGrid);
+        auto* discretePanel = makePanel(telemetryPanel);
+        auto* discreteLayout = new QVBoxLayout(discretePanel);
+        discreteLayout->setContentsMargins(8, 6, 8, 8);
+        discreteLayout->setSpacing(4);
+        auto* discreteTitle = heading(QStringLiteral("Дискретные каналы"), 10, discretePanel);
+        discreteTitle->setStyleSheet(QStringLiteral("color:#b4c5ce;"));
+        discreteLayout->addWidget(discreteTitle);
         telemetryGrid = new QGridLayout;
         telemetryGrid->setContentsMargins(0, 0, 0, 0);
         telemetryGrid->setHorizontalSpacing(8);
         telemetryGrid->setVerticalSpacing(3);
-        telemetryLayout->addLayout(telemetryGrid);
+        for (int column = 0; column < 4; ++column) telemetryGrid->setColumnStretch(column, 1);
+        discreteLayout->addLayout(telemetryGrid);
+        telemetryLayout->addWidget(discretePanel);
         telemetryPanel->hide();
-        stagePageLayout->insertWidget(1, telemetryPanel, 1);
+        stagePageLayout->insertWidget(0, telemetryPanel, 1);
         stagePageLayout->addWidget(plot, 1);
-        plot->setOperatorStyle(true);
 
-        auto* instrumentPanel = new QWidget(stagePage);
+        powerLimitPanel = makePanel(stagePage);
+        auto* powerStatus = new QVBoxLayout(powerLimitPanel);
+        powerStatus->setContentsMargins(14, 12, 14, 12);
+        powerStatus->setSpacing(6);
+        powerStatus->addStretch();
+        powerStatus->addWidget(caption(QStringLiteral("ПИТАНИЕ БРП"), powerLimitPanel));
+        powerLimitPhase = heading({}, 17, powerLimitPanel);
+        powerLimitPhase->setObjectName(QStringLiteral("brpPowerLimitPhase"));
+        powerStatus->addWidget(powerLimitPhase);
+        powerLimitDetail = muted({}, powerLimitPanel);
+        powerLimitDetail->setObjectName(QStringLiteral("brpPowerLimitDetail"));
+        powerStatus->addWidget(powerLimitDetail);
+        powerStatus->addStretch();
+        powerLimitPanel->hide();
+        stagePageLayout->addWidget(powerLimitPanel, 1);
+
+        plot->setOperatorStyle(true);
+        auto trendPolicy = plot->sizePolicy();
+        trendPolicy.setRetainSizeWhenHidden(true);
+        plot->setSizePolicy(trendPolicy);
+
+        stageStack->addWidget(stagePage);
+    }
+
+    QWidget* buildInstrumentPanel(QWidget* parent)
+    {
+        auto* instrumentPanel = new QWidget(parent);
         instrumentPanel->setObjectName(QStringLiteral("brpInstrumentPanel"));
         auto* instruments = new QHBoxLayout(instrumentPanel);
-        instruments->setContentsMargins(0, 0, 0, 0);
+        instruments->setContentsMargins(12, 0, 12, 0);
         instruments->setSpacing(8);
         const auto instrument = [&](const QString& title, const QString& id, QLabel*& value) {
             auto* frame = new QFrame(instrumentPanel);
             frame->setObjectName(id);
             frame->setProperty("instrument", true);
             auto* layout = new QVBoxLayout(frame);
-            layout->setContentsMargins(10, 8, 10, 8);
-            layout->setSpacing(4);
+            layout->setContentsMargins(10, 6, 10, 6);
+            layout->setSpacing(2);
             auto* titleLabel = caption(title, frame);
-            titleLabel->setWordWrap(true);
+            titleLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
             layout->addWidget(titleLabel);
             value = heading(QStringLiteral("—"), 18, frame);
             layout->addWidget(value);
             instruments->addWidget(frame, 1);
             return layout;
         };
-        auto* main = instrument(QStringLiteral("Генератор питания"), QStringLiteral("brpMainInstrument"), mainVoltageValue);
+        auto* main = instrument(QStringLiteral("Питание БРП · АКИП"), QStringLiteral("brpMainInstrument"), mainVoltageValue);
         mainVoltageValue->setObjectName(QStringLiteral("brpMainVoltage"));
         mainCurrentValue = muted(QStringLiteral("Ток: —"), mainVoltageValue->parentWidget());
         mainCurrentValue->setObjectName(QStringLiteral("brpMainCurrent"));
         mainOutput = muted(QStringLiteral("Нет данных"), mainVoltageValue->parentWidget());
         mainOutput->setObjectName(QStringLiteral("brpMainOutput"));
-        main->addWidget(mainCurrentValue);
-        main->addWidget(mainOutput);
+        auto* mainStatus = new QHBoxLayout;
+        mainStatus->addWidget(mainCurrentValue, 1);
+        mainStatus->addWidget(mainOutput);
+        main->addLayout(mainStatus);
 
-        auto* stimulus = instrument(QStringLiteral("Генератор тестового напряжения"), QStringLiteral("brpStimulusInstrument"), stimulusVoltageValue);
+        auto* stimulus = instrument(QStringLiteral("Тестовое напряжение · АКИП"),
+                                    QStringLiteral("brpStimulusInstrument"), stimulusVoltageValue);
         stimulusVoltageValue->setObjectName(QStringLiteral("brpStimulusVoltage"));
-        stimulusVoltageValue->parentWidget()->setToolTip(QStringLiteral("Источник тестового напряжения"));
-        stimulusCurrentValue = muted(QStringLiteral("Ток: —"), stimulusVoltageValue->parentWidget());
+        auto* stimulusFrame = stimulusVoltageValue->parentWidget();
+        stimulusFrame->setToolTip(QStringLiteral("Источник тестового напряжения"));
+        stimulusCurrentValue = muted(QStringLiteral("Ток: —"), stimulusFrame);
         stimulusCurrentValue->setObjectName(QStringLiteral("brpStimulusCurrent"));
-        stimulusOutput = muted(QStringLiteral("Нет данных"), stimulusVoltageValue->parentWidget());
+        stimulusOutput = muted(QStringLiteral("Нет данных"), stimulusFrame);
         stimulusOutput->setObjectName(QStringLiteral("brpStimulusOutput"));
-        stimulus->addWidget(stimulusCurrentValue);
-        stimulus->addWidget(stimulusOutput);
+        auto* stimulusStatus = new QHBoxLayout;
+        stimulusStatus->addWidget(stimulusCurrentValue, 1);
+        stimulusStatus->addWidget(stimulusOutput);
+        stimulus->addLayout(stimulusStatus);
 
-        auto* meter = instrument(QStringLiteral("Вольтметр"), QStringLiteral("brpV7Instrument"), meterValue);
+        auto* meter = instrument(QStringLiteral("Вольтметр В7"), QStringLiteral("brpV7Instrument"), meterValue);
         meterValue->setObjectName(QStringLiteral("brpV7Latest"));
-        const auto meterLine = [&](const QString& title, const char* id, QLabel*& value) {
-            auto* line = new QHBoxLayout;
-            line->setContentsMargins(0, 0, 0, 0);
-            line->addWidget(caption(title, meterValue->parentWidget()));
-            value = new QLabel(QStringLiteral("—"), meterValue->parentWidget());
-            value->setObjectName(QString::fromLatin1(id));
-            value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-            line->addWidget(value, 1);
-            meter->addLayout(line);
-        };
-        meterLine(QStringLiteral("Макс. Δ"), "brpVoltageError", maximumError);
-        stagePageLayout->addWidget(instrumentPanel);
-        
-        confirm = new QPushButton(QStringLiteral("Точка готова · измерить"), stagePage);
-        confirm->setObjectName(QStringLiteral("brpMeasureAction"));
-        confirm->setProperty("brpPointAction", true);
-        stagePageLayout->addWidget(confirm, 0, Qt::AlignRight);
-        auto* retryActions = new QHBoxLayout;
-        retry = new QPushButton(QStringLiteral("Повторить пункт"), stagePage);
-        retry->setObjectName(QStringLiteral("brpRetryStage"));
-        proceed = new QPushButton(QStringLiteral("Продолжить с НЕ НОРМА"), stagePage);
-        proceed->setObjectName(QStringLiteral("brpContinueStage"));
-        retry->hide();
-        proceed->hide();
-        retryActions->addStretch();
-        retryActions->addWidget(retry);
-        retryActions->addWidget(proceed);
-        stagePageLayout->addLayout(retryActions);
-        QObject::connect(retry, &QPushButton::clicked, q, &TestPage::retryStageRequested);
-        QObject::connect(proceed, &QPushButton::clicked, q, &TestPage::continueStageRequested);
-        QObject::connect(confirm, &QPushButton::clicked, q, &TestPage::pointReady);
-        stageStack->addWidget(stagePage);
+        auto* meterFrame = meterValue->parentWidget();
+        maximumError = muted({}, meterFrame);
+        maximumError->setObjectName(QStringLiteral("brpVoltageError"));
+        voltageTolerance = muted({}, meterFrame);
+        voltageTolerance->setObjectName(QStringLiteral("brpVoltageTolerance"));
+        auto* meterStatus = new QHBoxLayout;
+        meterStatus->addWidget(maximumError, 1);
+        meterStatus->addWidget(voltageTolerance);
+        meter->addLayout(meterStatus);
+        for (auto* detail : {mainCurrentValue, mainOutput, stimulusCurrentValue, stimulusOutput,
+                             maximumError, voltageTolerance}) {
+            detail->setWordWrap(false);
+            detail->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        }
+        return instrumentPanel;
     }
 
     void addTuRequirement(QVBoxLayout* section, const QString& key, const QString& id, const QString& name)
@@ -525,18 +668,21 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
                 *bbPrSignal = nullptr;
     QLabel* boardTime = nullptr;
     QLabel* previousVoltage = nullptr;
+    QFrame* powerLimitPanel = nullptr;
+    QLabel *powerLimitPhase = nullptr, *powerLimitDetail = nullptr;
+    std::optional<std::pair<double, double>> voltageRange;
     QLabel* commonOverview = nullptr;
     QWidget* telemetryPanel = nullptr;
     QGridLayout* telemetryGrid = nullptr;
-    QGridLayout* analogGrid = nullptr;
     HistoryPlot* telemetryHistogram = nullptr;
     QVector<TelemetryChannelDefinition> telemetryProfile;
-    QVector<QLabel*> telemetryLabels;
+    QVector<DiscreteIndicator*> telemetryLabels;
+    QString activeTelemetryAddress;
     std::optional<QVector<TelemetryChannelReading>> displayedTelemetry;
     QString voltagePlotTitle, displayedVoltageTitle;
     QLabel *runTitle = nullptr, *runSubtitle = nullptr, *contextCaption = nullptr, *context = nullptr,
            *progressCaption = nullptr, *progressText = nullptr, *tuTitle = nullptr, *tuSerial = nullptr,
-           *stageHeading = nullptr, *maximumError = nullptr;
+           *maximumError = nullptr, *voltageTolerance = nullptr;
     QVBoxLayout* tuRequirementLayout = nullptr;
     QVector<TuRequirementRow> tuRows;
     QVector<int> tuRowForStep;
@@ -575,6 +721,9 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
     impl_->tuRequirementForStep.clear();
     impl_->tuStepResults.clear();
     impl_->activeStage = -1;
+    impl_->activeTelemetryAddress.clear();
+    impl_->telemetryHistogram->setActiveBar({});
+    for (auto* indicator : impl_->telemetryLabels) if (indicator) indicator->setActive(false);
     impl_->pointReadyForOperator = false;
     clearTelemetrySnapshot();
     impl_->telemetryPanel->setVisible(!impl_->telemetryProfile.isEmpty());
@@ -595,8 +744,13 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
         const auto group = step.equipmentGroup.empty() ? QStringLiteral("Общие проверки")
                                                        : QString::fromStdString(step.equipmentGroup);
         auto& sectionRows = rowsBySection[group];
-        const auto name = QString::fromStdString(step.title).section(QStringLiteral(" · "), 0, 0);
-        const auto existing = sectionRows.constFind(requirement);
+        const auto title = QString::fromStdString(step.title);
+        const auto name = step.nodeId == "power_low" ? QStringLiteral("Нижняя граница · 24 В")
+            : step.nodeId == "power_high" ? QStringLiteral("Верхняя граница · 35 В")
+            : title.section(QStringLiteral(" · "), 0, 0);
+        const auto rowKey = step.nodeId == "power_low" || step.nodeId == "power_high"
+            ? QString::fromStdString(step.nodeId) : requirement;
+        const auto existing = sectionRows.constFind(rowKey);
         if (existing != sectionRows.cend()) {
             impl_->tuRowForStep.push_back(existing.value());
             auto& row = impl_->tuRows[existing.value()];
@@ -620,7 +774,7 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
             sections.insert(group, section);
         }
         const int index = impl_->tuRows.size();
-        sectionRows.insert(requirement, index);
+        sectionRows.insert(rowKey, index);
         impl_->tuRowForStep.push_back(index);
         impl_->addTuRequirement(section, key, requirement, name);
     }
@@ -635,30 +789,45 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
     impl_->journal->hide();
 #endif
     appendPowerSample(std::nullopt, std::nullopt);
+    impl_->meterValue->setText(QStringLiteral("—"));
     setVoltage({}, {}, {});
     impl_->hasCompletedVoltage = false;
 }
 
 void TestPage::setStage(int index, const QString& title, const QString& graphTitle,
                         const QString& unit, const QString& first, const QString& second,
-                        bool keepPreviousVoltage)
+                        bool keepPreviousVoltage, std::optional<std::pair<double, double>> voltageRange)
 {
     const int previous = impl_->activeStage;
     impl_->activeStage = index;
+    impl_->progressCaption->setText(QStringLiteral("%1 / %2").arg(index + 1).arg(impl_->tuRowForStep.size()));
     const auto requirement = impl_->tuRequirementForStep.value(index);
     impl_->contextCaption->setText(requirement.isEmpty()
         ? QStringLiteral("ТЕКУЩИЙ ЭТАП · ПОДГОТОВКА СТЕНДА")
         : QStringLiteral("ТЕКУЩИЙ ЭТАП · ТУ %1").arg(requirement));
     if (previous >= 0) impl_->refreshTuRow(impl_->tuRowForStep.at(previous));
     impl_->refreshTuRow(impl_->tuRowForStep.at(index));
-    impl_->context->setText(QStringLiteral(
-        "<span style='color:#67d8eb;font-size:14px;font-weight:800'>ЭТАП</span>"
-        "&nbsp;&nbsp;<span style='color:#eaf4fb;font-size:20px;font-weight:700'>%1</span>")
-        .arg(title.toHtmlEscaped()));
+    impl_->context->setTextFormat(Qt::PlainText);
+    impl_->context->setStyleSheet(QStringLiteral("color:#a0c9bb;"));
+    impl_->context->setText(title);
     const bool voltage = unit == QStringLiteral("В");
+    const bool discrete = unit == QStringLiteral("бит");
+    impl_->powerLimitPanel->hide();
+    impl_->activeTelemetryAddress = voltage || discrete ? graphTitle : QString{};
+    impl_->telemetryHistogram->setActiveBar(impl_->activeTelemetryAddress);
+    for (auto* indicator : impl_->telemetryLabels)
+        if (indicator)
+            indicator->setActive(indicator->property("telemetryAddress").toString() == impl_->activeTelemetryAddress);
+    auto plotPolicy = impl_->plot->sizePolicy();
+    plotPolicy.setRetainSizeWhenHidden(!graphTitle.isEmpty());
+    impl_->plot->setSizePolicy(plotPolicy);
+    impl_->plot->setVisible(!discrete && !graphTitle.isEmpty());
     impl_->telemetryPanel->setVisible(!impl_->telemetryProfile.isEmpty());
-    if (!graphTitle.isEmpty()) impl_->stageHeading->setText(graphTitle);
-    if (voltage) impl_->voltagePlotTitle = QStringLiteral("%1 · %2").arg(title, graphTitle);
+    impl_->voltageRange = voltageRange;
+    if (voltage) {
+        impl_->voltagePlotTitle = title;
+        impl_->plot->setToolTip(graphTitle);
+    }
     keepPreviousVoltage = voltage && (keepPreviousVoltage || impl_->hasCompletedVoltage);
     impl_->previousVoltage->setVisible(keepPreviousVoltage);
     if (keepPreviousVoltage) {
@@ -684,7 +853,8 @@ void TestPage::startVoltagePlot()
     impl_->displayedVoltageTitle = impl_->voltagePlotTitle;
     impl_->plot->configure(impl_->voltagePlotTitle, QStringLiteral("В"),
         QStringLiteral("M16 мин."), QStringLiteral("M16 макс."));
-    impl_->plot->setFixedRange(0.0, 0.0);
+    const auto range = impl_->voltageRange.value_or(std::pair{0.0, 0.0});
+    impl_->plot->setFixedRange(range.first, range.second);
     impl_->plot->clear();
     setVoltage({}, {}, {});
 }
@@ -698,7 +868,12 @@ void TestPage::setStageResult(int index, const tu::StepRunResult& result)
 
 void TestPage::setProgress(const QString& detail, bool pointCanStart, bool canForceOk)
 {
-    impl_->progressText->setText(detail);
+    const auto text = detail.startsWith(QStringLiteral("Захват M16:"))
+        || detail.startsWith(QStringLiteral("Группы M16:"))
+        || detail.startsWith(QStringLiteral("DEV: накопление"))
+            ? QStringLiteral("Идёт измерение") : detail;
+    impl_->progressText->setText(text);
+    impl_->progressText->setToolTip(detail);
     impl_->confirm->setVisible(pointCanStart);
     if (impl_->pointReadyForOperator != pointCanStart) {
         impl_->pointReadyForOperator = pointCanStart;
@@ -708,6 +883,13 @@ void TestPage::setProgress(const QString& detail, bool pointCanStart, bool canFo
     impl_->skipButton->setEnabled(canForceOk);
     impl_->skipHotspot->setEnabled(canForceOk);
     if (!canForceOk) impl_->skipButton->hide();
+}
+
+void TestPage::setPowerLimitStatus(const QString& phase, const QString& detail)
+{
+    impl_->powerLimitPhase->setText(phase);
+    impl_->powerLimitDetail->setText(detail);
+    impl_->powerLimitPanel->show();
 }
 
 void TestPage::setPointActionText(const QString& text)
@@ -729,9 +911,10 @@ void TestPage::setBbPrSignalAvailable(bool available)
     if (impl_->bbPrSignal) impl_->bbPrSignal->setEnabled(available);
 }
 
-void TestPage::setSeries(const QVector<double>& first, const QVector<double>& second)
+void TestPage::setSeries(const QVector<double>& first, const QVector<double>& second,
+                         const QVector<bool>& interruptions)
 {
-    impl_->plot->setSeries(first, second);
+    impl_->plot->setSeries(first, second, interruptions);
 }
 
 void TestPage::setVoltageSeries(const QVector<double>& raw, const QVector<double>& averages,
@@ -741,49 +924,48 @@ void TestPage::setVoltageSeries(const QVector<double>& raw, const QVector<double
     impl_->plot->setVoltageSeries({raw, averages, before, after, tolerance});
 }
 
+void TestPage::keepVoltageTrend(const QVector<double>& minimum, const QVector<double>& maximum,
+                                   const QVector<bool>& interruptions)
+{
+    impl_->hasCompletedVoltage = true;
+    setSeries(minimum, maximum, interruptions);
+}
+
 void TestPage::setTelemetryProfile(const QVector<TelemetryChannelDefinition>& channels)
 {
     for (auto* label : std::as_const(impl_->telemetryLabels)) delete label;
     impl_->telemetryLabels.clear();
     impl_->telemetryProfile = channels;
     impl_->displayedTelemetry.reset();
-    int analog = 0, discrete = 0;
-    for (int i = 0; i < channels.size(); ++i) {
-        const auto& channel = channels.at(i);
-        auto* label = new QLabel(impl_->telemetryPanel);
-        label->setObjectName(QStringLiteral("brpTelemetryChannel"));
-        label->setTextFormat(Qt::PlainText);
-        label->setToolTip(channel.address);
-        label->setProperty("telemetryAddress", channel.address);
-        label->setProperty("telemetryDiscrete", channel.discrete);
-        label->setAlignment(Qt::AlignCenter);
-        label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    int discrete = 0;
+    for (const auto& channel : channels) {
+        DiscreteIndicator* indicator = nullptr;
         if (channel.discrete) {
-            label->setWordWrap(true);
-            label->setMinimumHeight(34);
-            impl_->telemetryGrid->addWidget(label, discrete / 4, discrete % 4);
+            indicator = new DiscreteIndicator(channel, impl_->telemetryPanel);
+            indicator->setActive(channel.address == impl_->activeTelemetryAddress);
+            impl_->telemetryGrid->addWidget(indicator, discrete / 4, discrete % 4);
             ++discrete;
-        } else {
-            label->setWordWrap(true);
-            label->setStyleSheet(QStringLiteral("font-size:10px;color:#92a5b0;"));
-            impl_->analogGrid->addWidget(label, analog / 5, analog % 5);
-            ++analog;
         }
-        impl_->telemetryLabels.append(label);
+        impl_->telemetryLabels.append(indicator);
     }
     clearTelemetrySnapshot();
 }
 
 void TestPage::setTelemetrySnapshot(const QString& summary, const QVector<TelemetryChannelReading>& readings)
 {
-    if (impl_->commonOverview->text() != summary) impl_->commonOverview->setText(summary);
+    if (impl_->commonOverview->text() != summary) {
+        impl_->commonOverview->setText(summary);
+        impl_->contextCaption->setToolTip(summary);
+        impl_->telemetryHistogram->setAccessibleDescription(summary);
+    }
     // Presentation cache only: status text and readings are independent.
     // An identical snapshot must not rebuild the widgets or histogram.
     const auto normalized = readings.size() == impl_->telemetryProfile.size()
         ? readings : QVector<TelemetryChannelReading>(impl_->telemetryProfile.size());
     const auto equalReading = [](const auto& lhs, const auto& rhs) {
         return lhs.minimum == rhs.minimum && lhs.maximum == rhs.maximum
-            && lhs.presenceWindows == rhs.presenceWindows;
+            && lhs.presenceWindows == rhs.presenceWindows && lhs.mean == rhs.mean
+            && lhs.interrupted == rhs.interrupted && lhs.current == rhs.current;
     };
     if (impl_->displayedTelemetry && impl_->displayedTelemetry->size() == normalized.size()
         && std::equal(normalized.cbegin(), normalized.cend(),
@@ -794,34 +976,15 @@ void TestPage::setTelemetrySnapshot(const QString& summary, const QVector<Teleme
         const auto& channel = impl_->telemetryProfile.at(i);
         const auto& reading = normalized.at(i);
         const bool available = reading.minimum.has_value() && reading.maximum.has_value();
-        auto* label = impl_->telemetryLabels.at(i);
-        const auto value = !available ? QStringLiteral("—")
-            : *reading.minimum == *reading.maximum ? QString::number(*reading.minimum)
-            : QStringLiteral("%1–%2").arg(*reading.minimum).arg(*reading.maximum);
-        auto display = QStringLiteral("%1 · %2").arg(channel.name, value);
-        if (reading.presenceWindows)
-            display += QStringLiteral(" · %1/2 окон").arg(*reading.presenceWindows);
-        if (label->text() != display) {
-            label->setText(display);
-            label->setToolTip(display + QLatin1Char('\n') + channel.address);
-        }
-        label->setProperty("telemetryAvailable", available);
-        label->setProperty("telemetryMinimum", available ? QVariant(*reading.minimum) : QVariant());
-        label->setProperty("telemetryMaximum", available ? QVariant(*reading.maximum) : QVariant());
-        if (!channel.discrete) {
-            bars.append({channel.name, available ? double(*reading.maximum) : 0.0,
-                         available, false, channel.address, {}});
-            // The bar already shows the name and maximum. Keep the range or
-            // coverage detail only when it adds information.
-            label->setVisible(reading.presenceWindows.has_value()
-                || (available && *reading.minimum != *reading.maximum));
+        if (auto* indicator = impl_->telemetryLabels.at(i)) {
+            indicator->setReading(reading);
         } else {
-            // Mixed state is shown explicitly; never infer a stable bit from a range.
-            const auto background = !available ? "#26353e" : *reading.minimum != *reading.maximum
-                ? "#51483b" : *reading.maximum == 1 ? "#36564b" : "#2d3b44";
-            const auto style = QStringLiteral("background:%1;color:#d4dfdf;border-radius:4px;padding:3px;font-size:11px;")
-                .arg(QString::fromLatin1(background));
-            if (label->styleSheet() != style) label->setStyleSheet(style);
+            HistoryPlot::BarValue bar{channel.name, available ? double(reading.current.value_or(*reading.maximum)) : 0.0,
+                                      available, false, channel.address, {}};
+            if (available && reading.mean)
+                bar.statistics = HistoryPlot::BarStatistics{*reading.mean, double(*reading.minimum), double(*reading.maximum)};
+            bar.interrupted = reading.interrupted;
+            bars.append(std::move(bar));
         }
     }
     impl_->telemetryHistogram->setVisible(!bars.isEmpty());
@@ -838,33 +1001,49 @@ void TestPage::setBoardTime(const QString& text)
     if (impl_->boardTime->text() != text) impl_->boardTime->setText(text);
 }
 
+namespace {
+void presentPower(const std::optional<tu::hardware::PowerState>& state, const QString& error,
+                        QLabel* voltage, QLabel* current, QLabel* output)
+{
+    const bool received = state.has_value() && error.isEmpty();
+    const bool hasVoltage = received && std::isfinite(state->measuredVoltageV);
+    const bool hasCurrent = received && std::isfinite(state->measuredCurrentA);
+    voltage->setText(hasVoltage ? QStringLiteral("%1 В").arg(state->measuredVoltageV, 0, 'f', 3) : QStringLiteral("—"));
+    current->setText(hasCurrent ? QStringLiteral("Ток: %1 А").arg(state->measuredCurrentA, 0, 'f', 3) : QStringLiteral("Ток: —"));
+    output->setText(received
+        ? (state->outputEnabled ? QStringLiteral("Выход включён") : QStringLiteral("Выход выключен"))
+        : error.isEmpty() ? QStringLiteral("Нет данных") : QStringLiteral("Ошибка чтения"));
+    output->setToolTip(error);
+
+}
+} // namespace
+
+void TestPage::setMainPowerSample(const tu::hardware::PowerState& state)
+{
+    presentPower(state, {}, impl_->mainVoltageValue, impl_->mainCurrentValue, impl_->mainOutput);
+}
+
 void TestPage::appendPowerSample(const std::optional<tu::hardware::PowerState>& main,
                                  const std::optional<tu::hardware::PowerState>& stimulus,
                                  const QString& mainError, const QString& stimulusError)
 {
-    const auto present = [](const std::optional<tu::hardware::PowerState>& state, const QString& error,
-                            QLabel* voltage, QLabel* current, QLabel* output) {
-        const bool received = state.has_value() && error.isEmpty();
-        const bool hasVoltage = received && std::isfinite(state->measuredVoltageV);
-        const bool hasCurrent = received && std::isfinite(state->measuredCurrentA);
-        voltage->setText(hasVoltage ? QStringLiteral("%1 В").arg(state->measuredVoltageV, 0, 'f', 3) : QStringLiteral("—"));
-        current->setText(hasCurrent ? QStringLiteral("Ток: %1 А").arg(state->measuredCurrentA, 0, 'f', 3) : QStringLiteral("Ток: —"));
-        output->setText(received
-            ? (state->outputEnabled ? QStringLiteral("Выход ON · последний замер") : QStringLiteral("Выход OFF · последний замер"))
-            : error.isEmpty() ? QStringLiteral("Нет данных") : QStringLiteral("Ошибка чтения"));
-        output->setToolTip(error);
-    };
-    present(main, mainError, impl_->mainVoltageValue, impl_->mainCurrentValue, impl_->mainOutput);
-    present(stimulus, stimulusError, impl_->stimulusVoltageValue, impl_->stimulusCurrentValue, impl_->stimulusOutput);
+    presentPower(main, mainError, impl_->mainVoltageValue, impl_->mainCurrentValue, impl_->mainOutput);
+    presentPower(stimulus, stimulusError, impl_->stimulusVoltageValue, impl_->stimulusCurrentValue, impl_->stimulusOutput);
 }
 
-void TestPage::setVoltage(const QString& before, const QString& after, const QString& error, const QString& source)
+void TestPage::setVoltage(const QString& before, const QString& after, const QString& error,
+                          const QString& source, const QString& tolerance)
 {
-    impl_->maximumError->setText(error.isEmpty() ? QStringLiteral("—") : error);
-    impl_->meterValue->setText(!after.isEmpty() ? after : !before.isEmpty() ? before : QStringLiteral("—"));
+    const auto value = !after.isEmpty() ? after : before;
+    const bool previous = value.isEmpty() && impl_->meterValue->text() != QStringLiteral("—");
+    if (!value.isEmpty()) impl_->meterValue->setText(value);
+    impl_->maximumError->setText(previous ? QStringLiteral("Последний замер")
+        : QStringLiteral("Погрешность %1").arg(error.isEmpty() ? QStringLiteral("—") : error));
+    impl_->voltageTolerance->setText(previous ? QString()
+        : QStringLiteral("Допуск %1").arg(tolerance.isEmpty() ? QStringLiteral("—") : tolerance));
     impl_->meterValue->setToolTip(!source.isEmpty() ? source
-        : after.isEmpty() && before.isEmpty() ? QStringLiteral("Нет измерений В7")
-                                              : QStringLiteral("Показание В7"));
+        : previous ? QStringLiteral("Последнее полученное показание В7")
+        : value.isEmpty() ? QStringLiteral("Нет измерений В7") : QStringLiteral("Показание В7"));
 }
 
 void TestPage::appendRunEvent(const tu::RunEvent& event)
@@ -880,4 +1059,14 @@ void TestPage::finishRun(const tu::ScenarioRunResult& result)
     setProgress({}, false);
     impl_->tuFlow->completeRun(result);
     showFlow();
+}
+
+void TestPage::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    const int sidebarWidth = std::clamp(event->size().width() * 155 / 1000, 156, 250);
+    const int titleWidth = impl_->tuTitle->fontMetrics().horizontalAdvance(impl_->tuTitle->text()) + 26;
+    impl_->sidebarStack->setFixedWidth(std::max(sidebarWidth, titleWidth));
+    impl_->plot->setMinimumHeight(event->size().height() < 660 ? 88 : 120);
+    impl_->telemetryHistogram->setFixedHeight(std::clamp(event->size().height() * 24 / 100, 134, 220));
 }

@@ -41,6 +41,7 @@ public:
     void setRs485Port(const QString& port);
     QString rs485Port() const;
     bool voltageAverageEnabled() const;
+    bool powerLimitsSelected() const;
     int testScope() const; // 0: весь БРП, 3/4: ячейка, -1: выбранные проверки.
     QStringList selectedTestAddresses() const;
 #if BRP_ENABLE_MANUAL_TESTS
@@ -69,6 +70,7 @@ private:
     QWidget* operatorPage_ = nullptr;
     QWidget* reportPage_ = nullptr;
     QComboBox* rs485_ = nullptr;
+    QComboBox* runMode_ = nullptr;
 #if BRP_ENABLE_MANUAL_TESTS
     QComboBox* voltageMethod_ = nullptr;
     QComboBox* testScope_ = nullptr;
@@ -97,8 +99,8 @@ private:
     QLabel* reportError_ = nullptr;
     QLabel* completionVerdict_ = nullptr;
     QLabel* completionCause_ = nullptr;
-    QPushButton* completionDetailsButton_ = nullptr;
-    QPlainTextEdit* completionDetails_ = nullptr;
+    QPushButton* completionOpenTxt_ = nullptr;
+    QLabel* completionErrorValues_ = nullptr;
     QLabel* reportSerial_ = nullptr;
     QLabel* reportOperator_ = nullptr;
     QLabel* reportDate_ = nullptr;

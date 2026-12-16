@@ -21,6 +21,9 @@ struct TelemetryChannelReading {
     std::optional<unsigned> minimum;
     std::optional<unsigned> maximum;
     std::optional<int> presenceWindows;
+    std::optional<double> mean;
+    bool interrupted = false;
+    std::optional<unsigned> current;
 };
 
 class TestPage final : public QWidget
@@ -37,21 +40,27 @@ public:
     void beginRun(const tu::ScenarioRunResult& result);
     void setStage(int index, const QString& title, const QString& graphTitle,
                   const QString& unit = {}, const QString& first = {}, const QString& second = {},
-                  bool keepPreviousVoltage = false);
+                  bool keepPreviousVoltage = false,
+                  std::optional<std::pair<double, double>> voltageRange = std::nullopt);
     void startVoltagePlot();
     void setStageResult(int index, const tu::StepRunResult& result);
     void setProgress(const QString& detail, bool pointCanStart, bool canForceOk = false);
+    void setPowerLimitStatus(const QString& phase, const QString& detail);
     void setPointActionText(const QString& text);
     void setRetryAvailable(bool available, bool allowContinue = true);
     void setBbPrSignalAvailable(bool available);
-    void setSeries(const QVector<double>& first, const QVector<double>& second = {});
+    void setSeries(const QVector<double>& first, const QVector<double>& second = {},
+                   const QVector<bool>& interruptions = {});
     void setVoltageSeries(const QVector<double>& raw, const QVector<double>& averages,
                           double before, double after, std::optional<double> tolerance);
+    void keepVoltageTrend(const QVector<double>& minimum, const QVector<double>& maximum,
+                          const QVector<bool>& interruptions);
     void setBoardTime(const QString& text);
     void setTelemetryProfile(const QVector<TelemetryChannelDefinition>& channels);
     void setTelemetrySnapshot(const QString& summary, const QVector<TelemetryChannelReading>& readings);
     void clearTelemetrySnapshot();
-    void setVoltage(const QString& before, const QString& after, const QString& error, const QString& source = {});
+    void setVoltage(const QString& before, const QString& after, const QString& error, const QString& source = {}, const QString& tolerance = {});
+    void setMainPowerSample(const tu::hardware::PowerState& state);
     void appendPowerSample(const std::optional<tu::hardware::PowerState>& main,
                           const std::optional<tu::hardware::PowerState>& stimulus,
                           const QString& mainError = {}, const QString& stimulusError = {});
@@ -65,6 +74,9 @@ signals:
     void continueStageRequested();
     void bbPrSignalRequested();
     void pointReady();
+
+protected:
+    void resizeEvent(QResizeEvent* event) override;
 
 private:
     struct Impl;

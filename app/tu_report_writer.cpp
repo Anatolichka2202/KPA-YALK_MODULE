@@ -178,6 +178,12 @@ void writeMeasurement(QString& output, const tu::MeasurementResult& value, const
                  reference,
                  displayedAttribute(value, "yagr_min_v"), displayedAttribute(value, "yagr_max_v"),
                  error, status);
+        if (evaluated && value.upperLimit > 0) {
+            output += QStringLiteral("    Фактическая погрешность %1 В    Допустимая погрешность %2 В")
+                .arg(reportNumber(value.measured, 4), reportNumber(value.upperLimit, 4));
+            if (value.verdict == tu::RunVerdict::Fail && value.measured > value.upperLimit)
+                output += QStringLiteral("    Погрешность выше допуска");
+        }
         if (reportAttribute(value, "tolerance_band") == QStringLiteral("working_only"))
             output += QStringLiteral("    Предел ТУ 1 % превышен");
         output += QLatin1Char('\n');
@@ -271,7 +277,8 @@ void writeProtocolSteps(QString& output, const tu::ScenarioRunResult& run)
                 // остаются в JSON; не повторяем их дерево в операторском TXT.
                 for (const auto& measurement : step->measurements)
                     writeMeasurement(output, measurement, *step);
-                if (!step->message.empty() && step->measurements.empty())
+                if (!step->message.empty() && (step->measurements.empty()
+                    || step->verdict == tu::RunVerdict::Error || step->verdict == tu::RunVerdict::Incomplete))
                     output += QStringLiteral("    %1\n").arg(cleanReportMessage(step->message));
                 channelVerdict = tu::combineVerdicts(channelVerdict, step->verdict);
                 channelWorking |= tu::usedWorkingTolerance(*step);
@@ -516,10 +523,16 @@ void saveRunJson(const tu::ScenarioRunResult& result, const QString& operatorNam
 }
 } // namespace
 
+QString tuReportPath(const tu::ScenarioRunResult& result)
+{
+    if (result.runId.empty()) return {};
+    return protocolPath(result, QStringLiteral("txt"));
+}
+
 void writeTuProgress(const tu::ScenarioRunResult& result)
 {
     if (result.runId.empty()) throw std::invalid_argument("Пустой идентификатор прогона БРП");
-    saveProtocolText(protocolPath(result, QStringLiteral("txt")), makeProtocolText(result, {}));
+    saveProtocolText(tuReportPath(result), makeProtocolText(result, {}));
     saveRunJson(result, {});
 }
 
@@ -707,7 +720,7 @@ QJsonObject readTuCheckpoint(const QString& path)
 QString writeTuReport(const tu::ScenarioRunResult& result, const QString& operatorName)
 {
     if (result.runId.empty()) throw std::invalid_argument("Пустой идентификатор прогона БРП");
-    const auto path = protocolPath(result, QStringLiteral("txt"));
+    const auto path = tuReportPath(result);
     saveProtocolText(path, makeProtocolText(result, operatorName));
     saveRunJson(result, operatorName);
     return path;

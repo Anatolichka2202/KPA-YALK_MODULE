@@ -10,6 +10,7 @@
 #include <vector>
 
 // TXT и JSON обновляются в одном каталоге; инженерная история читает тот же JSON.
+QString tuReportPath(const tu::ScenarioRunResult& result);
 void writeTuProgress(const tu::ScenarioRunResult& result);
 #if BRP_ENABLE_MANUAL_TESTS
 QFileInfoList listTuCheckpoints();

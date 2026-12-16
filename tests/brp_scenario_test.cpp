@@ -19,6 +19,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QDialog>
+#include <QScreen>
+#include <QScrollArea>
 #include <QDialogButtonBox>
 #include <QTreeWidget>
 #include <QDir>
@@ -289,32 +291,38 @@ void testTelemetryProfilePresentation()
 
     BrpTuWindow physical(false); // No equipment interaction is started.
     const auto labels = physical.findChildren<QLabel*>(QStringLiteral("brpTelemetryChannel"));
-    require(static_cast<std::size_t>(labels.size()) == specs.size(), "profile widget count mismatch");
     const auto* chart = static_cast<brp::ui::HistoryPlot*>(physical.findChild<QWidget*>("brpTelemetryHistogram"));
     require(chart != nullptr, "operator histogram missing");
-    const auto analogCount = std::count_if(labels.cbegin(), labels.cend(), [](const QLabel* label) {
-        return !label->property("telemetryDiscrete").toBool();
-    });
-    require(chart->bars().size() == analogCount, "analog histogram differs from validated profile");
-    for (const auto& bar : chart->bars()) require(!bar.valid, "histogram fabricated a physical reading");
+    require(chart->bars().size() == 10 && labels.size() == 8
+        && chart->bars().size() + labels.size() == static_cast<qsizetype>(specs.size()),
+        "passive monitoring lost an address");
     std::set<std::string> seen;
+    for (const auto& bar : chart->bars()) {
+        require(!bar.valid && seen.insert(bar.address.toStdString()).second,
+                "histogram fabricated a reading or repeated an address");
+    }
     for (const auto* label : labels) {
         const auto address = label->property("telemetryAddress").toString().toStdString();
-        const auto spec = std::find_if(specs.begin(), specs.end(), [&](const auto& s) { return s.address == address; });
-        require(spec != specs.end() && seen.insert(address).second, "unexpected or duplicate telemetry widget");
-        require(label->text() == QString::fromStdString(spec->name) + QStringLiteral(" · —")
-            && !label->property("telemetryAvailable").toBool()
-            && !label->property("telemetryMinimum").isValid()
-            && !label->property("telemetryMaximum").isValid(),
-            "physical HMI fabricated telemetry before acquisition");
+        require(seen.insert(address).second && label->property("telemetryDiscrete").toBool()
+            && !label->property("telemetryAvailable").toBool(), "invalid discrete indicator before acquisition");
     }
+    for (const auto& spec : specs)
+        require(seen.count(spec.address) == 1, "profile address is missing from presentation");
 
     // Exercise presentation only, with generic test inputs (no hardware profile expansion).
     TestPage page;
     page.setTelemetryProfile({{QStringLiteral("sample-a"), QStringLiteral("A"), false},
                               {QStringLiteral("sample-b"), QStringLiteral("B"), true}});
     tu::ScenarioRunResult run;
-    run.steps = {{"first", "First", "A"}, {"second", "Second", "B"}};
+    run.objectSerial = "DEMO";
+    run.scenarioTitle = "Имитация · испытание по ТУ";
+    run.steps = {{"rs485", "Интерфейс", "3.2.1.12.1", tu::RunVerdict::Ok},
+                 {"pos", "ПОС1–ПОС4", "3.2.1.6.3"},
+                 {"bb", "ББ СУ · ББ ПР", "3.2.1.7.3"},
+                 {"eptm", "Ептм", "3.2.1.7.3", tu::RunVerdict::NotRun, {}, {}, {}, false, false, "ЯГР-4"},
+                 {"pna", "ПНА", "3.2.1.6.7–3.2.1.6.8"},
+                 {"command", "Команда 1", "3.2.1.8.1–3.2.1.8.2"},
+                 {"contacts", "Uск1–Uск4", "3.2.1.10.1"}};
     page.beginRun(run);
     page.show();
     page.setStage(0, QStringLiteral("First"), QStringLiteral("Graph"));
@@ -322,44 +330,115 @@ void testTelemetryProfilePresentation()
     auto* histogram = static_cast<brp::ui::HistoryPlot*>(page.findChild<QWidget*>("brpTelemetryHistogram"));
     require(histogram && histogram->isVisible() && histogram->bars().size() == 1
         && !histogram->bars().front().valid, "operator histogram omitted missing analog channel");
-    require(cells.size() == 2 && cells[1]->isVisible() && !cells[0]->isVisible(),
-            "discrete indicator missing or redundant analog label visible");
-    require(cells[1]->wordWrap() && cells[1]->toolTip().contains(QStringLiteral("B · —")),
-            "discrete label must wrap and expose its complete text");
-    require(page.findChild<QLabel*>("brpStageHeading")->wordWrap(),
-            "long stage heading must wrap");
+    require(cells.size() == 1 && cells.front()->isVisible(), "redundant analog label or missing discrete indicator");
+    const auto* bit = cells.front();
+    require(bit->accessibleName().contains(QStringLiteral("нет данных")), "unavailable state not exposed");
     QVector<TelemetryChannelReading> values(2);
     values[0].minimum = values[0].maximum = 0;
     page.setTelemetrySnapshot(QStringLiteral("test"), values);
-    require(cells[0]->property("telemetryAvailable").toBool()
-        && cells[0]->text() == QStringLiteral("A · 0")
-        && cells[0]->property("telemetryMinimum").toUInt() == 0
-        && !cells[1]->property("telemetryAvailable").toBool()
-        && cells[1]->text() == QStringLiteral("B · —"),
-        "real zero and unavailable readings were conflated");
-    require(histogram->bars().front().valid && histogram->bars().front().value == 0,
-            "histogram lost a real zero");
-    // Repeating an identical presentation snapshot or changing only its summary
-    // must preserve the displayed values, including a real zero.
-    page.setTelemetrySnapshot(QStringLiteral("new summary"), values);
     require(histogram->bars().front().valid && histogram->bars().front().value == 0
-        && cells[0]->property("telemetryAvailable").toBool(),
-        "unchanged presentation snapshot lost its reading");
-    page.setStage(1, QStringLiteral("Second"), QStringLiteral("Graph"), QStringLiteral("В"));
-    require(histogram->isVisible() && histogram->bars().front().valid
-        && cells[1]->isVisible() && cells[0]->text() == QStringLiteral("A · 0"),
-        "telemetry disappeared on stage change");
+        && !bit->property("telemetryAvailable").toBool(), "real zero and unavailable readings were conflated");
+    values[0].minimum = values[0].maximum = 341;
+    values[0].maximum = 400;
+    values[0].mean = 370;
+    values[0].current = 341;
+    values[0].interrupted = true;
+    values[1].minimum = 0;
+    values[1].maximum = 1;
+    page.setTelemetrySnapshot(QStringLiteral("новый снимок"), values);
+    require(histogram->bars().front().valid && histogram->bars().front().value == 341
+        && histogram->bars().front().statistics->maximum == 400
+        && histogram->bars().front().statistics->mean == 370
+        && histogram->bars().front().interrupted
+        && bit->accessibleName().endsWith(QStringLiteral("0 и 1")),
+        "quality layer replaced a usable code or collapsed the mixed bit");
+    page.setStage(1, QStringLiteral("Second"), QStringLiteral("sample-a"), QStringLiteral("В"));
+    require(histogram->isVisible() && histogram->bars().front().valid && bit->isVisible(),
+            "telemetry disappeared on stage change");
     page.clearTelemetrySnapshot();
-    require(histogram->bars().size() == 1 && !histogram->bars().front().valid,
-            "histogram retained a stale value");
-    for (const auto* cell : cells)
-        require(!cell->property("telemetryAvailable").toBool()
-            && !cell->property("telemetryMinimum").isValid()
-            && !cell->property("telemetryMaximum").isValid()
-            && cell->text().endsWith(QStringLiteral(" · —")), "stale telemetry remained after clearing");
+    require(histogram->bars().size() == 1 && !histogram->bars().front().valid
+        && !bit->property("telemetryAvailable").toBool(), "HMI retained stale values");
     page.setTelemetrySnapshot(QStringLiteral("malformed fixture"), values.mid(0, 1));
-    require(!cells[0]->property("telemetryAvailable").toBool()
-        && !cells[1]->property("telemetryAvailable").toBool(), "partial snapshot assigned a mismatched reading");
+    require(!histogram->bars().front().valid && !bit->property("telemetryAvailable").toBool(),
+            "partial snapshot assigned a mismatched reading");
+
+    // Снимок компоновки с полным набором адресов и синтетическими отсчётами.
+    QVector<TelemetryChannelDefinition> channels;
+    QVector<TelemetryChannelReading> readings;
+    QString active;
+    for (const auto& bar : chart->bars()) {
+        const int i = channels.size();
+        if (i == 2) active = bar.address;
+        channels.append({bar.address, bar.name, false});
+        const unsigned readingCodes[] = {380, 520, 841, 101, 600, 310, 725, 160, 240, 85};
+        const unsigned code = readingCodes[i];
+        readings.append({code - 65, code + 25, {}, double(code - 20), i == 2, code});
+    }
+    for (int i = 0; i < labels.size(); ++i) {
+        const auto* item = labels[i];
+        channels.append({item->property("telemetryAddress").toString(),
+                         item->accessibleName().section(QStringLiteral(" · "), 0, 0), true});
+        if (i == 0) readings.append(TelemetryChannelReading{});
+        else if (i == 1) readings.append({0, 1});
+        else readings.append({unsigned(i % 2), unsigned(i % 2)});
+    }
+    TestPage layout;
+    layout.setTelemetryProfile(channels);
+    layout.beginRun(run);
+    layout.show();
+    layout.setStage(1, QStringLiteral("ПОС3 · измерение 3,3 В"), active, QStringLiteral("В"),
+                    QStringLiteral("ЯГР мин., В"), QStringLiteral("ЯГР макс., В"), false, std::pair{0.0, 3.3});
+    layout.setTelemetrySnapshot(QStringLiteral("M16 · приём данных"), readings);
+    const auto gap = std::numeric_limits<double>::quiet_NaN();
+    layout.setSeries({2.25, 2.30, 2.20, gap, gap, 2.22, 2.30, 2.27},
+                     {2.32, 2.37, 2.28, gap, gap, 2.30, 2.38, 2.34},
+                     {false, false, false, true, true, false, false, false});
+    layout.setVoltage({}, QStringLiteral("3,298 В"), QStringLiteral("0,012 В"), {}, QStringLiteral("0,0495 В"));
+    tu::hardware::PowerState power;
+    power.outputEnabled = true;
+    power.measuredVoltageV = 27.0;
+    power.measuredCurrentA = 0.4;
+    auto stimulus = power;
+    stimulus.measuredVoltageV = 3.3;
+    stimulus.measuredCurrentA = 0.002;
+    layout.appendPowerSample(power, stimulus);
+    layout.setProgress(QStringLiteral("Измерительная точка готова"), true);
+    for (const auto& screen : {QSize(1600, 900), QSize(1366, 768)}) {
+        const auto scale = layout.devicePixelRatioF();
+        const QSize logical(qRound(screen.width() / scale), qRound(screen.height() / scale));
+        layout.resize(logical);
+        QApplication::processEvents();
+        if (layout.size() != logical)
+            throw std::runtime_error(QStringLiteral("operator viewport %1x%2, expected %3x%4")
+                .arg(layout.width()).arg(layout.height()).arg(logical.width()).arg(logical.height()).toStdString());
+        auto* bars = layout.findChild<QWidget*>("brpTelemetryHistogram");
+        require(bars && bars->width() >= 700 && bars->isVisible(), "analog plot was clipped");
+        for (auto* toggle : layout.findChildren<QLabel*>("brpTelemetryChannel")) {
+            const QRect rect(toggle->mapTo(&layout, QPoint{}), toggle->size());
+            require(toggle->isVisible() && layout.rect().contains(rect), "discrete signal is outside viewport");
+        }
+        const auto* viewport = layout.findChild<QScrollArea*>("brpStageViewport")->viewport();
+        const auto* instruments = layout.findChild<QWidget*>("brpInstrumentPanel");
+        const auto* measure = layout.findChild<QPushButton*>("brpMeasureAction");
+        const QRect instrumentRect(instruments->mapTo(&layout, QPoint{}), instruments->size());
+        require(instruments->isVisible() && layout.rect().contains(instrumentRect)
+            && !viewport->isAncestorOf(instruments), "instrument footer scrolled out of view");
+        const QRect actionRect(measure->mapTo(&layout, QPoint{}), measure->size());
+        require(layout.rect().contains(actionRect) && !viewport->isAncestorOf(measure),
+                "primary action clipped by compact viewport");
+        saveHmiScreenshot(layout, QStringLiteral("hmi_%1_%2").arg(screen.width()).arg(scale * 100, 0, 'f', 0));
+    }
+    const auto* instruments = layout.findChild<QWidget*>("brpInstrumentPanel");
+    const auto instrumentPosition = instruments->mapTo(&layout, QPoint{});
+    const auto scale = layout.devicePixelRatioF();
+    const auto suffix = QString::number(scale * 100, 'f', 0);
+    layout.setStage(4, QStringLiteral("ПНА · контроль состояния"), channels[10].address, QStringLiteral("бит"));
+    QApplication::processEvents();
+    require(instruments->isVisible() && instruments->mapTo(&layout, QPoint{}) == instrumentPosition
+        && layout.findChild<QLabel*>("brpV7Latest")->text() == QStringLiteral("3,298 В")
+        && !layout.findChild<QWidget*>("tuStageHistory")->isVisible(),
+        "instruments moved or last V7 reading was cleared on the discrete stage");
+    saveHmiScreenshot(layout, QStringLiteral("hmi_discrete_1366_") + suffix);
 }
 
 void saveHmiScreenshot(QWidget& window, const QString& name)
@@ -411,7 +490,7 @@ void testInstrumentPanel()
     state.outputEnabled = true;
     page.appendPowerSample(state, std::nullopt);
     require(main->text() == QStringLiteral("27.008 В") && current->text() == QStringLiteral("Ток: 0.384 А")
-        && output->text().contains(QStringLiteral("ON")) && stimulus->text() == QStringLiteral("—"),
+        && output->text() == QStringLiteral("Выход включён") && stimulus->text() == QStringLiteral("—"),
         "instrument sample mapping incorrect");
     page.setStage(1, QStringLiteral("Point"), QStringLiteral("M16"), QStringLiteral("В"));
     require(panel->isVisible() && main->text() == QStringLiteral("27.008 В"), "panel lost on stage transition");
@@ -460,7 +539,8 @@ void testPreviousVoltageRemainsVisible()
     require(previous->isVisible() && previous->text().contains(QStringLiteral("ББ СУ · 0 В"))
             && meter->text() == QStringLiteral("0.024 В"), "previous readings were erased upon stage advance");
     page.startVoltagePlot();
-    require(!previous->isVisible() && meter->text() == QStringLiteral("—"), "new point retained prior readings");
+    require(!previous->isVisible() && meter->text() == QStringLiteral("0.024 В")
+        && meter->toolTip().contains(QStringLiteral("Последнее")), "last V7 value vanished or looked current");
 }
 
 void testStageSections()
@@ -1347,7 +1427,7 @@ void testScenarioAndReport()
     require(interfaceStage && !isdStage && coverage && interfaceStage->text() == QStringLiteral("НОРМА")
         && coverage->text() == QStringLiteral("НОРМА"),
         "interface, ISD preparation or M16 coverage stage is wrong");
-    require(window.findChild<QLabel*>("brpStageHeading")->text() == QStringLiteral("M16P1A10B20T01"),
+    require(static_cast<brp::ui::HistoryPlot*>(window.findChild<QWidget*>("brpTelemetryHistogram"))->activeBar() == QStringLiteral("M16P1A10B20T01"),
         "active POS stage is missing its address");
     require(window.findChild<QWidget*>("brpInstrumentPanel")->isVisible()
         && window.findChild<QWidget*>("brpMainInstrument")->isVisible()
@@ -1527,7 +1607,7 @@ void testBaremetalCounter()
         auto* point = action(window, "brpPointAction");
         require(waitUntil([&] { return point->isVisible(); }), "passive counter did not finish the sequence gate");
         auto* overview = window.findChild<QLabel*>("brpCommonOverview");
-        require(overview && overview->text().contains(QStringLiteral("RS-485 RX · M16P2"))
+        require(overview && overview->text().contains(QStringLiteral("M16 ·"))
             && !overview->text().contains(QStringLiteral("бод")),
             "passive counter HMI must show sequence status without a baud verdict");
         window.close();
@@ -1582,6 +1662,7 @@ void testOperatorBuild()
 #endif
 
     BrpTuWindow simulation(true);
+    simulation.resize(QSize(1366, 768) / simulation.devicePixelRatioF());
     simulation.show();
     simulation.findChild<QLineEdit*>("tuManualSerial")->setText(QStringLiteral("BRP-02"));
     action(simulation, "tuStandAction")->click();
@@ -1598,11 +1679,15 @@ void testOperatorBuild()
     saveHmiScreenshot(simulation, QStringLiteral("02_analog_wait_simulation"));
     measure->click();
     require(waitUntil([&] { return measure->isVisible(); }), "RS-485 scenario did not advance after V7");
+    const QRect measureRect(measure->mapTo(&simulation, QPoint{}), measure->size());
+    require(simulation.rect().contains(measureRect), "primary action clipped after the first measurement");
     saveHmiScreenshot(simulation, QStringLiteral("03_analog_result_simulation"));
     action(simulation, "tuStopAction")->click();
     require(waitUntil([&] {
         return simulation.findChild<QPushButton*>("brpCompletionBack")->isVisible();
     }, 20000), "report entry is missing after asynchronous stop");
+    auto* stoppedTxt = simulation.findChild<QPushButton*>("brpCompletionOpenTxt");
+    require(stoppedTxt && stoppedTxt->isVisible() && stoppedTxt->isEnabled(), "stopped run has no TXT preview");
     saveHmiScreenshot(simulation, QStringLiteral("05_stopped_simulation"));
     const QDir output(reports.path());
     const auto protocols = output.entryInfoList({QStringLiteral("TU_*.txt")}, QDir::Files);
@@ -1641,6 +1726,8 @@ void testOperatorBuild()
     auto* confirmOperator = completion.findChild<QPushButton*>("brpConfirmOperator");
     require(entry && confirmOperator && entry->isVisible() && !confirmOperator->isEnabled(),
         "operator identity confirmation missing");
+    completion.resize(1000, 650);
+    saveHmiScreenshot(completion, QStringLiteral("04_success_operator_entry"));
     entry->setText(QStringLiteral("Тестовый оператор"));
     confirmOperator->click();
     require(completion.findChild<QPushButton*>("brpCompletionBack")->isVisible()
@@ -1649,7 +1736,52 @@ void testOperatorBuild()
         "successful operator completion did not stay on the same page");
     require(readText(output.filePath(QStringLiteral("TU_operator-completion-fixture.txt"))).contains(QStringLiteral("Тестовый оператор")),
         "operator attribution was not saved");
+    auto* preview = completion.findChild<QPushButton*>("brpCompletionOpenTxt");
+    require(preview && preview->isVisible() && preview->isEnabled(), "completed run has no TXT preview");
+    completion.resize(1000, 650);
     saveHmiScreenshot(completion, QStringLiteral("04_completion_simulation"));
+
+    fixture.runId = "operator-failed-completion-fixture";
+    fixture.verdict = fixture.steps.front().verdict = tu::RunVerdict::Fail;
+    fixture.steps.front().title = "ПОС3 · 0 В";
+    tu::MeasurementResult failure;
+    failure.unit = "В";
+    failure.verdict = tu::RunVerdict::Fail;
+    failure.measured = 1.101;
+    failure.upperLimit = 0.0495;
+    failure.attributes = {{"nominal_target_v", "0"}, {"evaluation_method", "average16"},
+                          {"yagr_min_v", "0.000"}, {"yagr_max_v", "1.101"}};
+    fixture.steps.front().measurements = {failure};
+    writeTuProgress(fixture);
+    completion.completeRun(fixture);
+    const auto errors = completion.findChild<QLabel*>("brpCompletionErrorValues")->text();
+    require(!entry->isVisible() && preview->isEnabled()
+        && errors.contains(QStringLiteral("1,1010 В")) && errors.contains(QStringLiteral("0,0495 В")),
+        "failed run did not show actual vs allowed error and TXT without operator entry");
+    saveHmiScreenshot(completion, QStringLiteral("06_failed_simulation"));
+    bool displayedTxt = false;
+    QTimer::singleShot(0, &completion, [&] {
+        auto* dialog = completion.findChild<QDialog*>("brpTxtPreview");
+        if (!dialog) return;
+        displayedTxt = dialog->findChild<QPlainTextEdit*>()->toPlainText()
+            .contains(QStringLiteral("Допустимая погрешность 0,0495 В"));
+        dialog->reject();
+    });
+    preview->click();
+    require(displayedTxt, "TXT preview did not open the saved failed report");
+
+    fixture.runId = "operator-stream-error-fixture";
+    fixture.verdict = fixture.steps.front().verdict = tu::RunVerdict::Error;
+    fixture.steps.front().message = "Ошибка потока Орбита: Virtual ADC stream disconnected";
+    fixture.steps.front().measurements.clear();
+    writeTuProgress(fixture);
+    completion.completeRun(fixture);
+    require(!entry->isVisible() && preview->isEnabled()
+        && completion.findChild<QLabel*>("brpCompletionCause")->text().contains(
+            QStringLiteral("Прерван приём отсчётов Орбиты"))
+        && readText(tuReportPath(fixture)).contains(QStringLiteral("Ошибка потока Орбита")),
+        "acquisition error lost its cause or TXT");
+    saveHmiScreenshot(completion, QStringLiteral("07_adc_loss_simulation"));
     if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
     else qputenv("TU_REPORT_DIR", previous);
 }
@@ -1882,7 +2014,7 @@ void testPosVoltageSweep()
         "V7 fault did not pause with only the recovery action available");
     faultRetry->click();
     require(waitUntil([&] { return faultMeasure->isVisible(); }), "V7 recovery did not reinstate the point");
-    require(failure.findChild<QLabel*>("brpStageHeading")->text() == QStringLiteral("M16P1A10B20T01"),
+    require(static_cast<brp::ui::HistoryPlot*>(failure.findChild<QWidget*>("brpTelemetryHistogram"))->activeBar() == QStringLiteral("M16P1A10B20T01"),
         "V7 recovery changed the selected channel");
     faultMeasure->click();
     require(waitUntil([&] { return faultMeasure->isVisible(); }), "recovered V7 point did not complete");
@@ -1992,6 +2124,54 @@ void testHistoryAfterCrash()
 
 #endif
 
+void testSupplyLimits()
+{
+    const QTemporaryDir reports;
+    require(reports.isValid(), "power limits report directory could not be created");
+    qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
+
+    BrpTuWindow simulation(true);
+    simulation.resize(QSize(1366, 768) / simulation.devicePixelRatioF());
+    simulation.show();
+    simulation.findChild<QLineEdit*>("tuManualSerial")->setText(QStringLiteral("BRP-POWER-SIM"));
+    auto* mode = simulation.findChild<QComboBox*>("brpRunMode");
+    require(mode && !mode->currentData().toBool(), "default TU mode was replaced");
+    mode->setCurrentIndex(mode->findData(true));
+    action(simulation, "tuStandAction")->click();
+    action(simulation, "tuStartAction")->click();
+    auto* title = simulation.findChild<QLabel*>("frozenProcedureContext");
+    auto* phase = simulation.findChild<QLabel*>("brpPowerLimitPhase");
+    auto* progress = simulation.findChild<QLabel*>("brpPowerLimitDetail");
+    auto* volts = simulation.findChild<QLabel*>("brpMainVoltage");
+
+    require(waitUntil([&] { return title->text().contains(QStringLiteral("Нижняя граница"))
+        && volts->text() == QStringLiteral("24.000 В")
+        && progress->text().contains(QStringLiteral("M16 поступает")); }, 24000),
+        "lower voltage hold did not display verified voltage and fresh M16");
+    saveHmiScreenshot(simulation, QStringLiteral("08_power_24v"));
+    require(waitUntil([&] { return phase->text().contains(QStringLiteral("Штатные 27 В"))
+        && volts->text() == QStringLiteral("27.000 В")
+        && progress->text().contains(QStringLiteral("M16 поступает")); }, 35000),
+        "nominal intermission did not show fresh M16");
+    saveHmiScreenshot(simulation, QStringLiteral("09_power_recovery"));
+    require(waitUntil([&] { return title->text().contains(QStringLiteral("Верхняя граница"))
+        && volts->text() == QStringLiteral("35.000 В")
+        && progress->text().contains(QStringLiteral("M16 поступает")); }, 15000),
+        "upper voltage hold did not display verified voltage and fresh M16");
+    saveHmiScreenshot(simulation, QStringLiteral("10_power_35v"));
+    require(waitUntil([&] { return simulation.findChild<QLineEdit*>("tuCompletionOperator")->isVisible(); }, 42000),
+        "power limits did not complete successfully after returning to nominal");
+    const auto files = QDir(reports.path()).entryList({QStringLiteral("TU_*.txt")}, QDir::Files);
+    require(files.size() == 1, "power limits TXT missing");
+    const auto txt = readText(QDir(reports.path()).filePath(files.front()));
+    require(txt.contains(QStringLiteral("Нижняя граница питания · 24 В"))
+        && txt.contains(QStringLiteral("Верхняя граница питания · 35 В"))
+        && txt.count(QStringLiteral("Выдержка 30.0 с.")) == 2
+        && txt.count(QStringLiteral("После возврата на 27 В получены свежие кадры M16.")) == 2,
+        "power limits report lost hold or fresh frame evidence");
+    saveHmiScreenshot(simulation, QStringLiteral("11_power_complete"));
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1999,6 +2179,10 @@ int main(int argc, char** argv)
     QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication application(argc, argv);
     try {
+        if (application.arguments().contains(QStringLiteral("--power-limits"))) {
+            testSupplyLimits();
+            return 0;
+        }
 #if BRP_ENABLE_MANUAL_TESTS
         if (application.arguments().contains(QStringLiteral("--checkpoint-child"))) {
             QLockFile lock(brpPowerLockPath());

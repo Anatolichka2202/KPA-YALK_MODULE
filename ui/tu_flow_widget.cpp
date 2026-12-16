@@ -20,6 +20,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSet>
@@ -256,6 +257,15 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     rs485Label_->setBuddy(rs485_);
     serialLayout->addWidget(rs485Label_);
     serialLayout->addWidget(rs485_);
+    auto* modeLabel = muted(QStringLiteral("Сценарий проверки"), serialCard);
+    runMode_ = new QComboBox(serialCard);
+    runMode_->setObjectName(QStringLiteral("brpRunMode"));
+    runMode_->addItem(QStringLiteral("Штатная проверка по ТУ"), false);
+    runMode_->addItem(QStringLiteral("Питание БРП · 24–35 В"), true);
+    modeLabel->setBuddy(runMode_);
+    serialLayout->addWidget(modeLabel);
+    serialLayout->addWidget(runMode_);
+    connect(runMode_, &QComboBox::currentIndexChanged, this, [this] { updateSelectionAvailability(); });
 #if BRP_ENABLE_MANUAL_TESTS
     auto* methodLabel = new QLabel(QStringLiteral("Оценка в ручной диагностике"), serialCard);
     methodLabel->setObjectName(QStringLiteral("brpVoltageMethodLabel"));
@@ -405,6 +415,15 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     operatorOuter->addLayout(topBar(QStringLiteral("БРП · завершено"), operatorPage_));
     operatorOuter->addStretch();
     auto* operatorCard = panel(operatorPage_);
+    operatorPage_->setStyleSheet(QStringLiteral(
+        "QWidget#brpCompletion{background:#172129;}"
+        "QFrame[panel='true']{background:#1d2a33;border:1px solid #384852;}"
+        "QPushButton#brpCompletionOpenTxt,QPushButton#brpConfirmOperator{"
+        "background:#27485a;border:1px solid #789bad;font-weight:700;}"
+        "QPushButton#brpCompletionOpenTxt:hover,QPushButton#brpConfirmOperator:hover{border-color:#a0c9bb;}"
+        "QPushButton#brpCompletionOpenTxt:disabled,QPushButton#brpConfirmOperator:disabled{"
+        "background:#22313a;color:#92a5b0;border-color:#384852;}"));
+    operatorPage_->setObjectName(QStringLiteral("brpCompletion"));
     operatorCard->setMaximumWidth(720);
     auto* operatorLayout = new QVBoxLayout(operatorCard);
     operatorLayout->setContentsMargins(30, 28, 30, 28);
@@ -417,41 +436,28 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     completionCause_->setObjectName(QStringLiteral("brpCompletionCause"));
     completionCause_->setTextFormat(Qt::PlainText);
     operatorLayout->addWidget(completionCause_);
-    completionDetailsButton_ = new QPushButton(QStringLiteral("Подробности"), operatorCard);
-    completionDetailsButton_->setCheckable(true);
-    operatorLayout->addWidget(completionDetailsButton_, 0, Qt::AlignLeft);
-    completionDetails_ = new QPlainTextEdit(operatorCard);
-    completionDetails_->setReadOnly(true);
-    completionDetails_->setAccessibleName(QStringLiteral("Подробности завершения проверки"));
-    completionDetails_->setFixedHeight(160);
-    completionDetails_->setStyleSheet(QStringLiteral(
-        "QPlainTextEdit{background:#0e1e2c;color:#eaf4fb;border:1px solid #264257;border-radius:6px;}"));
-    completionDetails_->hide();
-    operatorLayout->addWidget(completionDetails_);
-    connect(completionDetailsButton_, &QPushButton::toggled, completionDetails_, &QWidget::setVisible);
+    completionErrorValues_ = muted({}, operatorCard);
+    completionErrorValues_->setObjectName(QStringLiteral("brpCompletionErrorValues"));
+    completionErrorValues_->setTextFormat(Qt::RichText);
+    completionErrorValues_->setStyleSheet(QStringLiteral(
+        "padding:12px;background:#22313a;border:1px solid #384852;border-radius:6px;color:#eaf4fb;"));
+    operatorLayout->addWidget(completionErrorValues_);
     operatorControls_ = new QWidget(operatorCard);
     auto* controls = new QVBoxLayout(operatorControls_);
     controls->setContentsMargins(0, 0, 0, 0);
     controls->setSpacing(14);
-    controls->addWidget(muted(
-#if BRP_ENABLE_MANUAL_TESTS
-        QStringLiteral("Введите оператора перед формированием итогового протокола ТУ."),
-#else
-        QStringLiteral("Результаты сохранены. Подтвердите ФИО оператора для итогового протокола."),
-#endif
-        operatorControls_));
-    auto* operatorCaption = new QLabel(QStringLiteral("Оператор"), operatorControls_);
+    auto* operatorCaption = new QLabel(QStringLiteral("Фамилия и имя оператора"), operatorControls_);
     operatorCaption->setStyleSheet(QStringLiteral("color:#8ea6b7;font-weight:700;"));
     controls->addWidget(operatorCaption);
     completionOperator_ = new QLineEdit(operatorControls_);
     completionOperator_->setObjectName(QStringLiteral("tuCompletionOperator"));
-    completionOperator_->setPlaceholderText(QStringLiteral("ФИО"));
+    completionOperator_->setPlaceholderText(QStringLiteral("Введите фамилию и имя"));
     completionOperator_->hide();
     controls->addWidget(completionOperator_);
 #if BRP_ENABLE_MANUAL_TESTS
     buildReport_ = new QPushButton(QStringLiteral("СФОРМИРОВАТЬ ОТЧЁТ"), operatorControls_);
 #else
-    buildReport_ = new QPushButton(QStringLiteral("Подтвердить ФИО"), operatorControls_);
+    buildReport_ = new QPushButton(QStringLiteral("Сохранить протокол"), operatorControls_);
 #endif
 #if BRP_ENABLE_MANUAL_TESTS
     buildReport_->setObjectName(QStringLiteral("primary"));
@@ -462,15 +468,43 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     buildReport_->setMinimumHeight(44);
     buildReport_->setEnabled(false);
     controls->addWidget(buildReport_);
-    reportError_ = muted({}, operatorControls_);
+    operatorLayout->addWidget(operatorControls_);
+    completionOpenTxt_ = new QPushButton(QStringLiteral("Посмотреть TXT-отчёт"), operatorCard);
+    completionOpenTxt_->setObjectName(QStringLiteral("brpCompletionOpenTxt"));
+    operatorLayout->addWidget(completionOpenTxt_);
+    reportError_ = muted({}, operatorCard);
     reportError_->setTextFormat(Qt::PlainText);
     reportError_->hide();
-    controls->addWidget(reportError_);
-    operatorLayout->addWidget(operatorControls_);
-    completionBack_ = new QPushButton(QStringLiteral("К началу"), operatorCard);
+    operatorLayout->addWidget(reportError_);
+    completionBack_ = new QPushButton(QStringLiteral("Новая проверка"), operatorCard);
     completionBack_->setObjectName(QStringLiteral("brpCompletionBack"));
     operatorLayout->addWidget(completionBack_, 0, Qt::AlignRight);
     connect(completionBack_, &QPushButton::clicked, this, &TuFlowWidget::resetToSelection);
+    connect(completionOpenTxt_, &QPushButton::clicked, this, [this] {
+        reportError_->hide();
+        QFile file(reportPath_);
+        if (!file.open(QIODevice::ReadOnly)) {
+            reportError_->setText(QStringLiteral("Не удалось открыть TXT-отчёт."));
+            reportError_->setToolTip(file.errorString());
+            reportError_->show();
+            return;
+        }
+        // Просмотр протокола остаётся частью окна завершения. Системное
+        // приложение для TXT и ассоциация файлов не требуются.
+        QDialog dialog(this);
+        dialog.setObjectName(QStringLiteral("brpTxtPreview"));
+        dialog.setWindowTitle(QStringLiteral("TXT-отчёт"));
+        auto* layout = new QVBoxLayout(&dialog);
+        auto* content = new QPlainTextEdit(&dialog);
+        content->setReadOnly(true);
+        content->setPlainText(QString::fromUtf8(file.readAll()));
+        layout->addWidget(content);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+        dialog.resize(qMin(width() - 24, 850), qMin(height() - 24, 620));
+        dialog.exec();
+    });
     auto* operatorRow = new QHBoxLayout;
     operatorRow->addStretch();
     operatorRow->addWidget(operatorCard, 1);
@@ -611,6 +645,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
             reportError_->show();
             return;
         }
+        completionOpenTxt_->setEnabled(true);
         finalReportPaths_ = QStringLiteral("Протокол ТУ: %1").arg(reportPath_);
         showReport();
     });
@@ -720,7 +755,7 @@ QString TuFlowWidget::selectedSerial() const
 void TuFlowWidget::updateSelectionAvailability()
 {
     check_->setEnabled(scenarioAvailable_ && !selectedSerial().isEmpty()
-        && (testScope() != -1 || !selectedTestAddresses().isEmpty()));
+        && (powerLimitsSelected() || testScope() != -1 || !selectedTestAddresses().isEmpty()));
 }
 
 void TuFlowWidget::updateReadiness()
@@ -833,6 +868,8 @@ void TuFlowWidget::showNotReady(const QString& detail)
 void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
 {
     result_ = result;
+    completionCause_->setToolTip({});
+    reportError_->setToolTip({});
     using tu::RunVerdict;
     const bool successful = result.verdict == RunVerdict::Ok;
     const bool workingOnly = successful && tu::usedWorkingTolerance(result);
@@ -843,29 +880,35 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
         : QStringLiteral("#e4bc83");
     completionVerdict_->setStyleSheet(QStringLiteral("color:%1;").arg(color));
 
-    QStringList details;
-    QString lastEquipmentError;
+    const tu::StepRunResult* issue = nullptr;
+    const tu::StepRunResult* voltageStep = nullptr;
+    const tu::MeasurementResult* voltageFailure = nullptr;
+    QString equipmentError;
     qsizetype passed = 0;
     qsizetype warnings = 0;
-    const auto appendCause = [&details](const QString& detail) {
-        if (!detail.isEmpty() && !details.contains(detail)) details.append(detail);
-    };
     for (const auto& step : result.steps) {
         if (step.verdict == RunVerdict::Ok) {
             ++passed;
             if (tu::usedWorkingTolerance(step)) ++warnings;
-        } else if (step.verdict != RunVerdict::NotRun) {
-            const auto detail = QString::fromStdString(step.message.empty() ? step.title : step.message);
-            appendCause(detail);
-            if (step.verdict == RunVerdict::Error) lastEquipmentError = detail;
+            continue;
+        }
+        if (step.verdict == RunVerdict::NotRun) continue;
+        if (!issue || (issue->verdict != result.verdict && step.verdict == result.verdict))
+            issue = &step;
+        if (voltageFailure) continue;
+        for (const auto& value : step.measurements) {
+            if (value.verdict == RunVerdict::Fail && value.unit == "В"
+                && value.upperLimit > 0 && value.measured > value.upperLimit
+                && value.attributes.count("evaluation_method")) {
+                voltageFailure = &value;
+                voltageStep = &step;
+                break;
+            }
         }
     }
-    for (const auto& event : result.events) {
-        if (event.nodeId != "akip" || event.verdict != RunVerdict::Error) continue;
-        lastEquipmentError = QString::fromStdString(event.message);
-        appendCause(lastEquipmentError);
-    }
-
+    for (const auto& event : result.events)
+        if (event.nodeId == "akip" && event.verdict == RunVerdict::Error)
+            equipmentError = QString::fromStdString(event.message);
     QStringList summary;
     const auto scenario = QString::fromStdString(result.scenarioId);
     if (scenario.endsWith(QStringLiteral(".yagr3"))) summary.append(QStringLiteral("Объём проверки — ЯГР-3"));
@@ -873,16 +916,75 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
     if (scenario.endsWith(QStringLiteral(".selected"))) summary.append(QStringLiteral("Выборочный инженерный прогон"));
     summary.append(QStringLiteral("Пройдено этапов %1 из %2.").arg(passed).arg(result.steps.size()));
     if (warnings) summary.append(QStringLiteral("Выше ориентира 1 %, в допуске 1,5 % — %1.").arg(warnings));
-    // На итоговом экране достаточно одной причины. Полный текст доступен по кнопке.
-    const auto important = lastEquipmentError.isEmpty() ? details.value(0) : lastEquipmentError;
-    if (!important.isEmpty()) {
-        const auto singleLine = important.simplified();
-        summary.append(singleLine.size() > 200 ? singleLine.left(199) + QChar(0x2026) : singleLine);
+    QString voltageValues;
+    if (result.verdict == RunVerdict::Fail && voltageFailure) {
+        const auto channel = QString::fromStdString(voltageStep->title).section(QStringLiteral(" · "), 0, 0);
+        const QLocale locale(QLocale::Russian);
+        summary.append(QStringLiteral("%1 · погрешность выше допуска").arg(channel));
+        const auto volts = [&](double value) { return locale.toString(value, 'f', 4) + QStringLiteral(" В"); };
+        voltageValues = QStringLiteral(
+            "<table width='100%' cellspacing='6'>"
+            "<tr><td width='50%' style='color:#a7bac3'>Фактическая погрешность</td>"
+            "<td style='color:#a7bac3'>Допустимая погрешность</td></tr>"
+            "<tr><td style='color:#ef8c8c;font-size:19pt;font-weight:bold'>%1</td>"
+            "<td style='font-size:19pt;font-weight:bold'>%2</td></tr></table>")
+            .arg(volts(voltageFailure->measured), volts(voltageFailure->upperLimit));
+        const auto target = voltageFailure->attributes.find("nominal_target_v");
+        if (target != voltageFailure->attributes.end()) {
+            bool valid = false;
+            const auto nominal = QString::fromStdString(target->second).toDouble(&valid);
+            if (valid) voltageValues += QStringLiteral("<span style='color:#a7bac3'>Измерительная точка: %1 В</span>")
+                .arg(locale.toString(nominal, 'g', 6));
+        }
+    } else if (!successful) {
+        const auto diagnostic = !equipmentError.isEmpty() ? equipmentError
+            : issue ? QString::fromStdString(issue->message) : QString{};
+        QString reason;
+        if (issue && (issue->nodeId == "power_low" || issue->nodeId == "power_high") && !diagnostic.isEmpty())
+            reason = diagnostic;
+        else if (diagnostic.contains(QStringLiteral("Обрыв связи"), Qt::CaseInsensitive))
+            reason = QStringLiteral("Зафиксирован обрыв связи по данным M16.");
+        else if (diagnostic.contains(QStringLiteral("Потеря отсчётов"), Qt::CaseInsensitive)
+                 || diagnostic.contains(QStringLiteral("Ошибка потока Орбита"), Qt::CaseInsensitive))
+            reason = QStringLiteral("Прерван приём отсчётов Орбиты.");
+        else if (diagnostic.contains(QStringLiteral("В7 не подтвердил")))
+            reason = QStringLiteral("Вольтметр В7 не подтвердил заданное напряжение.");
+        else if (diagnostic.contains(QStringLiteral("Уровень В7 изменился")))
+            reason = QStringLiteral("Напряжение изменилось во время измерения.");
+        else if (diagnostic.contains(QStringLiteral("Ошибка вольтметра"), Qt::CaseInsensitive)
+                 || diagnostic.contains(QStringLiteral("В7 не ответил")))
+            reason = QStringLiteral("Ошибка вольтметра В7. Проверьте подключение и связь с прибором.");
+        else if (diagnostic.contains(QStringLiteral("не подтвержден"), Qt::CaseInsensitive)
+                  && diagnostic.contains(QStringLiteral("OFF")))
+            reason = QStringLiteral("Стенд не подтвердил отключение питания.");
+        else if (result.verdict == RunVerdict::Aborted)
+            reason = QStringLiteral("Проверка остановлена до завершения.");
+        else if (result.verdict == RunVerdict::Incomplete)
+            reason = QStringLiteral("Не удалось получить достаточные данные для оценки.");
+        else if (issue && result.verdict == RunVerdict::Fail)
+            reason = QStringLiteral("Проверка сигнала не пройдена.");
+        else
+            reason = QStringLiteral("Стенд не смог завершить проверку.");
+        if (issue) summary.append(QString::fromStdString(issue->title));
+        summary.append(reason);
+        completionCause_->setToolTip(diagnostic);
     }
     completionCause_->setText(summary.join(QLatin1Char('\n')));
-    completionDetailsButton_->setChecked(false);
-    completionDetailsButton_->setVisible(!details.isEmpty());
-    completionDetails_->setPlainText(details.join(QStringLiteral("\n\n")));
+    completionErrorValues_->setText(voltageValues);
+    completionErrorValues_->setVisible(!voltageValues.isEmpty());
+    reportError_->hide();
+    reportPath_.clear();
+    try {
+        reportPath_ = tuReportPath(result);
+    } catch (const std::exception& error) {
+        reportError_->setToolTip(QString::fromUtf8(error.what()));
+    }
+    const bool saved = !reportPath_.isEmpty() && QFile::exists(reportPath_);
+    completionOpenTxt_->setEnabled(saved);
+    if (!saved && !successful) {
+        reportError_->setText(QStringLiteral("TXT-отчёт не сохранился."));
+        reportError_->show();
+    }
     populateReportRows(result);
     operatorControls_->setVisible(successful);
     completionBack_->setVisible(!successful);
@@ -992,6 +1094,11 @@ bool TuFlowWidget::voltageAverageEnabled() const
 #else
     return true;
 #endif
+}
+
+bool TuFlowWidget::powerLimitsSelected() const
+{
+    return runMode_->currentData().toBool();
 }
 
 int TuFlowWidget::testScope() const

@@ -50,6 +50,7 @@ public:
         bool stale = false;
         QString address;
         std::optional<BarStatistics> statistics;
+        bool interrupted = false;
     };
     struct TimedSeries {
         QString name;
@@ -68,6 +69,7 @@ public:
     explicit HistoryPlot(QWidget* parent = nullptr) : QWidget(parent)
     {
         setMinimumHeight(120);
+
     }
 
     void configure(QString title, QString unit, QString firstName, QString secondName = {})
@@ -79,7 +81,8 @@ public:
         update();
     }
 
-    void setSeries(const QVector<double>& first, const QVector<double>& second = {})
+    void setSeries(const QVector<double>& first, const QVector<double>& second = {},
+                   const QVector<bool>& interruptions = {})
     {
         voltage_.reset();
         bars_.clear();
@@ -87,6 +90,7 @@ public:
         timed_.reset();
         first_ = first;
         second_ = second;
+        interruptions_ = interruptions;
         update();
     }
 
@@ -111,6 +115,7 @@ public:
     void setTimedSeries(TimedSeries series)
     {
         voltage_.reset();
+        interruptions_.clear();
         first_.clear();
         second_.clear();
         bars_.clear();
@@ -125,6 +130,7 @@ public:
     void setBars(QVector<BarValue> bars)
     {
         voltage_.reset();
+        interruptions_.clear();
         first_.clear();
         second_.clear();
         named_.clear();
@@ -140,6 +146,14 @@ public:
         update();
     }
 
+    void setActiveBar(const QString& address)
+    {
+        if (address == activeBar_) return;
+        activeBar_ = address;
+        update();
+    }
+
+    const QString& activeBar() const noexcept { return activeBar_; }
     const QVector<BarValue>& bars() const noexcept { return bars_; }
 
     void setOverlayOpacity(double opacity)
@@ -161,6 +175,7 @@ public:
     void clear()
     {
         voltage_.reset();
+        interruptions_.clear();
         first_.clear();
         second_.clear();
         named_.clear();
@@ -214,16 +229,24 @@ protected:
     {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        p.fillRect(rect(), operatorStyle_ ? QColor("#1d2a33") : palette::panel3);
+        if (operatorStyle_) {
+            p.setPen(QColor("#384852"));
+            p.setBrush(QColor("#1d2a33"));
+            p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 7, 7);
+        } else {
+            p.fillRect(rect(), palette::panel3);
+        }
 
         p.setPen(palette::text);
-        p.setFont(QFont(QStringLiteral("Segoe UI"), 9, QFont::DemiBold));
+        p.setFont(QFont(QStringLiteral("Segoe UI"), operatorStyle_ ? 10 : 9, QFont::DemiBold));
         p.drawText(QRectF(12, 6, width() - 24, 20), Qt::AlignLeft | Qt::AlignVCenter, title_);
 
-        const auto area = voltage_ ? plotArea().adjusted(0, 0, 0, -18) : plotArea();
+        const bool operatorBars = operatorStyle_ && !bars_.isEmpty();
+        const auto area = voltage_ ? plotArea().adjusted(0, 0, 0, operatorStyle_ ? 0 : -18)
+            : operatorBars ? plotArea().adjusted(0, 16, 0, 0) : plotArea();
         p.setPen(QPen(operatorStyle_ ? QColor("#384852") : palette::line, 1));
         p.drawRect(area);
-        for (int tick = 1; tick < 4; ++tick) {
+        for (int tick = 1; tick < 4 && !operatorBars; ++tick) {
             const double y = area.top() + tick * area.height() / 4.0;
             p.setPen(QPen(operatorStyle_ ? QColor("#384852") : palette::lineSoft, 1, Qt::DashLine));
             p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y));
@@ -349,9 +372,10 @@ protected:
             const QRectF plot(area.left(), area.top() + 4, area.width(),
                               std::max(20.0, area.height() - 29));
             p.setFont(QFont(QStringLiteral("Segoe UI"), 8));
-            for (int tick = 0; tick <= 4; ++tick) {
-                const double value = maximum * tick / 4.0;
-                const double y = plot.bottom() - plot.height() * tick / 4.0;
+            const int intervals = operatorStyle_ && plot.height() < 4 * (p.fontMetrics().height() + 2) ? 2 : 4;
+            for (int tick = 0; tick <= intervals; ++tick) {
+                const double value = maximum * tick / intervals;
+                const double y = plot.bottom() - plot.height() * tick / intervals;
                 p.setPen(operatorStyle_ ? QColor("#384852") : palette::lineSoft);
                 p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
                 p.setPen(palette::muted);
@@ -362,8 +386,9 @@ protected:
             for (int i = 0; i < bars_.size(); ++i) {
                 const auto& bar = bars_[i];
                 const bool valid = bar.valid && std::isfinite(bar.value);
+                const bool active = operatorStyle_ && !activeBar_.isEmpty() && bar.address == activeBar_;
                 const QColor color = valid
-                    ? (bar.stale ? palette::dim : operatorStyle_ ? QColor("#789bad") : QColor::fromHsv((205 + 53 * (i % 6)) % 360, 145, 247))
+                    ? (bar.stale ? palette::dim : operatorStyle_ ? QColor(active ? "#a0c9bb" : "#789bad") : QColor::fromHsv((205 + 53 * (i % 6)) % 360, 145, 247))
                     : palette::dim;
                 const double width = std::max(2.0, std::min(slot * .64, 100.0));
                 const double centre = plot.left() + (i + .5) * slot;
@@ -372,50 +397,83 @@ protected:
                 };
                 const double top = valid ? yFor(bar.value) : plot.bottom();
                 if (operatorStyle_) {
-                    p.fillRect(QRectF(centre - width * .5, plot.top(), width, plot.height()), QColor("#26353e"));
-                    if (valid) {
-                        p.fillRect(QRectF(centre - width * .5, top, width, plot.bottom() - top), color);
-                        // Измеренный ноль отличается от отсутствия данных.
-                        p.setPen(QPen(color, 2));
-                        p.drawLine(QPointF(centre - width * .5, top), QPointF(centre + width * .5, top));
+                    const QRectF slotRect(centre - width * .5, plot.top(), width, plot.height());
+                    if (active) {
+                        p.setPen(QPen(QColor("#668c82"), 1));
+                        p.setBrush(QColor("#293e43"));
+                        p.drawRoundedRect(slotRect.adjusted(-4, -2, 4, 24), 4, 4);
                     }
-                } else {
-                    p.fillRect(QRectF(centre - width * .22, top, width * .44, plot.bottom() - top), color);
+                    p.fillRect(slotRect, QColor("#26353e"));
+                    if (bar.interrupted)
+                        p.fillRect(slotRect, QBrush(QColor(210, 181, 149, 100), Qt::BDiagPattern));
                 }
-                if (bar.statistics && overlayOpacity_ > 0.0) {
+                // Широкая подложка среднего и узкий столбец текущего кода
+                // используют одинаковую геометрию в обоих режимах просмотра.
+                if (bar.statistics && overlayOpacity_ > 0.0 && (valid || !operatorStyle_)) {
+                    const auto& stats = *bar.statistics;
+                    QColor meanColor = operatorStyle_ ? color : palette::cyan;
+                    meanColor.setAlphaF(overlayOpacity_ * (bar.stale ? .45 : 1.0));
+                    const double meanY = yFor(stats.mean);
+                    p.fillRect(QRectF(centre - width * .5, meanY, width, plot.bottom() - meanY), meanColor);
+                }
+                if (valid) {
+                    const double halfWidth = width * .22;
+                    p.fillRect(QRectF(centre - halfWidth, top, halfWidth * 2, plot.bottom() - top), color);
+                    // Видимый короткий штрих отличает полученный ноль от отсутствия данных.
+                    if (operatorStyle_) {
+                        p.setPen(QPen(color, 1));
+                        p.drawLine(QPointF(centre - halfWidth, top), QPointF(centre + halfWidth, top));
+                    }
+                }
+                if (bar.statistics && overlayOpacity_ > 0.0 && (valid || !operatorStyle_)) {
                     const auto& stats = *bar.statistics;
                     p.save();
-                    p.setOpacity(overlayOpacity_ * (bar.stale ? .45 : 1.0));
-                    const double meanY = yFor(stats.mean);
-                    const double side = width * .28;
-                    for (const double x : {centre - width * .5, centre + width * .22})
-                        p.fillRect(QRectF(x, meanY, side, plot.bottom() - meanY), palette::cyan);
-                    // Над текущим кодом среднее занимает всю ширину столбца.
-                    if (meanY < top)
-                        p.fillRect(QRectF(centre - width * .22, meanY, width * .44, top - meanY), palette::cyan);
-                    p.setPen(QPen(palette::amber, 2));
-                    p.drawLine(QPointF(centre - width * .5, yFor(stats.halfRange())),
-                               QPointF(centre + width * .5, yFor(stats.halfRange())));
-                    const double peakX = centre + width * .38;
-                    p.setPen(QPen(palette::text, 1));
+                    if (bar.stale) p.setOpacity(.45);
+                    p.setPen(QPen(operatorStyle_ ? QColor("#92a5b0") : palette::amber, operatorStyle_ ? 1 : 2));
+                    const auto halfRange = yFor(stats.halfRange());
+                    p.drawLine(QPointF(centre - width * .5, halfRange),
+                               QPointF(centre + width * .5, halfRange));
+                    const double peakX = centre + width * .41;
+                    p.setPen(QPen(operatorStyle_ ? QColor("#b1c1c8") : palette::text, 1));
                     p.drawLine(QPointF(peakX, yFor(stats.maximum)), QPointF(peakX, yFor(stats.minimum)));
                     for (const double peak : {stats.minimum, stats.maximum})
                         p.drawLine(QPointF(peakX - 3, yFor(peak)), QPointF(peakX + 3, yFor(peak)));
                     p.restore();
                 }
-                p.setPen(valid ? palette::text : palette::dim);
-                const QRectF valueRect(plot.left() + i * slot, operatorStyle_ ? std::max(area.top() - 3, top - 21) : top - 21,
-                                       slot, 18);
+                p.setPen(active ? QColor("#a0c9bb") : valid ? palette::text : QColor("#92a5b0"));
+                const QRectF valueRect(plot.left() + i * slot,
+                                       operatorStyle_ ? plot.top() - 19 : top - 21, slot, 18);
                 p.drawText(valueRect, Qt::AlignCenter,
                            valid ? QString::number(bar.value, 'f', 0) : QStringLiteral("—"));
                 const QString label = p.fontMetrics().elidedText(bar.name, Qt::ElideRight,
                                                  std::max(20, int(slot - 6)));
-                p.drawText(QRectF(plot.left() + i * slot, plot.bottom() + 5, slot, 20),
+                p.drawText(QRectF(plot.left() + i * slot, plot.bottom() + 2, slot, 18),
                            Qt::AlignCenter, label);
+                if (operatorStyle_) {
+                    const auto quality = bar.interrupted ? QColor("#d2b595")
+                        : valid ? QColor("#567168") : QColor("#384852");
+                    p.setPen(QPen(quality, 3, bar.interrupted ? Qt::DashLine : Qt::SolidLine, Qt::RoundCap));
+                    p.drawLine(QPointF(centre - width * .40, plot.bottom() + 22),
+                               QPointF(centre + width * .40, plot.bottom() + 22));
+                }
             }
             return;
         }
 
+        if (!interruptions_.isEmpty()) {
+            p.save();
+            p.setClipRect(area);
+            const double step = area.width() / std::max<qsizetype>(1, interruptions_.size() - 1);
+            const double offset = interruptions_.size() == 1 ? area.center().x() : area.left();
+            for (qsizetype index = 0; index < interruptions_.size(); ++index) {
+                if (!interruptions_[index]) continue;
+                const double width = std::max(2.0, step);
+                const QRectF part(offset + index * step - width * .5, area.top(), width, area.height());
+                p.fillRect(part, QColor(210, 181, 149, 35));
+                p.fillRect(part, QBrush(QColor(210, 181, 149, 90), Qt::BDiagPattern));
+            }
+            p.restore();
+        }
         QVector<double> finite;
         for (double value : first_) if (std::isfinite(value)) finite.push_back(value);
         for (double value : second_) if (std::isfinite(value)) finite.push_back(value);
@@ -424,7 +482,8 @@ protected:
         if (finite.isEmpty()) {
             p.setPen(palette::dim);
             p.setFont(QFont(QStringLiteral("Segoe UI"), 9));
-            p.drawText(area, Qt::AlignCenter, QStringLiteral("ожидание измерения"));
+            p.drawText(area, Qt::AlignCenter, interruptions_.contains(true)
+                ? QStringLiteral("Нет данных") : QStringLiteral("Ожидание измерения"));
             return;
         }
 
@@ -447,8 +506,9 @@ protected:
         };
 
         p.setFont(QFont(QStringLiteral("Segoe UI"), 7));
-        for (int tick = 0; tick <= 4; ++tick) {
-            const double value = lo + (hi - lo) * tick / 4.0;
+        const auto axisIntervals = std::clamp(int(area.height() / (p.fontMetrics().height() + 2)), 1, 4);
+        for (int tick = 0; tick <= axisIntervals; ++tick) {
+            const double value = lo + (hi - lo) * tick / axisIntervals;
             const double y = yFor(value);
             p.setPen(palette::muted);
             p.drawText(QRectF(0, y - 8, 46, 16), Qt::AlignRight | Qt::AlignVCenter,
@@ -495,6 +555,7 @@ protected:
             p.setPen(palette::muted);
             QString legend = firstName_;
             if (!secondName_.isEmpty()) legend += QStringLiteral("   ·   ") + secondName_;
+            if (interruptions_.contains(true)) legend += QStringLiteral("   ·   Пропуски данных");
             p.drawText(QRectF(area.left(), 6, area.width(), 18),
                        Qt::AlignRight | Qt::AlignVCenter, legend);
         }
@@ -515,8 +576,10 @@ private:
         const auto y = [&](double voltage) { return area.bottom() - (voltage - lo) * area.height() / (hi - lo); };
         const auto x = [&](double index) { return area.left() + (index + 0.5) * area.width() / series.raw.size(); };
         painter.setFont(QFont(QStringLiteral("Segoe UI"), 8));
-        for (int tick = 0; tick <= 4; ++tick) {
-            const double value = lo + (hi - lo) * tick / 4;
+        // Шкала короткого графика оставляет место для всех подписей делений.
+        const auto intervals = std::clamp(int(area.height() / (painter.fontMetrics().height() + 2)), 1, 4);
+        for (int tick = 0; tick <= intervals; ++tick) {
+            const double value = lo + (hi - lo) * tick / intervals;
             painter.setPen(palette::muted);
             painter.drawText(QRectF(0, y(value) - 8, 47, 16), Qt::AlignRight | Qt::AlignVCenter,
                 QString::number(value, 'f', 3));
@@ -528,8 +591,9 @@ private:
             painter.drawLine(QPointF(area.left(), y(value)), QPointF(area.right(), y(value)));
         };
         if (series.tolerance) {
-            horizontal(lower, QColor(QStringLiteral("#ff9d42")), Qt::DashLine);
-            horizontal(upper, QColor(QStringLiteral("#ff9d42")), Qt::DashLine);
+            const auto limitColor = operatorStyle_ ? QColor("#aa9277") : QColor("#ff9d42");
+            horizontal(lower, limitColor, Qt::DashLine);
+            horizontal(upper, limitColor, Qt::DashLine);
         }
         const auto rawColor = operatorStyle_ ? QColor("#789bad") : palette::blue2;
         const auto averageColor = operatorStyle_ ? QColor("#a0c9bb") : palette::cyan;
@@ -561,6 +625,15 @@ private:
                     painter.drawEllipse(QPointF(x(i), y(series.raw[i])), 3, 3);
         }
         painter.restore();
+        if (operatorStyle_) {
+            painter.setFont(QFont(QStringLiteral("Segoe UI"), 8));
+            const auto hint = series.tolerance ? QStringLiteral("Отсчёты · Среднее ×16 · В7 · Допуск")
+                                               : QStringLiteral("Отсчёты · Среднее ×16 · В7");
+            painter.setPen(QColor("#92a5b0"));
+            painter.drawText(QRectF(area.left(), area.bottom(), area.width(), 16),
+                Qt::AlignRight | Qt::AlignVCenter, hint);
+            return;
+        }
         painter.setPen(palette::muted);
         painter.drawText(QRectF(area.left(), area.bottom(), area.width(), 16),
             Qt::AlignHCenter | Qt::AlignTop, QStringLiteral("Принятые отсчёты 1–%1 · В").arg(series.raw.size()));
@@ -595,6 +668,8 @@ private:
     QVector<double> first_, second_;
     QVector<NamedSeries> named_;
     QVector<BarValue> bars_;
+    QString activeBar_;
+    QVector<bool> interruptions_;
     std::optional<std::pair<double, double>> fixedRange_;
     std::optional<TimedSeries> timed_;
     std::optional<VoltageSeries> voltage_;
