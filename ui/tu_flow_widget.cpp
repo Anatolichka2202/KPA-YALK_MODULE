@@ -23,6 +23,7 @@
 #include <QLocale>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScrollArea>
 #include <QSet>
 #include <QStackedWidget>
 #include <QTableWidget>
@@ -515,18 +516,23 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
 
 #if BRP_ENABLE_MANUAL_TESTS
     // Инженерное представление протокола.
-    reportPage_ = new QWidget(pages_);
-    reportPage_->setObjectName(QStringLiteral("tuReportPage"));
-    reportPage_->setStyleSheet(QStringLiteral(
+    auto* reportViewport = new QScrollArea(pages_);
+    reportPage_ = reportViewport;
+    reportViewport->setFrameShape(QFrame::NoFrame);
+    reportViewport->setWidgetResizable(true);
+    // Прокрутка протокола изолирует его минимальный размер от остальных экранов.
+    auto* reportBody = new QWidget;
+    reportBody->setObjectName(QStringLiteral("tuReportPage"));
+    reportBody->setStyleSheet(QStringLiteral(
         "#tuReportPage{background:#e9edf1;color:#17212a;}"
         "#tuReportCard{background:white;border:1px solid #c7d0d8;border-radius:2px;}"
         "#tuReportCard QLabel{color:#17212a;}"
         "#tuVerdictCard{background:#f2fff6;border:1px solid #96d9ad;border-radius:8px;}"
         "#tuReportTable{background:white;color:#17212a;border:1px solid #c5cbd0;gridline-color:#c5cbd0;}"
         "#tuReportTable::item{padding:8px;}"));
-    auto* reportOuter = new QVBoxLayout(reportPage_);
+    auto* reportOuter = new QVBoxLayout(reportBody);
     reportOuter->setContentsMargins(28, 28, 28, 28);
-    auto* reportCard = new QFrame(reportPage_);
+    auto* reportCard = new QFrame(reportBody);
     reportCard->setObjectName(QStringLiteral("tuReportCard"));
     reportCard->setMinimumWidth(980);
     reportCard->setMaximumWidth(980);
@@ -593,6 +599,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     reportActions->addStretch();
     reportLayout->addLayout(reportActions);
     reportOuter->addWidget(reportCard, 1, Qt::AlignHCenter);
+    reportViewport->setWidget(reportBody);
     pages_->addWidget(reportPage_);
 
     connect(reportHome, &QPushButton::clicked, this, &TuFlowWidget::resetToSelection);

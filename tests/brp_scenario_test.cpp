@@ -1765,6 +1765,7 @@ void testOperatorBuild()
         if (!dialog) return;
         displayedTxt = dialog->findChild<QPlainTextEdit*>()->toPlainText()
             .contains(QStringLiteral("Допустимая погрешность 0,0495 В"));
+        saveHmiScreenshot(*dialog, QStringLiteral("06_txt_preview"));
         dialog->reject();
     });
     preview->click();
