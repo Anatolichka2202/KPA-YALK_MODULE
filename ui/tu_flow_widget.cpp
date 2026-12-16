@@ -15,6 +15,7 @@
 #include <QSerialPortInfo>
 #include <QDesktopServices>
 #include <QFile>
+#include <QFontDatabase>
 #include <QFrame>
 #include <QHeaderView>
 #include <QHBoxLayout>
@@ -495,12 +496,18 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
         QDialog dialog(this);
         dialog.setObjectName(QStringLiteral("brpTxtPreview"));
         dialog.setWindowTitle(QStringLiteral("TXT-отчёт"));
+        dialog.setStyleSheet(QStringLiteral(
+            "QDialog#brpTxtPreview{background:#172129;}"
+            "QPlainTextEdit{background:#10202b;color:#eaf4fb;border:1px solid #384852;"
+            "border-radius:6px;padding:10px;selection-background-color:#35546a;}"));
         auto* layout = new QVBoxLayout(&dialog);
         auto* content = new QPlainTextEdit(&dialog);
         content->setReadOnly(true);
+        content->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
         content->setPlainText(QString::fromUtf8(file.readAll()));
         layout->addWidget(content);
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+        buttons->button(QDialogButtonBox::Close)->setText(QStringLiteral("Закрыть"));
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         layout->addWidget(buttons);
         dialog.resize(qMin(width() - 24, 850), qMin(height() - 24, 620));

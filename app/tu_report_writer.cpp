@@ -179,7 +179,7 @@ void writeMeasurement(QString& output, const tu::MeasurementResult& value, const
                  displayedAttribute(value, "yagr_min_v"), displayedAttribute(value, "yagr_max_v"),
                  error, status);
         if (evaluated && value.upperLimit > 0) {
-            output += QStringLiteral("    Фактическая погрешность %1 В    Допустимая погрешность %2 В")
+            output += QStringLiteral("\n    Фактическая погрешность %1 В    Допустимая погрешность %2 В")
                 .arg(reportNumber(value.measured, 4), reportNumber(value.upperLimit, 4));
             if (value.verdict == tu::RunVerdict::Fail && value.measured > value.upperLimit)
                 output += QStringLiteral("    Погрешность выше допуска");
