@@ -137,6 +137,9 @@ QString savedRunText(const QJsonObject& run)
 void showRunHistory(QWidget* parent)
 {
     auto* dialog = new QDialog(parent);
+    dialog->setObjectName(QStringLiteral("brpRunHistoryDialog"));
+    dialog->setProperty("brpDarkPanel", true);
+    dialog->setAttribute(Qt::WA_StyledBackground);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle(QStringLiteral("История проверок БРП"));
     dialog->resize(960, 640);
@@ -154,6 +157,7 @@ void showRunHistory(QWidget* parent)
     split->setStretchFactor(1, 1);
     layout->addWidget(split, 1);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+    buttons->button(QDialogButtonBox::Close)->setText(QStringLiteral("Закрыть"));
     QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::close);
     layout->addWidget(buttons);
     QObject::connect(runs, &QListWidget::currentItemChanged, dialog, [detail](QListWidgetItem* item) {
@@ -195,6 +199,15 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     setObjectName(QStringLiteral("tuFlowWidget"));
     setStyleSheet(QStringLiteral(
         "#tuFlowWidget{background:#08131d;color:#eaf4fb;font-family:'Segoe UI';font-size:13px;}"
+        "#brpSelectionSurface,#brpReadinessSurface,QDialog[brpDarkPanel='true']{background:#08131d;}"
+        "QDialog[brpDarkPanel='true'] QScrollBar:vertical{background:#0a1722;width:9px;border:0;margin:0;}"
+        "QDialog[brpDarkPanel='true'] QScrollBar::handle:vertical{background:#35546a;min-height:24px;border-radius:4px;}"
+        "QDialog[brpDarkPanel='true'] QScrollBar::add-line:vertical,"
+        "QDialog[brpDarkPanel='true'] QScrollBar::sub-line:vertical{height:0;}"
+        "QDialog[brpDarkPanel='true'] QScrollBar::add-page:vertical,"
+        "QDialog[brpDarkPanel='true'] QScrollBar::sub-page:vertical{background:transparent;}"
+        "QListWidget#brpHistoryRuns,QPlainTextEdit#brpHistoryDetail{background:#102333;color:#eaf4fb;"
+        "border:1px solid #264257;border-radius:6px;selection-background-color:#27485a;selection-color:#eaf4fb;}"
         "QFrame[panel='true']{background:#102333;border:1px solid #264257;border-radius:8px;}"
         "QLabel{color:#eaf4fb;}"
         "QLabel[muted='true']{color:#8ea6b7;}"
@@ -232,6 +245,8 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     selectionViewport->setFrameShape(QFrame::NoFrame);
     selectionViewport->setWidgetResizable(true);
     auto* selectionContent = new QWidget;
+    selectionContent->setObjectName(QStringLiteral("brpSelectionSurface"));
+    selectionContent->setAttribute(Qt::WA_StyledBackground);
     auto* selection = new QVBoxLayout(selectionContent);
     selection->setContentsMargins(18, 14, 18, 18);
     selection->setSpacing(14);
@@ -346,6 +361,8 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
 
     // Экран готовности: номер изделия, состояние стенда и запуск.
     readinessPage_ = new QWidget(pages_);
+    readinessPage_->setObjectName(QStringLiteral("brpReadinessSurface"));
+    readinessPage_->setAttribute(Qt::WA_StyledBackground);
     auto* readiness = new QVBoxLayout(readinessPage_);
     readiness->setContentsMargins(18, 14, 18, 30);
     readiness->setSpacing(14);
@@ -904,6 +921,7 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result, const QStrin
     const tu::StepRunResult* voltageStep = nullptr;
     const tu::MeasurementResult* voltageFailure = nullptr;
     QString equipmentError;
+    bool adcOverrun = false;
     qsizetype passed = 0;
     qsizetype warnings = 0;
     for (const auto& step : result.steps) {
@@ -926,9 +944,15 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result, const QStrin
             }
         }
     }
-    for (const auto& event : result.events)
+    for (const auto& event : result.events) {
+        adcOverrun |= event.stage == "ADC_OVERRUN";
         if ((event.nodeId == "akip" || event.stage == "ADC_STOP") && event.verdict == RunVerdict::Error)
             equipmentError = QString::fromStdString(event.message);
+    }
+    const bool repeatAfterOverrun = adcOverrun && equipmentError.isEmpty() && saveError.isEmpty()
+        && result.verdict == RunVerdict::Error;
+    completionBack_->setText(repeatAfterOverrun ? QStringLiteral("Повторить проверку с начала")
+                                              : QStringLiteral("Новая проверка"));
     QStringList summary;
     const auto scenario = QString::fromStdString(result.scenarioId);
     if (scenario.endsWith(QStringLiteral(".yagr3"))) summary.append(QStringLiteral("Объём проверки — ЯГР-3"));
@@ -964,6 +988,8 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result, const QStrin
             reason = diagnostic;
         else if (diagnostic.contains(QStringLiteral("Обрыв связи"), Qt::CaseInsensitive))
             reason = QStringLiteral("Зафиксирован обрыв связи по данным M16.");
+        else if (adcOverrun && equipmentError.isEmpty())
+            reason = QStringLiteral("Переполнение Е20-10. Отсчёты потеряны. Для нового результата повторите проверку с начала.");
         else if (diagnostic.contains(QStringLiteral("Потеря отсчётов"), Qt::CaseInsensitive)
                  || diagnostic.contains(QStringLiteral("Ошибка потока Орбита"), Qt::CaseInsensitive))
             reason = QStringLiteral("Прерван приём отсчётов Орбиты.");
@@ -1157,6 +1183,8 @@ void TuFlowWidget::editEngineeringTestSelection()
 {
     QDialog dialog(this);
     dialog.setObjectName(QStringLiteral("brpTestSelectionDialog"));
+    dialog.setProperty("brpDarkPanel", true);
+    dialog.setAttribute(Qt::WA_StyledBackground);
     dialog.setWindowTitle(QStringLiteral("Выбор автоматических проверок"));
     dialog.resize(510, 560);
     auto* layout = new QVBoxLayout(&dialog);

@@ -4504,7 +4504,9 @@ struct BrpTuWindow::Impl {
         for (const auto& step : run.steps)
             run.verdict = tu::combineVerdicts(run.verdict,
                 step.verdict == RunVerdict::NotRun ? RunVerdict::Incomplete : step.verdict);
-        if (unconfirmedPowerDevice || !powerOffRecorded || !adcStopError.isEmpty())
+        const bool adcOverrun = std::any_of(run.events.begin(), run.events.end(),
+            [](const auto& event) { return event.stage == "ADC_OVERRUN"; });
+        if (adcOverrun || unconfirmedPowerDevice || !powerOffRecorded || !adcStopError.isEmpty())
             run.verdict = RunVerdict::Error;
         QString saveError;
         if (!persistRun(&saveError)) run.verdict = RunVerdict::Error;
@@ -7092,9 +7094,16 @@ struct BrpTuWindow::Impl {
                             .arg(stats->maxReadGapUs).arg(stats->maxCallbackUs).arg(stats->maxFifoPollUs)
                             .arg(stats->fifoPolls).arg(stats->fifoMaxBytes).arg(stats->fifoCapacityBytes).arg(stats->overruns);
                         appendLog(detail);
-                        if (!run.runId.empty() && finalizeAfterStop)
+                        if (!run.runId.empty() && finalizeAfterStop) {
                             run.events.push_back({std::chrono::system_clock::now(), "rs485", "ADC_DIAGNOSTICS",
                                 detail.toStdString(), RunVerdict::NotRun});
+                            // Остановка может начаться до того, как UI увидит
+                            // флаг переполнения. Учитываем и итог драйвера.
+                            if (stats->overruns && std::none_of(run.events.begin(), run.events.end(),
+                                    [](const auto& event) { return event.stage == "ADC_OVERRUN"; }))
+                                run.events.push_back({std::chrono::system_clock::now(), "adc", "ADC_OVERRUN",
+                                    detail.toStdString(), RunVerdict::Error});
+                        }
                     }
                     if (const auto& stats = result.decoderDiagnostics) {
                         const auto detail = QStringLiteral("Орбита: максимум очереди %1 отсчётов. Максимум обработки группы M16 %2 мкс.")
@@ -7259,6 +7268,12 @@ struct BrpTuWindow::Impl {
         const auto selectedIsd = isdHost ? isdHost->text().trimmed() : scenarioIsdHost;
         isdReady = preparedIsdState.matchesHost(selectedIsd.toStdString());
         if (currentStage >= 0) {
+            if (result == RunVerdict::Error && message.contains(QStringLiteral("E2010: ADC buffer overrun;"))) {
+                // Прерванный прогон остаётся в журнале. Повтор идёт через штатную
+                // подготовку как новый прогон с новым захватом и протоколом.
+                run.events.push_back({std::chrono::system_clock::now(), "adc", "ADC_OVERRUN",
+                    message.toStdString(), RunVerdict::Error});
+            }
             if (!stageAlreadyRecorded && !recordStage(result, message))
                 appendLog(QStringLiteral("Результат завершения не сохранён: проверьте журнал."));
             finishScenario();

@@ -1,4 +1,5 @@
 #include "brp_build_revision.h"
+#include "frame_checks.h"
 #include "miltech/orbita_sample_simulator.h"
 #include "orbita.h"
 #include "orbita_stand/sample_source.h"
@@ -114,9 +115,10 @@ Options readOptions(QCoreApplication& app)
                 pipeline == QStringLiteral("decode") ? Pipeline::Decode : Pipeline::Read,
             bounded(QStringLiteral("cold-starts"), 0, 20), bounded(QStringLiteral("hot-starts"), 0, 20),
             bounded(QStringLiteral("start-seconds"), 1, 120), bounded(QStringLiteral("soak-seconds"), 1, 43200),
-            bounded(QStringLiteral("interval-ms"), 200, 10000), bounded(QStringLiteral("fifo-poll-ms"), 100, 10000),
-            bounded(QStringLiteral("timing-batches"), 0, 131072),
-            bounded(QStringLiteral("workers"), 0, std::min(available, 4)), profile,
+            bounded(QStringLiteral("interval-ms"), 200, 10000),
+            bounded(QStringLiteral("workers"), 0, std::min(available, 4)),
+            bounded(QStringLiteral("fifo-poll-ms"), 100, 10000),
+            bounded(QStringLiteral("timing-batches"), 0, 131072), profile,
             parser.value(QStringLiteral("channels")), parser.value(QStringLiteral("out"))};
 }
 
@@ -275,9 +277,13 @@ std::unique_ptr<ISampleSource> makeSource(const Options& options,
     const std::map<std::string, std::string>& configuration)
 {
     if (!options.simulate) return orbita::stand::createE2010SampleSource(configuration);
-    const auto word = [](std::size_t index) { return static_cast<uint16_t>(index % 255); };
-    return options.m8 ? miltech::integration::createOrbitaM8SampleSimulator(word)
-                      : miltech::integration::createOrbitaSampleSimulator(word);
+    if (options.m8) {
+        return miltech::integration::createOrbitaM8SampleSimulator([](std::size_t word) {
+            return static_cast<uint16_t>(((word / 1024 + word % 1024) & 1023) << 1);
+        });
+    }
+    // Используем то же заполнение кадра, что и в имитации БРП, для штатной синхронизации M16.
+    return miltech::integration::createOrbitaSampleSimulator(miltech::brp::simulatedWord);
 }
 
 bool runSegment(ISampleSource& source, orbita::Orbita* decoder, const Options& options,

@@ -1651,7 +1651,12 @@ void testOperatorBuild()
     const auto previous = qgetenv("TU_REPORT_DIR");
     qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
     BrpTuWindow stand(false);
+    stand.resize(QSize(1366, 768) / stand.devicePixelRatioF());
     stand.show();
+    const auto* selection = stand.findChild<QWidget*>("brpSelectionSurface");
+    require(selection && stand.grab().toImage().pixelColor(4, 4).lightness() < 80,
+            "operator start screen used a light background from the system palette");
+    saveHmiScreenshot(stand, QStringLiteral("00_alpha_operator_start"));
     auto* rs485Port = stand.findChild<QComboBox*>("brpRs485Port");
     require(rs485Port && rs485Port->isHidden(), "TU must not offer a runtime RS-485 port selection");
     require(!stand.findChild<QComboBox*>("brpTestScope") && !stand.findChild<QComboBox*>("brpVoltageMethod")
@@ -1800,6 +1805,26 @@ void testOperatorBuild()
     require(!preview->isEnabled() && saveError && saveError->isVisible()
         && saveError->text().contains(QStringLiteral("Каталог отчётов недоступен")),
         "an earlier TXT could be shown as final after a save error");
+    fixture.runId = "operator-overrun-fixture";
+    fixture.steps.front().message = "E2010: ADC buffer overrun; completed_words=2048";
+    fixture.events.push_back({fixture.startedAt, "adc", "ADC_OVERRUN", fixture.steps.front().message,
+        tu::RunVerdict::Error});
+    writeTuProgress(fixture);
+    auto* repeat = completion.findChild<QPushButton*>("brpCompletionBack");
+    auto* serialForRepeat = completion.findChild<QLineEdit*>("tuManualSerial");
+    serialForRepeat->setText(QStringLiteral("BRP-REPEAT"));
+    completion.completeRun(fixture);
+    require(repeat->isVisible() && preview->isEnabled()
+        && repeat->text() == QStringLiteral("Повторить проверку с начала"),
+        "overrun did not allow a new run with the interrupted report available");
+    saveHmiScreenshot(completion, QStringLiteral("08_alpha_overrun_repeat"));
+    completion.completeRun(fixture, QStringLiteral("Не удалось сохранить протокол."));
+    require(repeat->text() == QStringLiteral("Новая проверка"), "repeat advertised after a save error");
+    completion.completeRun(fixture);
+    repeat->click();
+    require(serialForRepeat->isVisible() && serialForRepeat->text() == QStringLiteral("BRP-REPEAT")
+        && readText(tuReportPath(fixture)).contains(QStringLiteral("ADC buffer overrun")),
+        "overrun repeat did not return to selection or lost the interrupted report");
     if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
     else qputenv("TU_REPORT_DIR", previous);
 }
@@ -1868,11 +1893,14 @@ void testSelectedScenarioComposition()
     require(edit && edit->isEnabled(), "validated profile did not populate selector");
     QStringList names;
     QStringList addresses;
+    bool darkDialog = false;
     QTimer::singleShot(0, &window, [&] {
         auto* dialog = window.findChild<QDialog*>("brpTestSelectionDialog");
         if (!dialog) return;
         auto* tree = dialog->findChild<QTreeWidget*>("brpTestSelectionTree");
         if (!tree) { dialog->reject(); return; }
+        darkDialog = dialog->grab().toImage().pixelColor(4, 4).lightness() < 80;
+        saveHmiScreenshot(*dialog, QStringLiteral("00_alpha_engineering_checks"));
         for (int i = 0; i < tree->topLevelItemCount(); ++i) {
             auto* group = tree->topLevelItem(i);
             for (int j = 0; j < group->childCount(); ++j) {
@@ -1889,6 +1917,7 @@ void testSelectedScenarioComposition()
         dialog->accept();
     });
     edit->click();
+    require(darkDialog, "engineering selection used a light dialog background");
     require(names.size() == 2 && addresses.size() == 2, "selector omitted existing checks");
     startHistoryRun(window, QStringLiteral("BRP-SELECTED-SIM"));
     const auto files = listTuCheckpoints();
@@ -2126,6 +2155,10 @@ void testHistoryAfterCrash()
         && detail->toPlainText().contains(QStringLiteral("Прогон не завершён"))
         && detail->toPlainText().contains(QStringLiteral("Попытка 1")),
         "history did not display the interrupted run and its saved attempt");
+    require(history->window()->grab().toImage().pixelColor(4, 4).lightness() < 80
+        && detail->viewport()->grab().toImage().pixelColor(0, 0).lightness() < 85,
+        "history used a light dialog or editor background");
+    saveHmiScreenshot(*history->window(), QStringLiteral("00_alpha_engineering_history"));
     history->window()->close();
 
     startHistoryRun(restarted, QStringLiteral("BRP-NEW"));
