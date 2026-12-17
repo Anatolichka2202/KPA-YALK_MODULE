@@ -50,11 +50,11 @@ public:
     void setRetryAvailable(bool available, bool allowContinue = true);
     void setBbPrSignalAvailable(bool available);
     void setSeries(const QVector<double>& first, const QVector<double>& second = {},
-                   const QVector<bool>& interruptions = {});
+                   const QVector<bool>& interruptions = {}, const QVector<double>& groupSeconds = {});
     void setVoltageSeries(const QVector<double>& raw, const QVector<double>& averages,
                           double before, double after, std::optional<double> tolerance);
     void keepVoltageTrend(const QVector<double>& minimum, const QVector<double>& maximum,
-                          const QVector<bool>& interruptions);
+                          const QVector<bool>& interruptions, const QVector<double>& groupSeconds);
     void setBoardTime(const QString& text);
     void setTelemetryProfile(const QVector<TelemetryChannelDefinition>& channels);
     void setTelemetrySnapshot(const QString& summary, const QVector<TelemetryChannelReading>& readings);
@@ -65,7 +65,7 @@ public:
                           const std::optional<tu::hardware::PowerState>& stimulus,
                           const QString& mainError = {}, const QString& stimulusError = {});
     void appendRunEvent(const tu::RunEvent& event);
-    void finishRun(const tu::ScenarioRunResult& result);
+    void finishRun(const tu::ScenarioRunResult& result, const QString& saveError = {});
 
 signals:
     void stopRequested();

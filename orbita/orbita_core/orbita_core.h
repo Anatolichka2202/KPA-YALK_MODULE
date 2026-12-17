@@ -33,6 +33,10 @@ public:
     // Единственный вход raw samples. Владение физическим sample source находится
     // выше, на уровне Station/integration.
     void pushSamples(std::vector<int16_t> samples) { pushToQueue(std::move(samples)); }
+    CaptureDiagnostics captureDiagnostics() const {
+        return {peak_queued_samples_.load(std::memory_order_relaxed),
+                max_group_callback_us_.load(std::memory_order_relaxed)};
+    }
 
     // Каналы (горячая замена)
     void setChannels(const std::vector<ChannelSpec>& specs);
@@ -103,6 +107,8 @@ private:
     std::condition_variable  processed_cv_;
     uint64_t queued_count_ = 0;
     std::size_t queued_samples_ = 0;
+    std::atomic<std::size_t> peak_queued_samples_{0};
+    std::atomic<uint64_t> max_group_callback_us_{0};
     uint64_t processed_count_ = 0;
 
     // Сигнализация «данные готовы»

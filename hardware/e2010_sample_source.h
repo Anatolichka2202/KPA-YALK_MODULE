@@ -33,6 +33,7 @@ public:
     void stop() noexcept override;
     const char* stopError() const noexcept override { return stopError_; }
     std::optional<SampleSourceDiagnostics> stopDiagnostics() const noexcept override { return diagnostics_; }
+    SampleSourceTimingTrace takeTimingTrace() noexcept override;
     bool isRunning() const noexcept override { return running_.load(); }
     std::optional<std::uint64_t> freshSampleFence() const noexcept override;
 
@@ -78,6 +79,8 @@ private:
     double sampleRateKHz_ = 10000.0;
     std::size_t bufferWords_ = 1024u * 1024u;
     int fifoPollMs_ = 0; // 0: прежний режим без управляющих запросов в процессе сбора.
+    std::size_t timingTraceCapacity_ = 0;
+    SampleSourceTimingTrace timingTrace_;
     const char* stopError_ = nullptr;
     std::optional<SampleSourceDiagnostics> diagnostics_;
 

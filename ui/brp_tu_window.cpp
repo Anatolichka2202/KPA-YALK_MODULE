@@ -100,8 +100,39 @@ struct CaptureStopResult {
     QString powerError;
     QString adcError;
     std::optional<SampleSourceDiagnostics> adcDiagnostics;
+    std::optional<orbita::CaptureDiagnostics> decoderDiagnostics;
+    QString timingTracePath;
+    QString timingTraceError;
 };
 constexpr int captureTimeoutMs = 3000;
+
+QString saveBatchTiming(const orbita::stand::SampleSourceTimingTrace& trace, const QString& name)
+{
+    const auto folder = QFileInfo(brpPowerLockPath()).dir().filePath(QStringLiteral("diagnostics"));
+    if (!QDir().mkpath(folder)) throw std::runtime_error("Не удалось создать каталог трассировки Е20-10.");
+    const auto path = QDir(folder).filePath(name + QStringLiteral("-e2010-batches.csv"));
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) throw std::runtime_error(file.errorString().toStdString());
+    QTextStream output(&file);
+    output << "# start_unix_us=" << trace.startUnixUs << '\n'
+           << "# discarded_batches=" << trace.discardedBatches << '\n'
+           << "completed_us,request,completed_words,wait_us,copy_us,submit_us,read_gap_us,callback_us,"
+              "fifo_polled,fifo_poll_us,fifo_bytes,fifo_max_bytes,fifo_capacity_bytes,fifo_overrun\n";
+    for (const auto& batch : trace.batches) {
+        output << batch.completedUs << ',' << batch.request << ',' << batch.completedWords << ','
+               << batch.waitUs << ',' << batch.copyUs << ',' << batch.submitUs << ',' << batch.readGapUs << ','
+               << batch.callbackUs << ',' << int(batch.fifoPolled) << ',';
+        if (batch.fifoPolled) {
+            output << batch.pollUs << ',' << batch.fifoBytes << ',' << batch.fifoMaxBytes << ','
+                   << batch.fifoCapacityBytes << ',' << int(batch.fifoOverrun);
+        } else output << ",,,,";
+        output << '\n';
+    }
+    output.flush();
+    if (output.status() != QTextStream::Ok || !file.commit())
+        throw std::runtime_error(file.errorString().toStdString());
+    return path;
+}
 
 std::string sha256(const QByteArray& contents)
 {
@@ -1717,7 +1748,7 @@ struct BrpTuWindow::Impl {
         QObject::connect(page, &TestPage::bbPrSignalRequested, &window,
             [this] { triggerBbPr(); });
         QObject::connect(page, &TestPage::skipCurrentStepRequested, &window, [this] {
-            if (currentStage < 3 || pendingDecision || forcedOkActive || powerLimitsRun) return;
+            if (!BRP_ENABLE_MANUAL_TESTS || currentStage < 3 || pendingDecision || forcedOkActive || powerLimitsRun) return;
             forcedOkActive = true;
             const tu::RunEvent event{std::chrono::system_clock::now(),
                 run.steps[currentStage].nodeId, "OPERATOR_OVERRIDE",
@@ -1767,9 +1798,14 @@ struct BrpTuWindow::Impl {
     margin-top:14px; padding-top:4px; font-weight:600; }
 #brpManualPage QGroupBox::title { subcontrol-origin:margin; left:13px; padding:0 5px; color:#c5d8e7; }
 #brpManualPage QScrollArea { border:0; background:#08131d; }
+#brpManualPage QScrollBar:vertical { background:#08131d; width:10px; margin:0; }
+#brpManualPage QScrollBar::handle:vertical { background:#38566d; min-height:26px; border-radius:4px; }
+#brpManualPage QScrollBar::add-line:vertical, #brpManualPage QScrollBar::sub-line:vertical { height:0; }
+#brpManualPage QScrollBar::add-page:vertical, #brpManualPage QScrollBar::sub-page:vertical { background:transparent; }
 #brpManualBody { background:#08131d; }
 #brpManualPage QComboBox QAbstractItemView { background:#102333; color:#eaf4fb;
-    selection-background-color:#245379; selection-color:#fff; border:1px solid #264257; }
+    selection-background-color:#245379; selection-color:#fff; border:1px solid #264257;
+    alternate-background-color:#0e1e2c; }
 #brpManualPage QPlainTextEdit { background:#0a1722; border:1px solid #264257;
     border-radius:6px; padding:6px; font-family:Consolas; }
 #brpManualPage QLineEdit:focus, #brpManualPage QComboBox:focus { border-color:#58a5ff; }
@@ -1917,11 +1953,14 @@ struct BrpTuWindow::Impl {
         m8Controls->addWidget(m8Addresses, 1);
         m8Controls->addWidget(m8Invert);
         interfaceLayout->addLayout(m8Controls);
-        profileBar = new QWidget(interfaceBox);
+        profileBar = new QWidget(manual);
         auto* profileLayout = new QHBoxLayout(profileBar);
         profileLayout->setContentsMargins(0, 0, 0, 0);
         profileCombo = new QComboBox(profileBar);
         profileCombo->setObjectName(QStringLiteral("brpMonitorProfiles"));
+        auto* profileLabel = new QLabel(QStringLiteral("Профиль мониторинга"), profileBar);
+        profileLabel->setBuddy(profileCombo);
+        profileLayout->addWidget(profileLabel);
         auto* profileActions = new QPushButton(QStringLiteral("Профили"), profileBar);
         auto* menu = new QMenu(profileActions);
         profileActions->setMenu(menu);
@@ -1940,7 +1979,7 @@ struct BrpTuWindow::Impl {
         profileLayout->addWidget(profileCombo, 1);
         profileLayout->addWidget(profileActions);
         profileLayout->addWidget(combineProfiles);
-        interfaceLayout->addWidget(profileBar);
+        outer->insertWidget(1, profileBar);
         profileBar->hide();
         profiles.addToActive({{"M16P1A10B60C11T01", "ББ СУ", "ЯГР1"},
                               {"M16P1A10B60C21T01", "ББ ПР", "ЯГР1"},
@@ -2007,8 +2046,8 @@ struct BrpTuWindow::Impl {
         QObject::connect(bbPrButton, &QPushButton::clicked, &window,
             [this] { triggerBbPr(); });
         interfaceActions->addWidget(bbPrButton);
-        interfaceActions->addWidget(start);
-        interfaceActions->addWidget(stop);
+        header->addWidget(start);
+        header->addWidget(stop);
         interfaceActions->addWidget(plotEnabled);
         interfaceActions->addStretch();
         interfaceLayout->addLayout(interfaceActions);
@@ -2087,7 +2126,6 @@ struct BrpTuWindow::Impl {
         experimentLayout->addRow(QStringLiteral("Группа наблюдений"), experimentScope);
         experimentLayout->addRow(experimentText);
         experimentPanel->hide();
-        interfaceLayout->addWidget(experimentPanel);
         graph = new brp::ui::HistoryPlot(interfaceBox);
         graph->setObjectName(QStringLiteral("brpCounterPlot"));
         graph->configure(QStringLiteral("Счётчик RS-485 · принятые коды"),
@@ -2123,6 +2161,7 @@ struct BrpTuWindow::Impl {
             updateTrendVisibility();
         });
         QObject::connect(plotEnabled, &QCheckBox::toggled, monitorPlot, &QWidget::setVisible);
+        interfaceLayout->addWidget(experimentPanel);
         interfaceLayout->addStretch();
         QObject::connect(interfaceMode, &QComboBox::currentIndexChanged, &window, [this, columns, interfaceBox](int index) {
             port->setVisible(!this->simulation && !BRP_COUNTER_BAREMETAL && index == 0);
@@ -2159,7 +2198,7 @@ struct BrpTuWindow::Impl {
         columns->addWidget(interfaceBox, 5);
         columns->addLayout(side, 4);
 
-        auto* checksBox = new QGroupBox(QStringLiteral("Проверка сигналов в кадре M16"), manual);
+        auto* checksBox = new QGroupBox(QStringLiteral("Измерение выбранного сигнала"), manual);
         checksPanel = checksBox;
         auto* checksLayout = new QFormLayout(checksBox);
         checksLayout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
@@ -2201,7 +2240,7 @@ struct BrpTuWindow::Impl {
         side->addWidget(checksBox);
 
         if (!simulation) {
-            auto* instruments = new QGroupBox(QStringLiteral("Оборудование · питание БРП внешнее"), manual);
+            auto* instruments = new QGroupBox(QStringLiteral("Управление приборами · питание БРП внешнее"), manual);
             auto* instrumentsLayout = new QFormLayout(instruments);
             isdHost = new QLineEdit(instruments);
             isdHost->setObjectName(QStringLiteral("brpIsdHost"));
@@ -2330,6 +2369,19 @@ struct BrpTuWindow::Impl {
         auto* journal = new QGroupBox(QStringLiteral("Журнал стенда"), manual);
         auto* journalLayout = new QVBoxLayout(journal);
         journalLayout->addWidget(log);
+        auto* saveJournal = new QPushButton(QStringLiteral("Сохранить журнал…"), journal);
+        saveJournal->setObjectName(QStringLiteral("brpSaveManualLog"));
+        journalLayout->addWidget(saveJournal, 0, Qt::AlignRight);
+        QObject::connect(saveJournal, &QPushButton::clicked, &window, [this] {
+            const auto fileName = QFileDialog::getSaveFileName(&this->window, QStringLiteral("Сохранить журнал БРП"),
+                QStringLiteral("БРП-%1.txt").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))),
+                QStringLiteral("Текстовый файл (*.txt)"));
+            if (fileName.isEmpty()) return;
+            QSaveFile file(fileName);
+            const auto contents = log->toPlainText().toUtf8();
+            if (!file.open(QIODevice::WriteOnly) || file.write(contents) != contents.size() || !file.commit())
+                status->setText(QStringLiteral("Не удалось сохранить журнал: %1").arg(file.errorString()));
+        });
         side->addWidget(journal, 1);
 
         QObject::connect(start, &QPushButton::clicked, &window, [this] { startInterface(); });
@@ -3070,7 +3122,7 @@ struct BrpTuWindow::Impl {
         if (tuAddressChannels.empty() || currentStage >= 0 || bridge || stoppingStream || powerWatcher || unconfirmedPowerDevice
             || powerTelemetryWatcher || preparingIsd || manualIsdBusy || bbPrBusy
             || checkingRecovery || probing || meterBusy) return;
-        const bool includePowerLimits = page->flow()->powerLimitsSelected();
+        const bool includePowerLimits = BRP_ENABLE_MANUAL_TESTS && page->flow()->powerLimitsSelected();
         const int scope = includePowerLimits ? 0 : page->flow()->testScope();
         const auto selectedAddresses = page->flow()->selectedTestAddresses();
         if (scope == -1 && selectedAddresses.isEmpty()) return;
@@ -3084,7 +3136,7 @@ struct BrpTuWindow::Impl {
                     || runPowerProfile->device.overvoltageLimitV < powerLimitHighV))
                     throw std::runtime_error("Для проверки 24–35 В нужен управляемый АКИП с номиналом 27 В и OVP не ниже 35 В.");
             } catch (const std::exception& error) {
-                page->flow()->setEquipmentStatus(QStringLiteral("АКИП"), false, QString::fromUtf8(error.what()));
+                page->flow()->setEquipmentStatus(QStringLiteral("Генератор питания"), false, QString::fromUtf8(error.what()));
                 return;
             }
             try {
@@ -3117,7 +3169,7 @@ struct BrpTuWindow::Impl {
                     throw std::runtime_error("Сначала подтвердите OFF АКИП на экране готовности.");
                 standPowerLock = std::move(lock);
             } catch (const std::exception& error) {
-                page->flow()->setEquipmentStatus(QStringLiteral("АКИП"), false, QString::fromUtf8(error.what()));
+                page->flow()->setEquipmentStatus(QStringLiteral("Генератор питания"), false, QString::fromUtf8(error.what()));
                 return;
             }
         }
@@ -3256,10 +3308,11 @@ struct BrpTuWindow::Impl {
 
         // Проверяем запись первого протокола перед активацией оборудования.
         // При недоступном каталоге результатов испытание не запускается.
-        if (!persistRun()) {
+        QString saveError;
+        if (!persistRun(&saveError)) {
             standPowerLock.reset();
             page->flow()->setEquipmentStatus(QStringLiteral("Подключение"), false,
-                QStringLiteral("Не удалось открыть историю результатов БРП."));
+                QStringLiteral("Не удалось открыть историю результатов БРП. %1").arg(saveError));
             return;
         }
         currentStage = 0;
@@ -3539,12 +3592,13 @@ struct BrpTuWindow::Impl {
                 pointCanStart(), !powerLimitsRun && currentStage >= 3 && !pendingDecision && !forcedOkActive);
     }
 
-    bool persistRun()
+    bool persistRun(QString* failure = nullptr)
     {
         try {
             writeTuProgress(run);
             return true;
         } catch (const std::exception& error) {
+            if (failure) *failure = QString::fromUtf8(error.what());
             appendLog(QStringLiteral("ОШИБКА СОХРАНЕНИЯ РЕЗУЛЬТАТОВ: %1")
                 .arg(QString::fromUtf8(error.what())));
             return false;
@@ -3922,6 +3976,7 @@ struct BrpTuWindow::Impl {
             minimumTrace.clear();
             maximumTrace.clear();
             traceInterruptions.clear();
+            traceSeconds.clear();
         }
         const auto spec = checks.at(check).pnaStimulus ? *checks.at(check).pnaStimulus : *checks.at(check).commandStimulus;
         const auto signalName = QString::fromStdString(checks.at(check).title);
@@ -4048,6 +4103,7 @@ struct BrpTuWindow::Impl {
             minimumTrace.clear();
             maximumTrace.clear();
             traceInterruptions.clear();
+            traceSeconds.clear();
         }
         pointActive = true;
         ++pointId;
@@ -4243,6 +4299,7 @@ struct BrpTuWindow::Impl {
             minimumTrace.clear();
             maximumTrace.clear();
             traceInterruptions.clear();
+            traceSeconds.clear();
         }
         page->startVoltagePlot();
         automaticMeasurementShown = false;
@@ -4402,15 +4459,16 @@ struct BrpTuWindow::Impl {
 
     void showCapturedPointTrace()
     {
-        QVector<double> minimum, maximum;
+        QVector<double> minimum, maximum, seconds;
         QVector<bool> interruptions;
         {
             std::lock_guard<std::mutex> lock(dataMutex);
             minimum = minimumTrace;
             maximum = maximumTrace;
             interruptions = traceInterruptions;
+            seconds = traceSeconds;
         }
-        if (!minimum.isEmpty()) page->setSeries(minimum, maximum, interruptions);
+        if (!minimum.isEmpty()) page->setSeries(minimum, maximum, interruptions, seconds);
     }
 
     void showAutomaticMeasurement(const DrivenAnalogResult& sample)
@@ -4448,9 +4506,10 @@ struct BrpTuWindow::Impl {
                 step.verdict == RunVerdict::NotRun ? RunVerdict::Incomplete : step.verdict);
         if (unconfirmedPowerDevice || !powerOffRecorded || !adcStopError.isEmpty())
             run.verdict = RunVerdict::Error;
-        if (!persistRun()) run.verdict = RunVerdict::Error;
+        QString saveError;
+        if (!persistRun(&saveError)) run.verdict = RunVerdict::Error;
         standPowerLock.reset();
-        page->finishRun(run);
+        page->finishRun(run, saveError);
     }
 
     void updateCaptureControls()
@@ -5276,10 +5335,10 @@ struct BrpTuWindow::Impl {
                     throw std::runtime_error("Неверная схема профиля E20-10");
                 sampleRate = config["e2010"]["sample_rate_khz"].as<double>(10000.0) * 1000;
                 auto adcConfig = config["e2010"].as<std::map<std::string, std::string>>();
-                // Диагностика FIFO включена только в сеансах с активным счётчиком,
-                // если профиль явно не задаёт иной интервал (0 отключает опрос).
-                if ((sendCounter || passiveCounter) && adcConfig.find("fifo_poll_ms") == adcConfig.end())
-                    adcConfig["fifo_poll_ms"] = "500";
+                // Диагностика доступна в ТУ и в ручном приёме. Действующие
+                // настройки стенда имеют приоритет, 0 отключает опрос или трассу.
+                adcConfig.try_emplace("fifo_poll_ms", "500");
+                adcConfig.try_emplace("timing_trace_batches", "131072");
                 if (currentStage < 0 && adcChannel && adcChannel->currentIndex() >= 0)
                     adcConfig["channel"] = std::to_string(adcChannel->currentData().toInt());
                 source = createE2010SampleSource(adcConfig);
@@ -5301,11 +5360,10 @@ struct BrpTuWindow::Impl {
             commonOverviewActive = interfaceForScenario;
             commonLatest.fill({}, static_cast<qsizetype>(tuAddressChannels.size()));
             commonStatistics.fill({}, commonLatest.size());
+            overviewGroups.clear();
             commonCounterTrace.clear();
             commonLastGroup = {};
-            commonGroups = commonGaps = 0;
             commonOrdinal = -1;
-            commonGroup = commonCycle = 0;
             monitorCounterUpdatedAt = {};
             {
                 std::lock_guard<std::mutex> lock(trendMutex);
@@ -5565,48 +5623,18 @@ struct BrpTuWindow::Impl {
         if (commonOverviewActive && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4
             && words.size() == groupWords) {
             const int ordinal = (cycle - 1) * 32 + group - 1;
-            const bool gap = commonOrdinal >= 0 && ordinal != (commonOrdinal + 1) % groupsPerSecond;
-            if (gap) ++commonGaps;
+            const auto receivedAt = std::chrono::steady_clock::now();
+            const bool gap = commonOrdinal >= 0 && (ordinal != (commonOrdinal + 1) % groupsPerSecond
+                || receivedAt - commonLastGroup >= std::chrono::seconds(1));
             commonOrdinal = ordinal;
-            commonGroup = group;
-            commonCycle = cycle;
-            ++commonGroups;
-            commonLastGroup = std::chrono::steady_clock::now();
-            // Один и тот же расчёт статистики по десяти полным группам
-            // используется для инженерной и операторской гистограмм.
-            for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
-                const auto [checkIndex, channel] = tuAddressChannels[i];
-                const auto& check = checks[checkIndex];
-                const auto layout = check.layouts[channel];
-                const auto mask = (1u << check.bits) - 1;
-                const auto shift = check.shifts[channel];
-                auto& reading = commonLatest[static_cast<qsizetype>(i)];
-                auto& window = commonStatistics[static_cast<qsizetype>(i)];
-                const bool analog = check.bits != 1;
-                if (gap) window = {};
-                reading = {};
-                reading.interrupted = gap;
-                for (auto slot = layout.firstWord; slot < words.size(); slot += layout.stride) {
-                    const auto raw = words[slot];
-                    if (!simulation && raw == 0x02AA) {
-                        reading.interrupted = true;
-                        continue;
-                    }
-                    const auto code = ((raw & 0x7ffu) >> shift) & mask;
-                    reading.current = code;
-                    reading.minimum = std::min(reading.minimum.value_or(code), code);
-                    reading.maximum = std::max(reading.maximum.value_or(code), code);
-                    if (analog) window.add(code);
-                }
-                if (analog) {
-                    window.finishGroup();
-                    if (const auto& statistics = window.statistics; reading.current && statistics) {
-                        reading.minimum = static_cast<unsigned>(statistics->minimum);
-                        reading.maximum = static_cast<unsigned>(statistics->maximum);
-                        reading.mean = statistics->mean;
-                    }
-                }
+            commonLastGroup = receivedAt;
+            // Очередь относится только к обзору. Задержавшийся UI может пропустить
+            // старые группы для экрана, а измерение продолжает получать каждую группу.
+            if (overviewGroups.size() == groupsPerSecond / 2) {
+                overviewGroups.pop_front();
+                overviewGroups.front().interrupted = true;
             }
+            overviewGroups.push_back({words, gap});
         }
         if (!monitorAnalog.isEmpty() && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4
             && words.size() == groupWords) {
@@ -5769,6 +5797,7 @@ struct BrpTuWindow::Impl {
             minimumTrace.append(groupCodes.count ? check.scale->volts(groupCodes.minimum) : missing);
             maximumTrace.append(groupCodes.count ? check.scale->volts(groupCodes.maximum) : missing);
             traceInterruptions.append(missingWords || !groupCodes.count);
+            traceSeconds.append(double(elapsedNs) / 1.0e9);
         } else if (groupCodes.count && check.bits == 1) {
             minimumTrace.append(groupCodes.minimum);
             maximumTrace.append(groupCodes.maximum);
@@ -5789,11 +5818,49 @@ struct BrpTuWindow::Impl {
         detailTrend->setVisible(visible);
     }
 
+    void accumulateOverview(const std::vector<uint16_t>& words, bool gap)
+    {
+        for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
+            const auto [checkIndex, channel] = tuAddressChannels[i];
+            const auto& check = checks[checkIndex];
+            const auto layout = check.layouts[channel];
+            const auto mask = (1u << check.bits) - 1;
+            const auto shift = check.shifts[channel];
+            auto& reading = commonLatest[static_cast<qsizetype>(i)];
+            auto& window = commonStatistics[static_cast<qsizetype>(i)];
+            const bool analog = check.bits != 1;
+            if (gap) window = {};
+            reading = {};
+            reading.interrupted = gap;
+            for (auto slot = layout.firstWord; slot < words.size(); slot += layout.stride) {
+                const auto raw = words[slot];
+                if (!simulation && raw == 0x02AA) {
+                    reading.interrupted = true;
+                    continue;
+                }
+                const auto code = ((raw & 0x7ffu) >> shift) & mask;
+                reading.current = code;
+                reading.minimum = std::min(reading.minimum.value_or(code), code);
+                reading.maximum = std::max(reading.maximum.value_or(code), code);
+                if (analog) window.add(code);
+            }
+            if (analog) {
+                window.finishGroup();
+                if (const auto& statistics = window.statistics; reading.current && statistics) {
+                    reading.minimum = static_cast<unsigned>(statistics->minimum);
+                    reading.maximum = static_cast<unsigned>(statistics->maximum);
+                    reading.mean = statistics->mean;
+                }
+            }
+        }
+    }
+
     void updateCommonOverview()
     {
         if (!interfaceForScenario || currentStage < 0) return;
         QVector<double> saw;
-        QVector<TelemetryChannelReading> readings;
+        std::deque<OverviewGroup> groups;
+        QVector<int> presence;
         QString summary;
         // Copy a coherent presentation snapshot while holding the model lock.
         // All QString formatting and widget calls are outside that critical section.
@@ -5823,24 +5890,25 @@ struct BrpTuWindow::Impl {
                 counterStatus = gatePassed ? QStringLiteral("RS-485 RX · M16P2 · последовательность подтверждена")
                                            : QStringLiteral("RS-485 RX · M16P2 · ожидание");
             gate = gatePassed;
-            hadGroups = commonGroups != 0;
+            hadGroups = commonOrdinal >= 0;
+            groups.swap(overviewGroups);
             if (stage == 2) {
                 present = static_cast<std::size_t>(std::count_if(coverage.begin(), coverage.end(), [](const auto& point) {
                     return presentInBothWindows(point.samples);
                 }));
                 coverageCount = coverage.size();
                 windowSnapshot = coverageWindow;
+                presence.reserve(static_cast<qsizetype>(coverageCount));
+                for (const auto& point : coverage)
+                    presence.append(int(point.samples[0].count > 0) + int(point.samples[1].count > 0));
             }
-            readings.resize(static_cast<qsizetype>(tuAddressChannels.size()));
-            for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
-                auto& reading = readings[static_cast<qsizetype>(i)];
-                if (fresh) reading = commonLatest[static_cast<qsizetype>(i)];
-                else reading.interrupted = hadGroups;
-                if (currentStage == 2 && i < coverage.size()) {
-                    const auto& windows = coverage[i].samples;
-                    reading.presenceWindows = int(windows[0].count > 0) + int(windows[1].count > 0);
-                }
-            }
+        }
+        for (const auto& group : groups) accumulateOverview(group.words, group.interrupted);
+        QVector<TelemetryChannelReading> readings(commonLatest.size());
+        for (qsizetype i = 0; i < readings.size(); ++i) {
+            if (fresh) readings[i] = commonLatest[i];
+            else readings[i].interrupted = hadGroups;
+            if (i < presence.size()) readings[i].presenceWindows = presence[i];
         }
         summary = fresh ? QStringLiteral("M16 · приём данных")
             : hadGroups ? QStringLiteral("M16 · потеря связи") : QStringLiteral("M16 · ожидание данных");
@@ -5956,7 +6024,7 @@ struct BrpTuWindow::Impl {
         }
 
         if (analogWatcher) {
-            QVector<double> minimum, maximum;
+            QVector<double> minimum, maximum, seconds;
             QVector<bool> interruptions;
             int groups, targetGroups;
             QString adaptiveProgress;
@@ -5966,6 +6034,7 @@ struct BrpTuWindow::Impl {
                 minimum = minimumTrace;
                 maximum = maximumTrace;
                 interruptions = traceInterruptions;
+                seconds = traceSeconds;
                 groups = groupCount;
                 targetGroups = captureGroupTarget;
 #if BRP_ENABLE_MANUAL_TESTS
@@ -5977,7 +6046,7 @@ struct BrpTuWindow::Impl {
                         .arg(static_cast<qulonglong>(yafkCapture->currentMissingRun()));
 #endif
             }
-            if (!minimum.isEmpty()) page->setSeries(minimum, maximum, interruptions);
+            if (!minimum.isEmpty()) page->setSeries(minimum, maximum, interruptions, seconds);
             if (!analogStop)
                 setProgress(adaptiveProgress.isEmpty()
                     ? QStringLiteral("Захват M16: %1 из %2 групп.").arg(groups).arg(targetGroups)
@@ -6319,7 +6388,7 @@ struct BrpTuWindow::Impl {
         bool complete;
         bool finished;
         int groups, targetGroups;
-        QVector<double> minimum, maximum;
+        QVector<double> minimum, maximum, seconds;
         QVector<bool> interruptions;
         {
             std::lock_guard<std::mutex> lock(dataMutex);
@@ -6336,10 +6405,11 @@ struct BrpTuWindow::Impl {
                 minimum = minimumTrace;
                 maximum = maximumTrace;
                 interruptions = traceInterruptions;
+                seconds = traceSeconds;
             }
         }
         if (currentStage >= 2) {
-            page->setSeries(minimum, maximum, interruptions);
+            page->setSeries(minimum, maximum, interruptions, seconds);
             setProgress(finished ? QStringLiteral("Считывается второе показание В7.")
                                  : QStringLiteral("Группы M16: %1 из %2").arg(groups).arg(targetGroups));
         }
@@ -6602,6 +6672,7 @@ struct BrpTuWindow::Impl {
         minimumTrace.clear();
         maximumTrace.clear();
         traceInterruptions.clear();
+        traceSeconds.clear();
         groupCount = 0;
         groupGap = false;
         if (!restarting) {
@@ -6777,7 +6848,7 @@ struct BrpTuWindow::Impl {
             const auto workingLimit = compared.toleranceVolts
                 ? std::optional((check.scale->maxVolts - check.scale->minVolts) * workingVoltageToleranceFraction)
                 : std::nullopt;
-            QVector<double> minimum, maximum;
+            QVector<double> minimum, maximum, seconds;
             QVector<bool> interruptions;
             {
                 std::lock_guard<std::mutex> lock(dataMutex);
@@ -6785,11 +6856,12 @@ struct BrpTuWindow::Impl {
                 if (interruptions.contains(true)) {
                     minimum = minimumTrace;
                     maximum = maximumTrace;
+                    seconds = traceSeconds;
                 }
             }
             // Для захвата с пропусками сохраняем тренд по группам. Плотная
             // расчётная выборка здесь скрыла бы потерю связи на оси времени.
-            if (interruptions.contains(true)) page->keepVoltageTrend(minimum, maximum, interruptions);
+            if (interruptions.contains(true)) page->keepVoltageTrend(minimum, maximum, interruptions, seconds);
             else page->setVoltageSeries(raw, averages, before, after, workingLimit);
         }
 #if BRP_ENABLE_MANUAL_TESTS
@@ -7006,6 +7078,9 @@ struct BrpTuWindow::Impl {
                                                        : QFuture<PowerTelemetry>{};
             auto* watcher = new QFutureWatcher<CaptureStopResult>(&window);
             stopWatcher = watcher;
+            const auto timingName = (interfaceForScenario && !run.runId.empty()
+                ? QString::fromStdString(run.runId) : QStringLiteral("BRP-MANUAL"))
+                + QLatin1Char('-') + QUuid::createUuid().toString(QUuid::Id128).left(12);
             QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
                 [this, watcher, recordOff, simulatedPower, device] {
                     const auto result = watcher->result();
@@ -7019,6 +7094,23 @@ struct BrpTuWindow::Impl {
                         appendLog(detail);
                         if (!run.runId.empty() && finalizeAfterStop)
                             run.events.push_back({std::chrono::system_clock::now(), "rs485", "ADC_DIAGNOSTICS",
+                                detail.toStdString(), RunVerdict::NotRun});
+                    }
+                    if (const auto& stats = result.decoderDiagnostics) {
+                        const auto detail = QStringLiteral("Орбита: максимум очереди %1 отсчётов. Максимум обработки группы M16 %2 мкс.")
+                            .arg(stats->peakQueuedSamples).arg(stats->maxGroupCallbackUs);
+                        appendLog(detail);
+                        if (!run.runId.empty() && finalizeAfterStop)
+                            run.events.push_back({std::chrono::system_clock::now(), "rs485", "DECODER_DIAGNOSTICS",
+                                detail.toStdString(), RunVerdict::NotRun});
+                    }
+                    if (!result.timingTracePath.isEmpty() || !result.timingTraceError.isEmpty()) {
+                        const bool saved = !result.timingTracePath.isEmpty();
+                        const auto detail = saved ? QStringLiteral("Трасса чтения Е20-10: %1").arg(result.timingTracePath)
+                            : QStringLiteral("Не удалось сохранить трассу чтения Е20-10: %1").arg(result.timingTraceError);
+                        appendLog(detail);
+                        if (!run.runId.empty() && finalizeAfterStop)
+                            run.events.push_back({std::chrono::system_clock::now(), "adc", "ADC_BATCH_TRACE",
                                 detail.toStdString(), RunVerdict::NotRun});
                     }
                     if (recordOff) {
@@ -7038,6 +7130,9 @@ struct BrpTuWindow::Impl {
                     if (!adcStopError.isEmpty()) {
                         const auto detail = QStringLiteral("Остановка Е20-10 не подтверждена: %1").arg(adcStopError);
                         appendLog(detail);
+                        if (!run.runId.empty() && finalizeAfterStop)
+                            run.events.push_back({std::chrono::system_clock::now(), "adc", "ADC_STOP",
+                                detail.toStdString(), RunVerdict::Error});
                     }
                     if (start) start->setEnabled(true);
                     if (stop) stop->setEnabled(false);
@@ -7064,7 +7159,7 @@ struct BrpTuWindow::Impl {
             watcher->setFuture(QtConcurrent::run(
                 [oldBridge = std::move(oldBridge), oldDecoder = std::move(oldDecoder),
                  oldSource = std::move(oldSource), device = std::move(device),
-                 lastPowerRead = std::move(lastPowerRead), tx = counterTxWorker.get()]() mutable {
+                 lastPowerRead = std::move(lastPowerRead), tx = counterTxWorker.get(), timingName]() mutable {
                     if (lastPowerRead.isValid()) lastPowerRead.waitForFinished();
                     auto powerError = device ? stopBrpPower(*device) : QString{};
                     if (device && powerError.isEmpty()) {
@@ -7079,10 +7174,17 @@ struct BrpTuWindow::Impl {
                     const auto* stopError = oldSource ? oldSource->stopError() : nullptr;
                     const auto adcError = stopError ? QString::fromUtf8(stopError) : QString{};
                     const auto diagnostics = oldSource ? oldSource->stopDiagnostics() : std::nullopt;
+                    const auto decoderDiagnostics = oldDecoder ? std::optional(oldDecoder->captureDiagnostics()) : std::nullopt;
+                    auto timingTrace = oldSource ? oldSource->takeTimingTrace() : orbita::stand::SampleSourceTimingTrace{};
                     oldBridge.reset();
                     oldDecoder.reset();
                     oldSource.reset();
-                    return CaptureStopResult{powerError, adcError, diagnostics};
+                    CaptureStopResult result{powerError, adcError, diagnostics, decoderDiagnostics, {}, {}};
+                    if (!timingTrace.batches.empty()) {
+                        try { result.timingTracePath = saveBatchTiming(timingTrace, timingName); }
+                        catch (const std::exception& error) { result.timingTraceError = QString::fromUtf8(error.what()); }
+                    }
+                    return result;
                 }));
         }
         pointActive = false;
@@ -7211,10 +7313,14 @@ struct BrpTuWindow::Impl {
     };
     QVector<TelemetryChannelReading> commonLatest;
     QVector<AnalogBarWindow> commonStatistics;
+    struct OverviewGroup {
+        std::vector<uint16_t> words;
+        bool interrupted;
+    };
+    std::deque<OverviewGroup> overviewGroups;
     std::deque<unsigned> commonCounterTrace;
     std::chrono::steady_clock::time_point commonLastGroup{};
-    unsigned commonGroups = 0, commonGaps = 0;
-    int commonOrdinal = -1, commonGroup = 0, commonCycle = 0;
+    int commonOrdinal = -1;
     M16PresenceWindow coverageWindow;
     std::chrono::steady_clock::time_point coverageLastGroup{};
     QString acquisitionFault;
@@ -7224,6 +7330,7 @@ struct BrpTuWindow::Impl {
     QElapsedTimer coverageClock;
     QVector<double> minimumTrace, maximumTrace;
     QVector<bool> traceInterruptions;
+    QVector<double> traceSeconds;
     int currentStage = -1;
     bool waitingForPoint = false;
     bool pendingDecision = false;

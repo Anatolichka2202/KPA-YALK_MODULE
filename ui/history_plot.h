@@ -82,7 +82,7 @@ public:
     }
 
     void setSeries(const QVector<double>& first, const QVector<double>& second = {},
-                   const QVector<bool>& interruptions = {})
+                   const QVector<bool>& interruptions = {}, const QVector<double>& groupSeconds = {})
     {
         voltage_.reset();
         bars_.clear();
@@ -91,6 +91,7 @@ public:
         first_ = first;
         second_ = second;
         interruptions_ = interruptions;
+        groupSeconds_ = groupSeconds;
         update();
     }
 
@@ -242,8 +243,8 @@ protected:
         p.drawText(QRectF(12, 6, width() - 24, 20), Qt::AlignLeft | Qt::AlignVCenter, title_);
 
         const bool operatorBars = operatorStyle_ && !bars_.isEmpty();
-        const auto area = voltage_ ? plotArea().adjusted(0, 0, 0, operatorStyle_ ? 0 : -18)
-            : operatorBars ? plotArea().adjusted(0, 16, 0, 0) : plotArea();
+        const auto area = operatorBars ? plotArea().adjusted(0, 16, 0, 0)
+            : !bars_.isEmpty() ? plotArea() : plotArea(37);
         p.setPen(QPen(operatorStyle_ ? QColor("#384852") : palette::line, 1));
         p.drawRect(area);
         for (int tick = 1; tick < 4 && !operatorBars; ++tick) {
@@ -288,13 +289,9 @@ protected:
                 p.setPen(palette::muted);
                 p.drawText(QRectF(0, y - 9, 46, 18), Qt::AlignRight | Qt::AlignVCenter,
                            QString::number(value, 'f', 1));
-                const double second = left + window * tick / 4.0;
                 const double x = area.left() + area.width() * tick / 4.0;
                 p.setPen(palette::lineSoft);
                 p.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()));
-                p.setPen(palette::muted);
-                p.drawText(QRectF(x - 25, area.bottom() + 1, 50, 16),
-                           Qt::AlignCenter, QString::number(second, 'f', 1) + QStringLiteral(" c"));
             }
             QVector<QLineF> lines;
             lines.reserve(int(area.width()) * 2);
@@ -353,6 +350,8 @@ protected:
             p.setPen(QPen(palette::cyan, 0));
             p.drawLines(lines.constData(), lines.size());
             p.restore();
+            drawAxis(p, area, left, right, true);
+            drawLegend(p, area, {{QStringLiteral("Код M16"), palette::cyan}});
             p.setPen(palette::muted);
             p.drawText(QRectF(area.right() - 195, 6, 185, 20), Qt::AlignRight,
                        QStringLiteral("%1 · %2 точек")
@@ -460,15 +459,26 @@ protected:
             return;
         }
 
+        auto count = std::max(first_.size(), second_.size());
+        for (const auto& series : named_) count = std::max(count, series.values.size());
+        const bool timedGroups = count > 1 && groupSeconds_.size() == count && groupSeconds_.back() > groupSeconds_.front();
+        const double xStart = timedGroups ? groupSeconds_.front() : 1.0;
+        const double xEnd = timedGroups ? groupSeconds_.back() : double(count);
+        const auto xForIndex = [&](qsizetype index) {
+            if (count <= 1) return area.center().x();
+            const auto value = timedGroups ? groupSeconds_[index] : double(index + 1);
+            return area.left() + (value - xStart) * area.width() / (xEnd - xStart);
+        };
+
         if (!interruptions_.isEmpty()) {
             p.save();
             p.setClipRect(area);
             const double step = area.width() / std::max<qsizetype>(1, interruptions_.size() - 1);
-            const double offset = interruptions_.size() == 1 ? area.center().x() : area.left();
             for (qsizetype index = 0; index < interruptions_.size(); ++index) {
                 if (!interruptions_[index]) continue;
                 const double width = std::max(2.0, step);
-                const QRectF part(offset + index * step - width * .5, area.top(), width, area.height());
+                const double x = index < count ? xForIndex(index) : area.left() + index * step;
+                const QRectF part(x - width * .5, area.top(), width, area.height());
                 p.fillRect(part, QColor(210, 181, 149, 35));
                 p.fillRect(part, QBrush(QColor(210, 181, 149, 90), Qt::BDiagPattern));
             }
@@ -515,17 +525,13 @@ protected:
                        QString::number(value, 'f', unit_ == QStringLiteral("А") ? 3 : 2));
         }
 
-        auto count = std::max(first_.size(), second_.size());
-        for (const auto& series : named_) count = std::max(count, series.values.size());
         const auto drawSeries = [&](const QVector<double>& values, const QColor& color) {
             if (values.isEmpty()) return;
             QPainterPath path;
             bool started = false;
             for (int i = 0; i < values.size(); ++i) {
                 if (!std::isfinite(values[i])) { started = false; continue; }
-                const double x = area.left()
-                    + (count <= 1 ? area.width() : i * area.width() / double(count - 1));
-                const QPointF point(x, yFor(values[i]));
+                const QPointF point(xForIndex(i), yFor(values[i]));
                 if (!started) { path.moveTo(point); started = true; }
                 else path.lineTo(point);
             }
@@ -535,8 +541,10 @@ protected:
             p.drawPath(path);
             p.restore();
         };
-        drawSeries(first_, operatorStyle_ ? QColor("#a0c9bb") : palette::blue2);
-        drawSeries(second_, operatorStyle_ ? QColor("#d2b595") : palette::cyan);
+        const auto firstColor = operatorStyle_ ? QColor("#a0c9bb") : palette::blue2;
+        const auto secondColor = operatorStyle_ ? QColor("#d2b595") : palette::cyan;
+        drawSeries(first_, firstColor);
+        drawSeries(second_, secondColor);
         int legendRight = width() - 12;
         p.setFont(QFont(QStringLiteral("Segoe UI"), 8));
         for (int i = 0; i < named_.size(); ++i) {
@@ -550,18 +558,64 @@ protected:
             p.drawText(QRectF(legendRight, 6, width, 18), Qt::AlignRight | Qt::AlignVCenter, name);
         }
 
-        if (!firstName_.isEmpty()) {
-            p.setFont(QFont(QStringLiteral("Segoe UI"), 8));
-            p.setPen(palette::muted);
-            QString legend = firstName_;
-            if (!secondName_.isEmpty()) legend += QStringLiteral("   ·   ") + secondName_;
-            if (interruptions_.contains(true)) legend += QStringLiteral("   ·   Пропуски данных");
-            p.drawText(QRectF(area.left(), 6, area.width(), 18),
-                       Qt::AlignRight | Qt::AlignVCenter, legend);
-        }
+        drawAxis(p, area, xStart, xEnd, timedGroups);
+        QVector<LegendKey> keys;
+        if (!first_.isEmpty()) keys.append({firstName_.isEmpty() ? QStringLiteral("Отсчёты") : firstName_, firstColor});
+        if (!second_.isEmpty() && !secondName_.isEmpty()) keys.append({secondName_, secondColor});
+        if (interruptions_.contains(true)) keys.append({QStringLiteral("Пропуск M16"), QColor("#d2b595"),
+            Qt::NoPen, Qt::BDiagPattern});
+        drawLegend(p, area, keys);
     }
 
 private:
+    struct LegendKey {
+        QString name;
+        QColor color;
+        Qt::PenStyle style = Qt::SolidLine;
+        Qt::BrushStyle fill = Qt::NoBrush;
+    };
+
+    void drawAxis(QPainter& painter, const QRectF& area, double first, double last, bool seconds) const
+    {
+        painter.setFont(QFont(QStringLiteral("Segoe UI"), 8));
+        painter.setPen(palette::muted);
+        const int divisions = last > first ? std::clamp(int(area.width() / 85), 1, 5) : 1;
+        for (int i = 0; i <= divisions; ++i) {
+            if (i && last <= first) break;
+            const double x = area.left() + area.width() * i / divisions;
+            const double value = first + (last - first) * i / divisions;
+            const auto label = seconds ? QStringLiteral("%1 с").arg(value, 0, 'f', last - first < 1.0 ? 2 : 1)
+                                       : QStringLiteral("№ %1").arg(qRound(value));
+            painter.drawLine(QPointF(x, area.bottom()), QPointF(x, area.bottom() + 3));
+            const double left = std::clamp(x - 31.0, 0.0, std::max(0.0, width() - 62.0));
+            painter.drawText(QRectF(left, area.bottom() + 3, 62, 14), Qt::AlignCenter, label);
+        }
+    }
+
+    void drawLegend(QPainter& painter, const QRectF& area, const QVector<LegendKey>& keys) const
+    {
+        painter.setFont(QFont(QStringLiteral("Segoe UI"), 8));
+        double left = area.left();
+        const double y = area.bottom() + 26;
+        for (const auto& key : keys) {
+            const auto labelWidth = painter.fontMetrics().horizontalAdvance(key.name);
+            if (left + labelWidth + 22 > width() - 4) break;
+            if (key.fill == Qt::BDiagPattern) {
+                painter.fillRect(QRectF(left, y - 4, 14, 8), QBrush(key.color, key.fill));
+            } else if (key.style == Qt::NoPen) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(key.color);
+                painter.drawEllipse(QPointF(left + 7, y), 3, 3);
+            } else {
+                painter.setPen(QPen(key.color, 2, key.style));
+                painter.drawLine(QPointF(left, y), QPointF(left + 14, y));
+            }
+            painter.setPen(palette::text);
+            painter.drawText(QRectF(left + 19, y - 8, labelWidth + 3, 16), Qt::AlignVCenter, key.name);
+            left += labelWidth + 35;
+        }
+    }
+
     void drawVoltageSeries(QPainter& painter, const QRectF& area, const VoltageSeries& series) const
     {
         const auto [low, high] = std::minmax_element(series.raw.cbegin(), series.raw.cend());
@@ -617,55 +671,43 @@ private:
             painter.setPen(QPen(averageColor, 2));
             painter.drawPath(mean);
         }
+        bool outsideBand = false;
         if (series.tolerance) {
             painter.setPen(Qt::NoPen);
             painter.setBrush(palette::red);
-            for (qsizetype i = 0; i < series.raw.size(); ++i)
-                if (series.raw[i] < lower || series.raw[i] > upper)
+            for (qsizetype i = 0; i < series.raw.size(); ++i) {
+                if (series.raw[i] < lower || series.raw[i] > upper) {
                     painter.drawEllipse(QPointF(x(i), y(series.raw[i])), 3, 3);
+                    outsideBand = true;
+                }
+            }
         }
         painter.restore();
-        if (operatorStyle_) {
-            painter.setFont(QFont(QStringLiteral("Segoe UI"), 8));
-            const auto hint = series.tolerance ? QStringLiteral("Отсчёты · Среднее ×16 · В7 · Допуск")
-                                               : QStringLiteral("Отсчёты · Среднее ×16 · В7");
-            painter.setPen(QColor("#92a5b0"));
-            painter.drawText(QRectF(area.left(), area.bottom(), area.width(), 16),
-                Qt::AlignRight | Qt::AlignVCenter, hint);
-            return;
-        }
-        painter.setPen(palette::muted);
-        painter.drawText(QRectF(area.left(), area.bottom(), area.width(), 16),
-            Qt::AlignHCenter | Qt::AlignTop, QStringLiteral("Принятые отсчёты 1–%1 · В").arg(series.raw.size()));
-        double left = area.left();
-        const auto legend = [&](const QString& label, const QColor& color) {
-            const int textWidth = painter.fontMetrics().horizontalAdvance(label);
-            painter.setPen(color);
-            painter.drawText(QRectF(left, area.bottom() + 16, textWidth + 1, 16), Qt::AlignVCenter, label);
-            left += textWidth + 13;
-        };
-        legend(QStringLiteral("Исходные"), rawColor);
-        legend(QStringLiteral("Среднее ×16"), averageColor);
-        legend(QStringLiteral("В7"), referenceColor);
+        drawAxis(painter, area, 1, series.raw.size(), false);
+        QVector<LegendKey> keys{{QStringLiteral("Отсчёты"), rawColor}};
+        if (!series.averages.isEmpty()) keys.append({QStringLiteral("Среднее ×16"), averageColor});
+        keys.append({QStringLiteral("В7"), referenceColor, Qt::DashLine});
         if (series.tolerance) {
-            legend(QStringLiteral("Допуск"), palette::muted);
-            legend(QStringLiteral("Вне допуска"), palette::red);
+            keys.append({QStringLiteral("Допуск"), operatorStyle_ ? QColor("#aa9277") : QColor("#ff9d42"), Qt::DashLine});
         }
+        if (outsideBand) keys.append({QStringLiteral("Отсчёт вне полосы"), palette::red, Qt::NoPen});
+        drawLegend(painter, area, keys);
     }
 
     bool operatorStyle_ = false;
     double overlayOpacity_ = .45;
     double verticalZoom_ = 1.0;
     std::function<void(int)> timeZoom_;
-    QRectF plotArea() const
+    QRectF plotArea(int bottomMargin = 16) const
     {
         return {52.0, 32.0, static_cast<double>(std::max(20, width() - 66)),
-                static_cast<double>(std::max(30, height() - 48))};
+                static_cast<double>(std::max(20, height() - 32 - bottomMargin))};
     }
 
     std::function<void(const QString&)> barSelected_;
     QString title_, unit_, firstName_, secondName_;
     QVector<double> first_, second_;
+    QVector<double> groupSeconds_;
     QVector<NamedSeries> named_;
     QVector<BarValue> bars_;
     QString activeBar_;

@@ -135,7 +135,16 @@ QPushButton#primary { background:#2e7de9; border-color:#58a5ff; font-weight:700;
 QPushButton#danger { background:#3a1d24; border-color:#7e3340; color:#ffd8dc; }
 QPushButton#skipStage { background:#352b16; border-color:#8d6a1e; color:#ffe3a1; font-weight:700; }
 QPushButton:disabled { color:#61788a; background:#0e1e2c; border-color:#1a3346; }
-QLineEdit,QComboBox { background:#0e1e2c; border:1px solid #264257; border-radius:6px; padding:8px; min-height:20px; }
+QLineEdit,QComboBox,QSpinBox { background:#0e1e2c; color:#eaf4fb; border:1px solid #264257; border-radius:6px; padding:8px; min-height:20px; }
+QComboBox { padding-right:30px; combobox-popup:0; }
+QComboBox QFrame { background:#102333; border:1px solid #264257; }
+QComboBox QAbstractItemView { background:#102333; color:#eaf4fb; border:1px solid #264257;
+    selection-background-color:#245379; selection-color:#ffffff; alternate-background-color:#0e1e2c; }
+QComboBox:disabled { color:#8ea6b7; background:#142432; }
+QMenu { background:#102333; color:#eaf4fb; border:1px solid #264257; padding:4px; }
+QMenu::item { padding:5px 10px; }
+QMenu::item:selected { background:#245379; }
+QMenu::item:disabled { color:#8ea6b7; }
 QTableWidget { background:#0e1e2c; alternate-background-color:#102333; border:1px solid #264257; gridline-color:#1a3346; selection-background-color:#123b58; selection-color:#eaf4fb; }
 QHeaderView::section { background:#102333; color:#8ea6b7; border:0; border-bottom:1px solid #264257; padding:8px; font-weight:700; }
 QStackedWidget { background:#172129; }
@@ -248,7 +257,6 @@ struct TestPage::Impl {
         bbPrSignal = new QPushButton(QStringLiteral("ББ ПР · выдать сигнал"), header);
         bbPrSignal->setObjectName(QStringLiteral("brpIssueBbPrRuntime"));
         bbPrSignal->setEnabled(false);
-#endif
         skipHotspot = new QPushButton(header);
         skipHotspot->setObjectName(QStringLiteral("tuSkipRevealHotspot"));
         skipHotspot->setFixedSize(24, 24);
@@ -260,12 +268,13 @@ struct TestPage::Impl {
         skipButton->setToolTip(QStringLiteral(
             "Ctrl+Shift+Q: установить итог ОК, не прерывая измерения"));
         skipButton->hide();
+#endif
         headerLayout->addWidget(runtimeBack);
         headerLayout->addWidget(runTitle);
         headerLayout->addWidget(runSubtitle, 1);
         if (bbPrSignal) headerLayout->addWidget(bbPrSignal);
-        headerLayout->addWidget(skipHotspot);
-        headerLayout->addWidget(skipButton);
+        if (skipHotspot) headerLayout->addWidget(skipHotspot);
+        if (skipButton) headerLayout->addWidget(skipButton);
         headerLayout->addWidget(stopButton);
         layout->addWidget(header);
 
@@ -403,6 +412,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         });
         if (bbPrSignal) QObject::connect(bbPrSignal, &QPushButton::clicked, q, &TestPage::bbPrSignalRequested);
         QObject::connect(stopButton, &QPushButton::clicked, q, &TestPage::stopRequested);
+#if BRP_ENABLE_MANUAL_TESTS
         QObject::connect(skipHotspot, &QPushButton::clicked, q, [this] {
             if (skipButton->isEnabled()) skipButton->setVisible(!skipButton->isVisible());
         });
@@ -411,6 +421,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         QObject::connect(skipShortcut, &QShortcut::activated, q, [this] {
             if (skipButton->isEnabled()) emit q->skipCurrentStepRequested();
         });
+#endif
     }
 
     void buildStagePages()
@@ -880,9 +891,11 @@ void TestPage::setProgress(const QString& detail, bool pointCanStart, bool canFo
         if (impl_->activeStage >= 0)
             impl_->refreshTuRow(impl_->tuRowForStep.at(impl_->activeStage));
     }
-    impl_->skipButton->setEnabled(canForceOk);
-    impl_->skipHotspot->setEnabled(canForceOk);
-    if (!canForceOk) impl_->skipButton->hide();
+    if (impl_->skipButton) {
+        impl_->skipButton->setEnabled(canForceOk);
+        impl_->skipHotspot->setEnabled(canForceOk);
+        if (!canForceOk) impl_->skipButton->hide();
+    }
 }
 
 void TestPage::setPowerLimitStatus(const QString& phase, const QString& detail)
@@ -912,9 +925,9 @@ void TestPage::setBbPrSignalAvailable(bool available)
 }
 
 void TestPage::setSeries(const QVector<double>& first, const QVector<double>& second,
-                         const QVector<bool>& interruptions)
+                         const QVector<bool>& interruptions, const QVector<double>& groupSeconds)
 {
-    impl_->plot->setSeries(first, second, interruptions);
+    impl_->plot->setSeries(first, second, interruptions, groupSeconds);
 }
 
 void TestPage::setVoltageSeries(const QVector<double>& raw, const QVector<double>& averages,
@@ -925,10 +938,10 @@ void TestPage::setVoltageSeries(const QVector<double>& raw, const QVector<double
 }
 
 void TestPage::keepVoltageTrend(const QVector<double>& minimum, const QVector<double>& maximum,
-                                   const QVector<bool>& interruptions)
+                                   const QVector<bool>& interruptions, const QVector<double>& groupSeconds)
 {
     impl_->hasCompletedVoltage = true;
-    setSeries(minimum, maximum, interruptions);
+    setSeries(minimum, maximum, interruptions, groupSeconds);
 }
 
 void TestPage::setTelemetryProfile(const QVector<TelemetryChannelDefinition>& channels)
@@ -1051,13 +1064,13 @@ void TestPage::appendRunEvent(const tu::RunEvent& event)
     impl_->journal->appendRunEvent(event);
 }
 
-void TestPage::finishRun(const tu::ScenarioRunResult& result)
+void TestPage::finishRun(const tu::ScenarioRunResult& result, const QString& saveError)
 {
     impl_->journal->finishRun();
     impl_->stopButton->setEnabled(false);
     impl_->runtimeBack->setEnabled(true);
     setProgress({}, false);
-    impl_->tuFlow->completeRun(result);
+    impl_->tuFlow->completeRun(result, saveError);
     showFlow();
 }
 
@@ -1067,6 +1080,6 @@ void TestPage::resizeEvent(QResizeEvent* event)
     const int sidebarWidth = std::clamp(event->size().width() * 155 / 1000, 156, 250);
     const int titleWidth = impl_->tuTitle->fontMetrics().horizontalAdvance(impl_->tuTitle->text()) + 26;
     impl_->sidebarStack->setFixedWidth(std::max(sidebarWidth, titleWidth));
-    impl_->plot->setMinimumHeight(event->size().height() < 660 ? 88 : 120);
+    impl_->plot->setMinimumHeight(event->size().height() < 660 ? 106 : 120);
     impl_->telemetryHistogram->setFixedHeight(std::clamp(event->size().height() * 24 / 100, 134, 220));
 }

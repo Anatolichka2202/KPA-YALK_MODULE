@@ -227,15 +227,19 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     };
 
     // Оператор указывает только серийный номер; в этой поставке нет production registry.
-    selectionPage_ = new QWidget(pages_);
-    auto* selection = new QVBoxLayout(selectionPage_);
+    auto* selectionViewport = new QScrollArea(pages_);
+    selectionPage_ = selectionViewport;
+    selectionViewport->setFrameShape(QFrame::NoFrame);
+    selectionViewport->setWidgetResizable(true);
+    auto* selectionContent = new QWidget;
+    auto* selection = new QVBoxLayout(selectionContent);
     selection->setContentsMargins(18, 14, 18, 18);
     selection->setSpacing(14);
-    selection->addLayout(topBar(QStringLiteral("проверка изделия"), selectionPage_));
+    selection->addLayout(topBar(QStringLiteral("проверка изделия"), selectionContent));
 
     selection->addStretch(2);
 
-    auto* serialCard = panel(selectionPage_);
+    auto* serialCard = panel(selectionContent);
     serialCard->setObjectName(QStringLiteral("tuSerialEntry"));
     serialCard->setMaximumWidth(640);
     auto* serialLayout = new QVBoxLayout(serialCard);
@@ -259,7 +263,8 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     rs485Label_->setBuddy(rs485_);
     serialLayout->addWidget(rs485Label_);
     serialLayout->addWidget(rs485_);
-    auto* modeLabel = muted(QStringLiteral("Сценарий проверки"), serialCard);
+#if BRP_ENABLE_MANUAL_TESTS
+    auto* modeLabel = muted(QStringLiteral("Инженерная процедура"), serialCard);
     runMode_ = new QComboBox(serialCard);
     runMode_->setObjectName(QStringLiteral("brpRunMode"));
     runMode_->addItem(QStringLiteral("Штатная проверка по ТУ"), false);
@@ -268,7 +273,6 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     serialLayout->addWidget(modeLabel);
     serialLayout->addWidget(runMode_);
     connect(runMode_, &QComboBox::currentIndexChanged, this, [this] { updateSelectionAvailability(); });
-#if BRP_ENABLE_MANUAL_TESTS
     auto* methodLabel = new QLabel(QStringLiteral("Оценка в ручной диагностике"), serialCard);
     methodLabel->setObjectName(QStringLiteral("brpVoltageMethodLabel"));
     voltageMethod_ = new QComboBox(serialCard);
@@ -337,6 +341,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     selection->addLayout(cardRow);
     selection->addStretch(3);
     connect(manualSerial_, &QLineEdit::returnPressed, check_, &QPushButton::click);
+    selectionViewport->setWidget(selectionContent);
     pages_->addWidget(selectionPage_);
 
     // Экран готовности: номер изделия, состояние стенда и запуск.
@@ -475,6 +480,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     completionOpenTxt_->setObjectName(QStringLiteral("brpCompletionOpenTxt"));
     operatorLayout->addWidget(completionOpenTxt_);
     reportError_ = muted({}, operatorCard);
+    reportError_->setObjectName(QStringLiteral("brpCompletionSaveError"));
     reportError_->setTextFormat(Qt::PlainText);
     reportError_->hide();
     operatorLayout->addWidget(reportError_);
@@ -879,7 +885,7 @@ void TuFlowWidget::showNotReady(const QString& detail)
     back_->show();
 }
 
-void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
+void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result, const QString& saveError)
 {
     result_ = result;
     completionCause_->setToolTip({});
@@ -921,7 +927,7 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
         }
     }
     for (const auto& event : result.events)
-        if (event.nodeId == "akip" && event.verdict == RunVerdict::Error)
+        if ((event.nodeId == "akip" || event.stage == "ADC_STOP") && event.verdict == RunVerdict::Error)
             equipmentError = QString::fromStdString(event.message);
     QStringList summary;
     const auto scenario = QString::fromStdString(result.scenarioId);
@@ -975,6 +981,8 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
             reason = QStringLiteral("Проверка остановлена до завершения.");
         else if (result.verdict == RunVerdict::Incomplete)
             reason = QStringLiteral("Не удалось получить достаточные данные для оценки.");
+        else if (!diagnostic.isEmpty())
+            reason = diagnostic.simplified();
         else if (issue && result.verdict == RunVerdict::Fail)
             reason = QStringLiteral("Проверка сигнала не пройдена.");
         else
@@ -993,10 +1001,11 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result)
     } catch (const std::exception& error) {
         reportError_->setToolTip(QString::fromUtf8(error.what()));
     }
-    const bool saved = !reportPath_.isEmpty() && QFile::exists(reportPath_);
+    const bool saved = saveError.isEmpty() && !reportPath_.isEmpty() && QFile::exists(reportPath_);
     completionOpenTxt_->setEnabled(saved);
     if (!saved && !successful) {
-        reportError_->setText(QStringLiteral("TXT-отчёт не сохранился."));
+        reportError_->setText(saveError.isEmpty() ? QStringLiteral("TXT-отчёт не сохранился.")
+            : QStringLiteral("Не удалось сохранить итоговый протокол. %1").arg(saveError));
         reportError_->show();
     }
     populateReportRows(result);
@@ -1112,7 +1121,7 @@ bool TuFlowWidget::voltageAverageEnabled() const
 
 bool TuFlowWidget::powerLimitsSelected() const
 {
-    return runMode_->currentData().toBool();
+    return runMode_ && runMode_->currentData().toBool();
 }
 
 int TuFlowWidget::testScope() const

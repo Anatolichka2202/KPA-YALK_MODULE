@@ -35,7 +35,7 @@ public:
     void beginStandCheck(const QString& serial, const QStringList& requiredEquipment);
     void setEquipmentStatus(const QString& code, bool ready, const QString& detail = {});
     void setCurrentPreparationOperation(const QString& operation);
-    void completeRun(const tu::ScenarioRunResult& result);
+    void completeRun(const tu::ScenarioRunResult& result, const QString& saveError = {});
     void resetToSelection();
     void setRs485Selection(bool visible, const QString& defaultPort = {});
     void setRs485Port(const QString& port);

@@ -147,6 +147,8 @@ void Context::start() {
         std::queue<std::vector<int16_t>> empty;
         sample_queue_.swap(empty);
         queued_samples_ = 0;
+        peak_queued_samples_ = 0;
+        max_group_callback_us_ = 0;
         queued_count_ = 0;
         processed_count_ = 0;
     }
@@ -264,6 +266,8 @@ void Context::pushToQueue(std::vector<int16_t>&& samples) {
     const auto count = samples.size();
     sample_queue_.push(std::move(samples));
     queued_samples_ += count;
+    if (queued_samples_ > peak_queued_samples_.load(std::memory_order_relaxed))
+        peak_queued_samples_.store(queued_samples_, std::memory_order_relaxed);
     ++queued_count_;
     queue_cv_.notify_one();
 }
@@ -432,7 +436,14 @@ void Context::onDecoderGroup(const std::vector<uint16_t>& group12,
         originCb = group_origin_callback_;
     }
     if (groupCb) groupCb(group12, groupNum, ciklNum);
-    if (originCb) originCb(group12, groupNum, ciklNum, origin);
+    if (originCb) {
+        const auto started = std::chrono::steady_clock::now();
+        originCb(group12, groupNum, ciklNum, origin);
+        const auto elapsed = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count());
+        if (elapsed > max_group_callback_us_.load(std::memory_order_relaxed))
+            max_group_callback_us_.store(elapsed, std::memory_order_relaxed);
+    }
     if (cb) {
         publishDecoderStats(); // Вызывается из process() под блокировкой декодера.
         if (!haveValues) { /* МТВ-only снапшот */ }

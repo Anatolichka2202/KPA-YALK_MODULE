@@ -15,6 +15,20 @@ struct SampleSourceDiagnostics {
     std::uint64_t fifoPolls = 0, fifoMaxBytes = 0, fifoCapacityBytes = 0, overruns = 0;
 };
 
+struct SampleBatchTiming {
+    std::uint64_t completedUs = 0, readGapUs = 0, waitUs = 0, copyUs = 0, submitUs = 0;
+    std::uint64_t callbackUs = 0, pollUs = 0, completedWords = 0;
+    std::uint64_t fifoBytes = 0, fifoMaxBytes = 0, fifoCapacityBytes = 0;
+    unsigned request = 0;
+    bool fifoPolled = false, fifoOverrun = false;
+};
+
+struct SampleSourceTimingTrace {
+    std::int64_t startUnixUs = 0;
+    std::uint64_t discardedBatches = 0;
+    std::vector<SampleBatchTiming> batches;
+};
+
 // Потоковый источник сырых 16-битных отсчётов принадлежит станции, а не
 // декодеру конкретного протокола. liborbita является потребителем такого
 // потока и не должна знать, E20-10 это, replay-файл или другой АЦП.
@@ -35,6 +49,8 @@ public:
     virtual const char* stopError() const noexcept { return nullptr; }
     // Снимок доступен после остановки рабочего потока.
     virtual std::optional<SampleSourceDiagnostics> stopDiagnostics() const noexcept { return std::nullopt; }
+    // Владелец забирает кольцевую трассу после завершения stop().
+    virtual SampleSourceTimingTrace takeTimingTrace() noexcept { return {}; }
     virtual bool isRunning() const noexcept = 0;
     // Консервативная граница отсчётов текущего сеанса; nullopt — неизвестна.
     virtual std::optional<std::uint64_t> freshSampleFence() const noexcept { return std::nullopt; }

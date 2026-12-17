@@ -98,6 +98,11 @@ std::optional<GroupChannelLayout> m8GroupChannel(const std::string& address);
 
 enum class Informativity { M8 = 8, M16 = 16 };
 
+struct CaptureDiagnostics {
+    std::size_t peakQueuedSamples = 0;
+    uint64_t maxGroupCallbackUs = 0;
+};
+
 // -----------------------------------------------------------------
 //  Скрытая реализация
 // -----------------------------------------------------------------
@@ -123,6 +128,7 @@ public:
     /// и обслуживается уровнем станции/интеграции, а не liborbita.
     void pushSamples(const std::vector<int16_t>& samples);
     void pushSamples(std::vector<int16_t>&& samples);
+    CaptureDiagnostics captureDiagnostics() const;
 
     // ----- Каналы (горячая замена на лету) -----
     /// Атомарно заменяет набор каналов. Можно вызывать во время сбора.

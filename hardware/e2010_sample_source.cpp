@@ -55,6 +55,10 @@ E2010SampleSource::E2010SampleSource(std::map<std::string, std::string> configur
     bufferWords_ = sizeValue(configuration_, "buffer_words", maximumBufferWords);
     fifoPollMs_ = integerValue(configuration_, "fifo_poll_ms", 0);
     if (fifoPollMs_ < 0) throw std::invalid_argument("E2010 fifo_poll_ms must be non-negative");
+    const auto traceCapacity = integerValue(configuration_, "timing_trace_batches", 0);
+    if (traceCapacity < 0 || traceCapacity > 131072)
+        throw std::invalid_argument("E2010 timing_trace_batches must be in 0..131072");
+    timingTraceCapacity_ = static_cast<std::size_t>(traceCapacity);
 
     if (slot_ < 0) throw std::invalid_argument("E2010 slot must be non-negative");
     if (channel_ < 0 || channel_ >= 4) {
@@ -71,6 +75,16 @@ E2010SampleSource::E2010SampleSource(std::map<std::string, std::string> configur
 E2010SampleSource::~E2010SampleSource()
 {
     close();
+}
+
+SampleSourceTimingTrace E2010SampleSource::takeTimingTrace() noexcept
+{
+    auto trace = std::exchange(timingTrace_, {});
+    if (trace.discardedBatches && !trace.batches.empty()) {
+        const auto oldest = trace.discardedBatches % trace.batches.size();
+        std::rotate(trace.batches.begin(), trace.batches.begin() + oldest, trace.batches.end());
+    }
+    return trace;
 }
 
 void E2010SampleSource::setSamplesCallback(SamplesCallback callback)
@@ -298,6 +312,9 @@ bool E2010SampleSource::start()
     if (!open() || !module_) return false;
 
     if (readerThread_.joinable()) readerThread_.join();
+    timingTrace_.batches.clear();
+    timingTrace_.discardedBatches = 0;
+    timingTrace_.batches.reserve(timingTraceCapacity_);
     stopError_ = nullptr;
     closeIoEvents();
     // Lusbapi 3.3, §§4.5.2–4.5.3: STOP_ADC перед новым сбором.
@@ -386,8 +403,12 @@ void E2010SampleSource::readerLoop()
 {
     std::size_t index = 0;
     using Clock = std::chrono::steady_clock;
-    auto nextStateCheck = Clock::now();
-    auto lastSubmission = Clock::now();
+    const auto origin = Clock::now();
+    auto nextStateCheck = origin;
+    auto lastSubmission = origin;
+    const bool recordTiming = timingTraceCapacity_ != 0;
+    if (recordTiming) timingTrace_.startUnixUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
     std::chrono::microseconds longestSubmissionGap{};
     bool overrunReported = false;
     SampleSourceDiagnostics stats;
@@ -397,6 +418,8 @@ void E2010SampleSource::readerLoop()
 
     try {
         while (!stopRequested_.load()) {
+            SampleBatchTiming timing;
+            const auto waitStarted = recordTiming ? Clock::now() : origin;
             HANDLE waitObjects[2] = {stopEvent_, overlap_[index].hEvent};
             const DWORD waitResult = WaitForMultipleObjects(
                 2, waitObjects, FALSE, readWaitMs_);
@@ -418,6 +441,11 @@ void E2010SampleSource::readerLoop()
                 break;
             }
             pending_[index] = false;
+            if (recordTiming) {
+                timing.request = static_cast<unsigned>(index);
+                timing.waitUs = usSince(waitStarted);
+                timing.completedUs = usSince(origin);
+            }
 
             const auto words = static_cast<std::size_t>(bytesTransferred / sizeof(int16_t));
             // Неполный/повреждённый батч нельзя выдавать за непрерывный поток.
@@ -432,13 +460,22 @@ void E2010SampleSource::readerLoop()
             // Существующий контракт: один ReadData -> один vector<int16_t>.
             // Копируем завершённый батч, прежде чем драйвер снова получит буфер.
             const auto* begin = buffers_[index].data();
+            const auto copyStarted = recordTiming ? Clock::now() : origin;
             std::vector<int16_t> samples(begin, begin + words);
+            if (recordTiming) timing.copyUs = usSince(copyStarted);
             if (stopRequested_.load()) break;
+            const auto submitStarted = recordTiming ? Clock::now() : origin;
             if (!submitRead(index)) {
                 notifyError("E2010: ReadData failed");
                 break;
             }
             const auto submitted = Clock::now();
+            if (recordTiming) {
+                timing.submitUs = usSince(submitStarted);
+                timing.readGapUs = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(submitted - lastSubmission).count());
+                timing.completedWords = completedWords_.load(std::memory_order_relaxed);
+            }
             longestSubmissionGap = (std::max)(longestSubmissionGap,
                 std::chrono::duration_cast<std::chrono::microseconds>(submitted - lastSubmission));
             lastSubmission = submitted;
@@ -450,7 +487,8 @@ void E2010SampleSource::readerLoop()
                 DATA_STATE_E2010 state{};
                 const auto pollStarted = Clock::now();
                 const auto polled = module_->GET_DATA_STATE(&state);
-                stats.maxFifoPollUs = (std::max)(stats.maxFifoPollUs, usSince(pollStarted));
+                const auto pollUs = usSince(pollStarted);
+                stats.maxFifoPollUs = (std::max)(stats.maxFifoPollUs, pollUs);
                 if (!polled) {
                     notifyError("E2010: GET_DATA_STATE failed");
                     break;
@@ -459,6 +497,14 @@ void E2010SampleSource::readerLoop()
                 stats.fifoMaxBytes = (std::max)(stats.fifoMaxBytes, static_cast<std::uint64_t>(state.MaxOfBufferFilling));
                 stats.fifoCapacityBytes = state.BufferSize;
                 const bool overrun = state.BufferOverrun & (1u << BUFFER_OVERRUN_E2010);
+                if (recordTiming) {
+                    timing.fifoPolled = true;
+                    timing.pollUs = pollUs;
+                    timing.fifoBytes = state.CurBufferFilling;
+                    timing.fifoMaxBytes = state.MaxOfBufferFilling;
+                    timing.fifoCapacityBytes = state.BufferSize;
+                    timing.fifoOverrun = overrun;
+                }
                 if (overrun && !overrunReported) {
                     ++stats.overruns;
                     std::ostringstream detail;
@@ -475,7 +521,13 @@ void E2010SampleSource::readerLoop()
             if (samplesCallback_) {
                 const auto callbackStarted = Clock::now();
                 samplesCallback_(std::move(samples));
-                stats.maxCallbackUs = (std::max)(stats.maxCallbackUs, usSince(callbackStarted));
+                timing.callbackUs = usSince(callbackStarted);
+                stats.maxCallbackUs = (std::max)(stats.maxCallbackUs, timing.callbackUs);
+            }
+            // В потоке чтения нет файловых операций и выделения памяти для трассы.
+            if (recordTiming) {
+                if (timingTrace_.batches.size() < timingTraceCapacity_) timingTrace_.batches.push_back(timing);
+                else timingTrace_.batches[timingTrace_.discardedBatches++ % timingTraceCapacity_] = timing;
             }
         }
     } catch (const std::exception& error) {

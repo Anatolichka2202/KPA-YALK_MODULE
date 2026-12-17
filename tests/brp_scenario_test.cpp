@@ -14,6 +14,7 @@
 #include <QSpinBox>
 #include <QWheelEvent>
 #include <QComboBox>
+#include <QAbstractItemView>
 #include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QFile>
@@ -392,7 +393,8 @@ void testTelemetryProfilePresentation()
     const auto gap = std::numeric_limits<double>::quiet_NaN();
     layout.setSeries({2.25, 2.30, 2.20, gap, gap, 2.22, 2.30, 2.27},
                      {2.32, 2.37, 2.28, gap, gap, 2.30, 2.38, 2.34},
-                     {false, false, false, true, true, false, false, false});
+                     {false, false, false, true, true, false, false, false},
+                     {0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7});
     layout.setVoltage({}, QStringLiteral("3,298 В"), QStringLiteral("0,012 В"), {}, QStringLiteral("0,0495 В"));
     tu::hardware::PowerState power;
     power.outputEnabled = true;
@@ -943,6 +945,7 @@ void testWindow()
     const auto previousReports = qgetenv("TU_REPORT_DIR");
     qputenv("TU_REPORT_DIR", diagnostics.path().toLocal8Bit());
     BrpTuWindow window(true);
+    window.resize(QSize(1366, 768) / window.devicePixelRatioF());
     window.show();
     auto* mode = window.findChild<QComboBox*>("brpInterfaceMode");
     auto* list = window.findChild<QComboBox*>("brpCheckList");
@@ -1142,6 +1145,13 @@ void testWindow()
     window.findChild<QAction*>("brpAddMonitorProfile")->trigger();
     auto* profiles = window.findChild<QComboBox*>("brpMonitorProfiles");
     require(profiles && profiles->count() == 2, "second monitor profile was not created");
+    require(window.findChild<QPushButton*>("brpSaveManualLog"), "manual journal export is missing");
+    if (qEnvironmentVariableIsSet("BRP_HMI_SCREENSHOT_DIR")) {
+        saveHmiScreenshot(window, QStringLiteral("manual_workstation"));
+        profiles->showPopup();
+        saveHmiScreenshot(*profiles->view()->window(), QStringLiteral("manual_profiles_popup"));
+        profiles->hidePopup();
+    }
     window.findChild<QLineEdit*>("brpM8Addresses")->setText(QStringLiteral("M16P1A10B60C21T01"));
     window.findChild<QCheckBox*>("brpMonitorGraphToggle")->setChecked(true);
     start->click();
@@ -1645,7 +1655,8 @@ void testOperatorBuild()
     auto* rs485Port = stand.findChild<QComboBox*>("brpRs485Port");
     require(rs485Port && rs485Port->isHidden(), "TU must not offer a runtime RS-485 port selection");
     require(!stand.findChild<QComboBox*>("brpTestScope") && !stand.findChild<QComboBox*>("brpVoltageMethod")
-        && !stand.findChild<QPushButton*>("brpEditTestScope"),
+        && !stand.findChild<QPushButton*>("brpEditTestScope") && !stand.findChild<QComboBox*>("brpRunMode")
+        && !stand.findChild<QPushButton*>("tuSkipRevealHotspot") && !stand.findChild<QPushButton*>("skipStage"),
             "engineering scope or evaluation method leaked into production");
     require(!stand.findChild<QWidget*>("tuReportPage") && !stand.findChild<QTableWidget*>("tuReportTable"),
             "separate reporting tool leaked into operator build");
@@ -1702,6 +1713,7 @@ void testOperatorBuild()
         && !protocol.contains(QStringLiteral("ЖУРНАЛ ПРОГОНА"))
         && json.contains(QStringLiteral("build_revision"))
         && json.contains(QStringLiteral("frame_checks_sha256"))
+        && json.contains(QStringLiteral("DECODER_DIAGNOSTICS"))
         && output.entryList({QStringLiteral("TU_*.html"), QStringLiteral("TU_*.csv")}, QDir::Files).isEmpty()
         && !output.exists(QStringLiteral("runs")) && !output.exists(QStringLiteral("diagnostics")),
         "operator output did not separate TXT and JSON or created additional exports");
@@ -1783,6 +1795,11 @@ void testOperatorBuild()
         && readText(tuReportPath(fixture)).contains(QStringLiteral("Ошибка потока Орбита")),
         "acquisition error lost its cause or TXT");
     saveHmiScreenshot(completion, QStringLiteral("07_adc_loss_simulation"));
+    completion.completeRun(fixture, QStringLiteral("Каталог отчётов недоступен."));
+    const auto* saveError = completion.findChild<QLabel*>("brpCompletionSaveError");
+    require(!preview->isEnabled() && saveError && saveError->isVisible()
+        && saveError->text().contains(QStringLiteral("Каталог отчётов недоступен")),
+        "an earlier TXT could be shown as final after a save error");
     if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
     else qputenv("TU_REPORT_DIR", previous);
 }
@@ -2123,8 +2140,6 @@ void testHistoryAfterCrash()
     else qputenv("TU_REPORT_DIR", previous);
 }
 
-#endif
-
 void testSupplyLimits()
 {
     const QTemporaryDir reports;
@@ -2172,6 +2187,7 @@ void testSupplyLimits()
         "power limits report lost hold or fresh frame evidence");
     saveHmiScreenshot(simulation, QStringLiteral("11_power_complete"));
 }
+#endif
 
 } // namespace
 
@@ -2180,11 +2196,15 @@ int main(int argc, char** argv)
     QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication application(argc, argv);
     try {
+#if BRP_ENABLE_MANUAL_TESTS
+        if (application.arguments().contains(QStringLiteral("--manual-hmi"))) {
+            testWindow();
+            return 0;
+        }
         if (application.arguments().contains(QStringLiteral("--power-limits"))) {
             testSupplyLimits();
             return 0;
         }
-#if BRP_ENABLE_MANUAL_TESTS
         if (application.arguments().contains(QStringLiteral("--checkpoint-child"))) {
             QLockFile lock(brpPowerLockPath());
             lock.setStaleLockTime(0);

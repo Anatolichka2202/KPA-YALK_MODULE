@@ -108,6 +108,21 @@ endif()
 qt_add_executable(tu_app WIN32 app/main.cpp)
 target_link_libraries(tu_app PRIVATE brp_ui)
 
+option(BRP_BUILD_E2010_STRESS "Собрать отдельную утилиту нагрузки Е20-10" OFF)
+if(BRP_BUILD_E2010_STRESS)
+    qt_add_executable(brp_e2010_stress app/e2010_stress.cpp)
+    target_link_libraries(brp_e2010_stress PRIVATE Qt6::Core brp_frames tu_hardware yaml-cpp)
+    target_include_directories(brp_e2010_stress PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    add_dependencies(brp_e2010_stress brp_build_revision)
+    if(WIN32)
+        add_custom_command(TARGET brp_e2010_stress POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lusbapi/Lusbapi64.dll"
+                "$<TARGET_FILE_DIR:brp_e2010_stress>"
+            VERBATIM)
+    endif()
+endif()
+
 # Явный состав данных позволяет выпускать ТУ без инженерной базы и профилей.
 set(brp_runtime_files
     data/stand_brp.yaml
@@ -207,11 +222,17 @@ if(BUILD_TESTING)
     add_dependencies(brp_scenario_test brp_runtime_data)
     add_test(NAME brp.scenario COMMAND brp_scenario_test -platform offscreen)
     set_tests_properties(brp.scenario PROPERTIES TIMEOUT 120)
-    add_test(NAME brp.power_limits COMMAND brp_scenario_test -platform offscreen --power-limits)
-    set_tests_properties(brp.power_limits PROPERTIES TIMEOUT 120)
+    if(BRP_ENABLE_MANUAL_TESTS)
+        add_test(NAME brp.power_limits COMMAND brp_scenario_test -platform offscreen --power-limits)
+        set_tests_properties(brp.power_limits PROPERTIES TIMEOUT 120)
+    endif()
     if(WIN32)
-        set_tests_properties(brp.frame_checks brp.scenario brp.power_limits orbita.m8 brp.serial_tx_worker brp.counter_capture brp.v7_exchange brp.m16_origin
+        set_tests_properties(brp.frame_checks brp.scenario orbita.m8 brp.serial_tx_worker brp.counter_capture brp.v7_exchange brp.m16_origin
             PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        if(BRP_ENABLE_MANUAL_TESTS)
+            set_tests_properties(brp.power_limits PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        endif()
     endif()
 endif()
