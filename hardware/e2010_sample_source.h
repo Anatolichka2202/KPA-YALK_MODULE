@@ -35,6 +35,8 @@ public:
     std::optional<SampleSourceDiagnostics> stopDiagnostics() const noexcept override { return diagnostics_; }
     SampleSourceTimingTrace takeTimingTrace() noexcept override;
     bool isRunning() const noexcept override { return running_.load(); }
+    void requestFifoCheck() noexcept override { ++fifoChecksRequested_; }
+    bool fifoCheckPending() const noexcept override { return fifoChecksDone_ != fifoChecksRequested_; }
     std::optional<std::uint64_t> freshSampleFence() const noexcept override;
 
     void setSamplesCallback(SamplesCallback callback) override;
@@ -89,6 +91,7 @@ private:
     std::atomic_bool stopRequested_{false};
     std::thread readerThread_;
     std::atomic<std::uint64_t> completedWords_{0};
+    std::atomic<std::uint64_t> fifoChecksRequested_{0}, fifoChecksDone_{0};
 
     SamplesCallback samplesCallback_;
     ErrorCallback errorCallback_;

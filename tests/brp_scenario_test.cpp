@@ -435,11 +435,19 @@ void testTelemetryProfilePresentation()
     const auto scale = layout.devicePixelRatioF();
     const auto suffix = QString::number(scale * 100, 'f', 0);
     layout.setStage(4, QStringLiteral("ПНА · контроль состояния"), channels[10].address, QStringLiteral("бит"));
+    layout.setDiscreteExpectation(0, 0.0);
+    readings[10] = {0, 0};
+    layout.setTelemetrySnapshot(QStringLiteral("M16 · приём данных"), readings);
+    layout.setLiveTrend({}, {{12.0, 3.298}, {12.7, 2.3}, {13.3, 0.01}, {14.1, 0.005}}, 15.0);
     QApplication::processEvents();
     require(instruments->isVisible() && instruments->mapTo(&layout, QPoint{}) == instrumentPosition
         && layout.findChild<QLabel*>("brpV7Latest")->text() == QStringLiteral("3,298 В")
-        && !layout.findChild<QWidget*>("tuStageHistory")->isVisible(),
+        && !layout.findChild<QWidget*>("tuStageHistory")->isVisible()
+        && layout.findChild<QWidget*>("brpLiveTrend")->isVisible()
+        && layout.findChild<QLabel*>("brpExpectedDiscrete")->text().contains(QStringLiteral("Ожидается 0"))
+        && layout.findChild<QLabel*>("brpActualDiscrete")->property("telemetryAvailable").toBool(),
         "instruments moved or last V7 reading was cleared on the discrete stage");
+    layout.setLiveMeterReading(0.005);
     saveHmiScreenshot(layout, QStringLiteral("hmi_discrete_1366_") + suffix);
 }
 
@@ -543,6 +551,12 @@ void testPreviousVoltageRemainsVisible()
     page.startVoltagePlot();
     require(!previous->isVisible() && meter->text() == QStringLiteral("0.024 В")
         && meter->toolTip().contains(QStringLiteral("Последнее")), "last V7 value vanished or looked current");
+    page.setLiveTrend({{5.0, 0.0}, {5.4, 1.0}, {5.8, 3.3}, {6.2, 3.3}, {6.6, 3.3},
+                      {7.0, 3.3}, {7.4, 3.3}, {7.8, 2.1}, {8.2, 0.15}, {8.6, 0.0}},
+                      {{5.2, 0.1}, {5.8, 3.28}, {6.7, 3.298}, {7.5, 3.28}, {8.1, 0.2}}, 10.0);
+    require(page.findChild<QWidget*>("brpLiveTrend")->isVisible() && !plot->isVisible(),
+            "live M16 and V7 trend missing before the next measurement");
+    saveHmiScreenshot(page, QStringLiteral("hmi_live_voltage_fall"));
 }
 
 void testStageSections()
@@ -1746,7 +1760,12 @@ void testOperatorBuild()
     completion.resize(1000, 650);
     saveHmiScreenshot(completion, QStringLiteral("04_success_operator_entry"));
     entry->setText(QStringLiteral("Тестовый оператор"));
+    auto* conditions = completion.findChild<QComboBox*>("brpReportConditions");
+    require(conditions && conditions->count() == 3, "report conditions missing");
+    conditions->setCurrentIndex(1);
     confirmOperator->click();
+    require(readText(tuReportPath(fixture)).contains(QStringLiteral("Условия испытаний: Климатические условия · −50 °C")),
+            "selected climate conditions were not saved in the TXT header");
     require(completion.findChild<QPushButton*>("brpCompletionBack")->isVisible()
         && !entry->isVisible() && !completion.findChild<QWidget*>("tuReportPage")
         && completion.findChild<QLabel*>("brpCompletionCause")->text().contains(QStringLiteral("Итоговый протокол сохранён")),
@@ -2222,6 +2241,68 @@ void testSupplyLimits()
 }
 #endif
 
+void testAdcPointRecovery()
+{
+    const QTemporaryDir reports;
+    require(reports.isValid(), "ADC recovery report directory unavailable");
+    qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
+    bool injected = false;
+    BrpTuWindow window([](const std::string&, double target) -> std::optional<BrpTuWindow::SimulatedVoltagePoint> {
+        // В имитации задаём согласованные код М16 и показания В7 для обеих точек ПОС1.
+        return BrpTuWindow::SimulatedVoltagePoint{target == 0 ? 0u : 1023u, target, target};
+    }, [&](int stage) {
+        return stage == 4 && !std::exchange(injected, true);
+    });
+    window.resize(QSize(1366, 768) / window.devicePixelRatioF());
+    window.show();
+    window.findChild<QLineEdit*>("tuManualSerial")->setText(QStringLiteral("BRP-ADC-REPEAT"));
+    action(window, "tuStandAction")->click();
+    action(window, "tuStartAction")->click();
+    auto* point = action(window, "brpPointAction");
+    auto ready = [&] { return point->isVisible() && point->isEnabled(); };
+    require(waitUntil(ready, 22000), "first point unavailable");
+    point->click();
+    require(waitUntil(ready, 16000), "second point unavailable");
+    const auto* title = window.findChild<QLabel*>("frozenProcedureContext");
+    require(title, "missing current point title");
+    const auto interruptedPoint = title->text();
+    point->click();
+    require(waitUntil([&] { return injected && !ready(); }, 12000), "interrupted point was not blocked");
+    saveHmiScreenshot(window, QStringLiteral("adc_recovery_wait"));
+    require(waitUntil(ready, 24000) && title->text() == interruptedPoint,
+            "fresh M16 did not return to the interrupted point");
+    saveHmiScreenshot(window, QStringLiteral("adc_recovery_same_point"));
+    point->click();
+    require(waitUntil([&] { return ready() && title->text() != interruptedPoint; }, 15000),
+            "successful point retry did not advance normally");
+    action(window, "tuStopAction")->click();
+    require(waitUntil([&] { return window.findChild<QPushButton*>("brpCompletionBack")->isVisible(); }, 20000),
+            "could not finish recovered run");
+    const auto files = QDir(reports.path()).entryInfoList({QStringLiteral("TU_*.json")}, QDir::Files);
+    require(files.size() == 1, "recovery created a second run");
+    const auto report = QJsonDocument::fromJson(readText(files.front().absoluteFilePath()).toUtf8()).object();
+    const auto steps = report.value(QStringLiteral("steps")).toArray();
+    require(steps.size() > 4, "missing steps in recovered report");
+    const auto before = steps.at(3).toObject().value(QStringLiteral("attempts")).toArray();
+    const auto repeated = steps.at(4).toObject().value(QStringLiteral("attempts")).toArray();
+    require(before.size() == 1 && before.first().toObject().value(QStringLiteral("verdict")) == QStringLiteral("OK")
+        && repeated.size() == 2 && repeated.first().toObject().value(QStringLiteral("verdict")) == QStringLiteral("ERROR")
+        && repeated.last().toObject().value(QStringLiteral("verdict")) == QStringLiteral("OK"),
+        "recovery must keep previous result and both outcomes of the interrupted point");
+    QStringList phases;
+    for (const auto& entry : report.value(QStringLiteral("events")).toArray()) {
+        const auto stage = entry.toObject().value(QStringLiteral("stage")).toString();
+        if (stage == QStringLiteral("ADC_POINT_OVERRUN") || stage == QStringLiteral("ADC_REOPEN")
+            || stage == QStringLiteral("ADC_POINT_RETRY")) phases.append(stage);
+    }
+    require(phases == QStringList{"ADC_POINT_OVERRUN", "ADC_REOPEN", "ADC_POINT_RETRY"},
+            "overrun recovery lifecycle was not preserved in the report");
+    const auto proofDirectory = qEnvironmentVariable("BRP_HMI_SCREENSHOT_DIR");
+    if (!proofDirectory.isEmpty())
+        QFile::copy(files.front().absoluteFilePath(), QDir(proofDirectory).filePath(BRP_ENABLE_MANUAL_TESTS
+            ? QStringLiteral("adc_recovery_debug.json") : QStringLiteral("adc_recovery_tu.json")));
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2229,6 +2310,10 @@ int main(int argc, char** argv)
     QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication application(argc, argv);
     try {
+        if (application.arguments().contains(QStringLiteral("--adc-recovery"))) {
+            testAdcPointRecovery();
+            return 0;
+        }
 #if BRP_ENABLE_MANUAL_TESTS
         if (application.arguments().contains(QStringLiteral("--manual-hmi"))) {
             testWindow();

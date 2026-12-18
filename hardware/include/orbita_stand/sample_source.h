@@ -52,6 +52,9 @@ public:
     // Владелец забирает кольцевую трассу после завершения stop().
     virtual SampleSourceTimingTrace takeTimingTrace() noexcept { return {}; }
     virtual bool isRunning() const noexcept = 0;
+    // Проверка буфера после отбора выборки выполняется в потоке считывателя.
+    virtual void requestFifoCheck() noexcept {}
+    virtual bool fifoCheckPending() const noexcept { return false; }
     // Консервативная граница отсчётов текущего сеанса; nullopt — неизвестна.
     virtual std::optional<std::uint64_t> freshSampleFence() const noexcept { return std::nullopt; }
 

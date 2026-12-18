@@ -313,6 +313,8 @@ QString makeProtocolText(const tu::ScenarioRunResult& result, const QString& ope
     QString output = title + QStringLiteral("\n\nДата: %1\nОператор: %2\n")
         .arg(QDateTime::fromMSecsSinceEpoch(dateMs).toString(QStringLiteral("dd.MM.yyyy")),
             operatorName.trimmed().isEmpty() ? QStringLiteral("не указан") : operatorName.trimmed());
+    if (!result.testConditions.empty())
+        output += QStringLiteral("Условия испытаний: %1\n").arg(text(result.testConditions));
     if (result.scenarioId.rfind("brp.m16.sim", 0) == 0)
         output += QStringLiteral("Имитация\n");
 
@@ -501,6 +503,8 @@ void saveRunJson(const tu::ScenarioRunResult& result, const QString& operatorNam
                             {QStringLiteral("provenance"), buildAndConfiguration},
                             {QStringLiteral("steps"), steps},
                             {QStringLiteral("events"), events}};
+    if (!result.testConditions.empty())
+        value.insert(QStringLiteral("test_conditions"), text(result.testConditions));
 #if BRP_ENABLE_MANUAL_TESTS
     const auto runId = text(result.runId);
     const auto diagnostics = saveRunDiagnostics(runId);

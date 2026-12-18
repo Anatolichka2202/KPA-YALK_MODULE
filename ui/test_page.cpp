@@ -66,6 +66,8 @@ public:
         update();
     }
 
+    void setExpected(int value) { expected_ = value; update(); }
+
 protected:
     void paintEvent(QPaintEvent*) override
     {
@@ -94,11 +96,14 @@ protected:
             QRectF selected(track.left() + state_ * half, track.top(), half, track.height());
             selected.adjust(2, 2, -2, -2);
             painter.setPen(Qt::NoPen);
-            painter.setBrush(state_ == 1 ? QColor("#79a598") : QColor("#526571"));
+            const auto stateColor = expected_ >= 0 && !interrupted_
+                ? QColor(state_ == expected_ ? "#347557" : "#944c52")
+                : QColor(state_ == 1 ? "#79a598" : "#526571");
+            painter.setBrush(stateColor);
             painter.drawRoundedRect(selected, selected.height() / 2, selected.height() / 2);
             for (int bit = 0; bit <= 1; ++bit) {
                 painter.setPen(bit != state_ ? QColor("#92a5b0")
-                    : bit == 1 ? QColor("#172129") : QColor("#eaf4fb"));
+                    : expected_ < 0 && bit == 1 ? QColor("#172129") : QColor("#eaf4fb"));
                 painter.drawText(QRectF(track.left() + bit * half, track.top(), half, track.height()),
                     Qt::AlignCenter, QString::number(bit));
             }
@@ -111,6 +116,7 @@ protected:
 private:
     QString name_, address_;
     int state_ = -1;
+    int expected_ = -1;
     bool active_ = false, interrupted_ = false;
 };
 
@@ -452,6 +458,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         telemetryHistogram = new HistoryPlot(telemetryPanel);
         telemetryHistogram->setObjectName(QStringLiteral("brpTelemetryHistogram"));
         telemetryHistogram->setOperatorStyle(true);
+        telemetryHistogram->setSectionHeading();
         telemetryHistogram->configure(QStringLiteral("Аналоговые каналы"), QStringLiteral("код"), {});
         telemetryHistogram->setFixedHeight(145);
         telemetryHistogram->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
@@ -460,8 +467,7 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         auto* discreteLayout = new QVBoxLayout(discretePanel);
         discreteLayout->setContentsMargins(8, 6, 8, 8);
         discreteLayout->setSpacing(4);
-        auto* discreteTitle = heading(QStringLiteral("Дискретные каналы"), 10, discretePanel);
-        discreteTitle->setStyleSheet(QStringLiteral("color:#b4c5ce;"));
+        auto* discreteTitle = heading(QStringLiteral("Дискретные каналы"), 12, discretePanel);
         discreteLayout->addWidget(discreteTitle);
         telemetryGrid = new QGridLayout;
         telemetryGrid->setContentsMargins(0, 0, 0, 0);
@@ -472,7 +478,37 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         telemetryLayout->addWidget(discretePanel);
         telemetryPanel->hide();
         stagePageLayout->insertWidget(0, telemetryPanel, 1);
+        discreteStatus = makePanel(stagePage);
+        auto* discreteStatusLayout = new QHBoxLayout(discreteStatus);
+        discreteStatusLayout->setContentsMargins(10, 4, 10, 4);
+        expectedDiscrete = heading({}, 10, discreteStatus);
+        expectedDiscrete->setObjectName(QStringLiteral("brpExpectedDiscrete"));
+        discreteV7 = muted(QStringLiteral("В7 · —"), discreteStatus);
+        discreteV7->setObjectName(QStringLiteral("brpDiscreteV7"));
+        actualDiscrete = new DiscreteIndicator({{}, QStringLiteral("Фактическое состояние M16"), true}, discreteStatus);
+        actualDiscrete->setObjectName(QStringLiteral("brpActualDiscrete"));
+        discreteStatusLayout->addWidget(expectedDiscrete, 1);
+        discreteStatusLayout->addWidget(discreteV7);
+        discreteStatusLayout->addWidget(actualDiscrete, 1);
+        stagePageLayout->addWidget(discreteStatus);
+        discreteStatus->hide();
         stagePageLayout->addWidget(plot, 1);
+        livePlot = new HistoryPlot(stagePage);
+        livePlot->setObjectName(QStringLiteral("brpLiveTrend"));
+        livePlot->setOperatorStyle(true);
+        stagePageLayout->addWidget(livePlot, 1);
+        livePlot->hide();
+        showMeasurement = new QPushButton(QStringLiteral("Последний замер"), stagePage);
+        showMeasurement->setObjectName(QStringLiteral("brpShowVoltageResult"));
+        showMeasurement->setCheckable(true);
+        stagePageLayout->addWidget(showMeasurement, 0, Qt::AlignRight);
+        showMeasurement->hide();
+        QObject::connect(showMeasurement, &QPushButton::toggled, q, [this](bool show) {
+            if (liveMode && liveAvailable) {
+                livePlot->setVisible(!show);
+                plot->setVisible(show);
+            }
+        });
 
         powerLimitPanel = makePanel(stagePage);
         auto* powerStatus = new QVBoxLayout(powerLimitPanel);
@@ -700,6 +736,13 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
     QStringList tuRequirementForStep;
     QVector<TuStepState> tuStepResults;
     HistoryPlot* plot = nullptr;
+    HistoryPlot* livePlot = nullptr;
+    QPushButton* showMeasurement = nullptr;
+    QWidget* discreteStatus = nullptr;
+    QLabel* expectedDiscrete = nullptr;
+    QLabel* discreteV7 = nullptr;
+    DiscreteIndicator* actualDiscrete = nullptr;
+    bool liveMode = false, liveAnalog = false, liveAvailable = false;
     QLabel *mainVoltageValue = nullptr, *mainCurrentValue = nullptr, *mainOutput = nullptr;
     QLabel *stimulusVoltageValue = nullptr, *stimulusCurrentValue = nullptr, *stimulusOutput = nullptr;
     QLabel* meterValue = nullptr;
@@ -803,6 +846,10 @@ void TestPage::beginRun(const tu::ScenarioRunResult& result)
     impl_->meterValue->setText(QStringLiteral("—"));
     setVoltage({}, {}, {});
     impl_->hasCompletedVoltage = false;
+    impl_->liveAvailable = impl_->liveMode = false;
+    impl_->livePlot->clear();
+    impl_->livePlot->hide();
+    impl_->showMeasurement->hide();
 }
 
 void TestPage::setStage(int index, const QString& title, const QString& graphTitle,
@@ -823,6 +870,9 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
     impl_->context->setText(title);
     const bool voltage = unit == QStringLiteral("В");
     const bool discrete = unit == QStringLiteral("бит");
+    auto previousPolicy = impl_->previousVoltage->sizePolicy();
+    previousPolicy.setRetainSizeWhenHidden(voltage);
+    impl_->previousVoltage->setSizePolicy(previousPolicy);
     impl_->powerLimitPanel->hide();
     impl_->activeTelemetryAddress = voltage || discrete ? graphTitle : QString{};
     impl_->telemetryHistogram->setActiveBar(impl_->activeTelemetryAddress);
@@ -830,9 +880,18 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
         if (indicator)
             indicator->setActive(indicator->property("telemetryAddress").toString() == impl_->activeTelemetryAddress);
     auto plotPolicy = impl_->plot->sizePolicy();
-    plotPolicy.setRetainSizeWhenHidden(!graphTitle.isEmpty());
+    plotPolicy.setRetainSizeWhenHidden(false);
     impl_->plot->setSizePolicy(plotPolicy);
     impl_->plot->setVisible(!discrete && !graphTitle.isEmpty());
+    impl_->liveMode = voltage || discrete;
+    impl_->liveAnalog = voltage;
+    impl_->liveAvailable = false;
+    impl_->livePlot->setVisible(discrete);
+    impl_->discreteStatus->setVisible(discrete);
+    impl_->showMeasurement->setChecked(false);
+    impl_->showMeasurement->hide();
+    if (impl_->liveMode)
+        impl_->livePlot->configure(title, QStringLiteral("В"), {});
     impl_->telemetryPanel->setVisible(!impl_->telemetryProfile.isEmpty());
     impl_->voltageRange = voltageRange;
     if (voltage) {
@@ -857,9 +916,50 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
     }
 }
 
+void TestPage::setLiveTrend(const QVector<QPointF>& m16, const QVector<QPointF>& v7, double elapsed)
+{
+    if (!impl_->liveMode) return;
+    impl_->livePlot->setTimedSeries({impl_->liveAnalog ? QStringLiteral("M16") : QString{}, m16,
+        elapsed, 15.0, v7, QStringLiteral("В7")});
+    impl_->liveAvailable = !m16.isEmpty() || !v7.isEmpty();
+    const bool showResult = impl_->liveAnalog && impl_->hasCompletedVoltage;
+    impl_->showMeasurement->setVisible(impl_->liveAvailable && showResult);
+    const bool live = !impl_->liveAnalog || (impl_->liveAvailable && !impl_->showMeasurement->isChecked());
+    impl_->livePlot->setVisible(live);
+    impl_->plot->setVisible(impl_->liveAnalog && !live);
+}
+
+void TestPage::setDiscreteExpectation(int expected, std::optional<double> voltage)
+{
+    impl_->expectedDiscrete->setText(voltage
+        ? QStringLiteral("Ожидается %1 · уставка %2 В").arg(expected).arg(*voltage, 0, 'f', 2)
+        : QStringLiteral("Ожидается %1").arg(expected));
+    impl_->discreteV7->setText(QStringLiteral("В7 · —"));
+    impl_->actualDiscrete->setExpected(expected);
+    TelemetryChannelReading actual;
+    if (impl_->displayedTelemetry) {
+        const auto& profile = impl_->telemetryProfile;
+        const auto channel = std::find_if(profile.cbegin(), profile.cend(), [&](const auto& item) {
+            return item.address == impl_->activeTelemetryAddress;
+        });
+        if (channel != profile.cend()) actual = impl_->displayedTelemetry->at(channel - profile.cbegin());
+    }
+    impl_->actualDiscrete->setReading(actual);
+}
+
+void TestPage::setLiveMeterReading(double value)
+{
+    if (impl_->liveMode && !impl_->liveAnalog) {
+        const auto volts = QStringLiteral("%1 В").arg(value, 0, 'f', 3);
+        impl_->meterValue->setText(volts);
+        impl_->discreteV7->setText(QStringLiteral("В7 · %1").arg(volts));
+    }
+}
+
 void TestPage::startVoltagePlot()
 {
     impl_->hasCompletedVoltage = false;
+    impl_->showMeasurement->setChecked(false);
     impl_->previousVoltage->hide();
     impl_->displayedVoltageTitle = impl_->voltagePlotTitle;
     impl_->plot->configure(impl_->voltagePlotTitle, QStringLiteral("В"),
@@ -991,6 +1091,8 @@ void TestPage::setTelemetrySnapshot(const QString& summary, const QVector<Teleme
         const bool available = reading.minimum.has_value() && reading.maximum.has_value();
         if (auto* indicator = impl_->telemetryLabels.at(i)) {
             indicator->setReading(reading);
+            if (!impl_->liveAnalog && impl_->liveMode && channel.address == impl_->activeTelemetryAddress)
+                impl_->actualDiscrete->setReading(reading);
         } else {
             HistoryPlot::BarValue bar{channel.name, available ? double(reading.current.value_or(*reading.maximum)) : 0.0,
                                       available, false, channel.address, {}};
@@ -1081,5 +1183,6 @@ void TestPage::resizeEvent(QResizeEvent* event)
     const int titleWidth = impl_->tuTitle->fontMetrics().horizontalAdvance(impl_->tuTitle->text()) + 26;
     impl_->sidebarStack->setFixedWidth(std::max(sidebarWidth, titleWidth));
     impl_->plot->setMinimumHeight(event->size().height() < 660 ? 106 : 120);
-    impl_->telemetryHistogram->setFixedHeight(std::clamp(event->size().height() * 24 / 100, 134, 220));
+    impl_->livePlot->setMinimumHeight(event->size().height() < 800 ? 108 : 120);
+    impl_->telemetryHistogram->setFixedHeight(std::clamp(event->size().height() * 21 / 100, 130, 220));
 }

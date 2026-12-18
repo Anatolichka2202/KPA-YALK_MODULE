@@ -178,8 +178,7 @@ bool E2010SampleSource::configureHardware()
 void E2010SampleSource::releaseHardware() noexcept
 {
     if (module_) {
-        module_->STOP_ADC();
-        module_->CloseLDevice();
+        if (!module_->CloseLDevice()) recordStopError("E2010: CloseLDevice failed");
         module_->ReleaseLInstance();
         module_ = nullptr;
     }
@@ -357,6 +356,7 @@ bool E2010SampleSource::start()
         }
     }
     completedWords_ = 0;
+    fifoChecksRequested_ = fifoChecksDone_ = 0;
     diagnostics_.reset();
     if (!module_->START_ADC()) {
         notifyError("E2010: START_ADC failed");
@@ -483,7 +483,8 @@ void E2010SampleSource::readerLoop()
             index = (index + 1) % requestCount_;
             // Не выполняем запрос состояния из второго потока и не задерживаем
             // повторную постановку ReadData. Опционально, для A/B на стенде.
-            if (fifoPollMs_ > 0 && Clock::now() >= nextStateCheck) {
+            const auto requestedChecks = fifoChecksRequested_.load();
+            if (requestedChecks != fifoChecksDone_ || (fifoPollMs_ > 0 && Clock::now() >= nextStateCheck)) {
                 DATA_STATE_E2010 state{};
                 const auto pollStarted = Clock::now();
                 const auto polled = module_->GET_DATA_STATE(&state);
@@ -516,6 +517,7 @@ void E2010SampleSource::readerLoop()
                     notifyError(detail.str());
                 }
                 overrunReported = overrun;
+                fifoChecksDone_ = requestedChecks;
                 nextStateCheck = Clock::now() + std::chrono::milliseconds(fifoPollMs_);
             }
             if (samplesCallback_) {
@@ -537,8 +539,20 @@ void E2010SampleSource::readerLoop()
     }
 
     stats.maxReadGapUs = longestSubmissionGap.count();
-    diagnostics_ = stats;
     stopAndDrainIo();
+    if (!stopError_) {
+        // После STOP_ADC признак относится к завершённому захвату,
+        // пока следующий START_ADC его не сбросил.
+        DATA_STATE_E2010 state{};
+        if (!module_->GET_DATA_STATE(&state)) recordStopError("E2010: final GET_DATA_STATE failed");
+        else {
+            ++stats.fifoPolls;
+            stats.fifoMaxBytes = (std::max)(stats.fifoMaxBytes, static_cast<std::uint64_t>(state.MaxOfBufferFilling));
+            stats.fifoCapacityBytes = state.BufferSize;
+            if (!overrunReported && (state.BufferOverrun & (1u << BUFFER_OVERRUN_E2010))) ++stats.overruns;
+        }
+    }
+    diagnostics_ = stats;
     running_ = false;
 }
 

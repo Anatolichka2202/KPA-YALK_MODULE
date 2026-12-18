@@ -728,7 +728,8 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
                                    const std::function<CodeRange(const std::function<void()>&)>& capture,
                                    const std::function<void(const DrivenAnalogResult&, const QString&)>& publish,
                                    unsigned holdMilliseconds = 0, bool singleDiagnostic = false,
-                                   const std::string& v7Resource = {}, bool verifyV7BeforeRetry = false)
+                                   const std::string& v7Resource = {}, bool verifyV7BeforeRetry = false,
+                                   const std::function<void(double)>& observedV7 = {})
 {
     DrivenAnalogResult result;
     result.timelineStartUtc = QDateTime::currentDateTimeUtc();
@@ -810,7 +811,9 @@ DrivenAnalogResult driveAnalogPoint(const QDir& root, const YAML::Node& profile,
         }
         const auto measureV7 = [&](const char* phase) {
             try {
-                return meterSession->readVoltage();
+                const auto value = meterSession->readVoltage();
+                if (observedV7) observedV7(value);
+                return value;
             } catch (const std::exception& error) {
                 result.v7Failed = true;
                 throw std::runtime_error(std::string("В7: ") + phase + ": " + error.what());
@@ -998,7 +1001,8 @@ DrivenAnalogResult driveDiscreteVoltagePoint(const QDir& root, const YAML::Node&
                                 YagrRelayRoute route, PnaStimulus spec, unsigned expected, const QString& signalName,
                                 const std::atomic_bool& cancelled,
                                 const std::function<CodeRange()>& capture,
-                                const std::function<void(const QString&)>& publish)
+                                const std::function<void(const QString&)>& publish,
+                                const std::function<void(double)>& observedV7)
 {
     DrivenAnalogResult result;
     try {
@@ -1017,7 +1021,11 @@ DrivenAnalogResult driveDiscreteVoltagePoint(const QDir& root, const YAML::Node&
         if (cancelled.load()) return result;
         meterSession.prepare();
         const auto target = spec.target(expected);
-        const auto readVoltage = [&] { return meterSession.readVoltage(); };
+        const auto readVoltage = [&] {
+            const auto value = meterSession.readVoltage();
+            observedV7(value);
+            return value;
+        };
         const auto requireOutputOn = [&] {
             // Для подтверждения воздействия достаточно статуса выхода и показаний В7.
             // Диагностические запросы напряжения и тока АКИП выполняет фоновый опрос.
@@ -1730,10 +1738,18 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
 } // namespace
 
 struct BrpTuWindow::Impl {
-    Impl(BrpTuWindow& window, bool simulation, SimulatedVoltageSource voltageSource = {}, bool simulateBaremetal = false)
+    struct OverviewGroup {
+        std::vector<uint16_t> words;
+        bool interrupted;
+        std::chrono::steady_clock::time_point at;
+    };
+
+    Impl(BrpTuWindow& window, bool simulation, SimulatedVoltageSource voltageSource = {}, bool simulateBaremetal = false,
+         SimulatedAdcOverrun adcOverrun = {})
         : window(window), simulation(simulation), root(QCoreApplication::applicationDirPath()),
           simulatedVoltageSource(std::move(voltageSource)), simulateBaremetal(simulateBaremetal)
     {
+        simulatedAdcOverrun = std::move(adcOverrun);
         window.setWindowTitle(QStringLiteral("БРП · проверка ТУ"));
         auto* rootLayout = new QVBoxLayout(&window);
         rootLayout->setContentsMargins(0, 0, 0, 0);
@@ -1748,7 +1764,8 @@ struct BrpTuWindow::Impl {
         QObject::connect(page, &TestPage::bbPrSignalRequested, &window,
             [this] { triggerBbPr(); });
         QObject::connect(page, &TestPage::skipCurrentStepRequested, &window, [this] {
-            if (!BRP_ENABLE_MANUAL_TESTS || currentStage < 3 || pendingDecision || forcedOkActive || powerLimitsRun) return;
+            if (!BRP_ENABLE_MANUAL_TESTS || currentStage < 3 || pendingDecision || forcedOkActive || powerLimitsRun
+                || adcRecovery != AdcRecovery::Idle || stageAwaitingFifo) return;
             forcedOkActive = true;
             const tu::RunEvent event{std::chrono::system_clock::now(),
                 run.steps[currentStage].nodeId, "OPERATOR_OVERRIDE",
@@ -2895,7 +2912,8 @@ struct BrpTuWindow::Impl {
 
     void triggerBbPr()
     {
-        if (pendingDecision || equipmentFaultPaused || bbPrBusy || manualIsdBusy || preparingIsd || probing || pointActive
+        if (adcRecovery != AdcRecovery::Idle || stageAwaitingFifo || pendingDecision
+            || equipmentFaultPaused || bbPrBusy || manualIsdBusy || preparingIsd || probing || pointActive
             || meterBusy || coverageActive || reading || stoppingStream
             || (currentStage >= 0 && currentStage < 3)) return;
         if (simulation) {
@@ -3175,6 +3193,10 @@ struct BrpTuWindow::Impl {
         }
 
         run = {};
+        liveEpoch = std::chrono::steady_clock::now();
+        liveV7.clear();
+        liveM16.assign(tuAddressChannels.size(), {});
+        lastAdcRecoveryStage = -1;
         powerLimitsRun = includePowerLimits;
         if (simulation && powerLimitsRun) {
             BrpPowerProfile profile{};
@@ -3465,7 +3487,7 @@ struct BrpTuWindow::Impl {
 
     bool pointCanStart() const
     {
-        return waitingForPoint && gatePassed && (simulation || (isdReady && runPowerProfile
+        return adcRecovery == AdcRecovery::Idle && !stageAwaitingFifo && waitingForPoint && gatePassed && (simulation || (isdReady && runPowerProfile
             && (runPowerProfile->external || poweredDevice.has_value())))
             && !pointActive && !meterBusy && !preparingIsd && !probing && !bbPrBusy && !equipmentFaultPaused;
     }
@@ -3583,13 +3605,14 @@ struct BrpTuWindow::Impl {
 
     void updateScenario()
     {
-        const bool canPulse = !powerLimitsRun && currentStage >= 3 && !pendingDecision && !equipmentFaultPaused && (simulation || isdReady)
+        const bool idle = adcRecovery == AdcRecovery::Idle && !stageAwaitingFifo;
+        const bool canPulse = idle && !powerLimitsRun && currentStage >= 3 && !pendingDecision && !equipmentFaultPaused && (simulation || isdReady)
             && !bbPrBusy && !pointActive && !meterBusy && !coverageActive && !reading
             && !preparingIsd && !probing;
         page->setBbPrSignalAvailable(canPulse);
         if (currentStage >= 0)
             page->setProgress(powerLimitsRun && currentStage >= 3 ? QString{} : stageProgress,
-                pointCanStart(), !powerLimitsRun && currentStage >= 3 && !pendingDecision && !forcedOkActive);
+                pointCanStart(), idle && !powerLimitsRun && currentStage >= 3 && !pendingDecision && !forcedOkActive);
     }
 
     bool persistRun(QString* failure = nullptr)
@@ -3720,6 +3743,16 @@ struct BrpTuWindow::Impl {
                 endSession(stop->message, stop->verdict, stop->stageAlreadyRecorded);
                 return;
             }
+            if (adcRecovery == AdcRecovery::RestoringPower) {
+                if (!result.error.isEmpty()) {
+                    endSession(QStringLiteral("После переполнения АКИП не подтвердил 27 В: %1").arg(result.error));
+                    return;
+                }
+                lastMainPowerSample = result.state;
+                page->setMainPowerSample(result.state);
+                resumeAdcPoint();
+                return;
+            }
             if (!result.error.isEmpty()) {
                 const auto reason = QStringLiteral("Питание АКИП: %1").arg(result.error);
                 if (restore) endSession(powerLimitOutcome + QStringLiteral(" Возврат на 27 В не подтверждён. ") + reason);
@@ -3729,6 +3762,7 @@ struct BrpTuWindow::Impl {
                 }
                 return;
             }
+            if (recoverAdcOverrun()) return;
             // Граница отсчётов берётся после аппаратного подтверждения напряжения.
             // Уже накопленные кадры не засчитываются ни на границе, ни после возврата.
             bool observing = false;
@@ -3854,6 +3888,13 @@ struct BrpTuWindow::Impl {
             expected < 0 ? QStringLiteral("ЯГР макс., В") : QStringLiteral("M16 макс."),
             automatic && automaticMeasurementShown,
             scale ? std::optional(std::pair{scale->minVolts, scale->maxVolts}) : std::nullopt);
+        if (expected >= 0) {
+            const auto& input = checks[check];
+            const auto stimulus = input.commandStimulus ? input.commandStimulus : input.pnaStimulus;
+            page->setDiscreteExpectation(expected, stimulus
+                ? std::optional(stimulus->target(static_cast<unsigned>(expected))) : std::nullopt);
+        }
+        renderLiveTrend();
         waitingForPoint = true;
         if (!simulation && expected >= 0 && (checks[check].pnaStimulus || checks[check].commandStimulus)) {
             if (!pointCanStart()) {
@@ -3904,6 +3945,19 @@ struct BrpTuWindow::Impl {
     void completeStage(RunVerdict result, const QString& detail,
                        std::vector<tu::MeasurementResult> measurements = {}, bool skipped = false,
                        bool continueAfterFail = false)
+    {
+        if (recoverAdcOverrun()) return;
+        if (!simulation && source && (result == RunVerdict::Ok || result == RunVerdict::Fail)) {
+            stageAwaitingFifo = PendingStage{result, detail, std::move(measurements), skipped, continueAfterFail};
+            source->requestFifoCheck();
+            setProgress(QStringLiteral("Проверяется целостность захвата Е20-10."));
+            return;
+        }
+        commitStage(result, detail, std::move(measurements), skipped, continueAfterFail);
+    }
+
+    void commitStage(RunVerdict result, const QString& detail, std::vector<tu::MeasurementResult> measurements,
+                     bool skipped, bool continueAfterFail)
     {
         if (currentStage < 2 && result != RunVerdict::Ok) {
             endSession(detail, result);
@@ -4080,6 +4134,8 @@ struct BrpTuWindow::Impl {
                 QMetaObject::invokeMethod(&window, [this, id, phase] {
                     if (analogWatcher && id == pointId && !analogStop) setProgress(phase);
                 }, Qt::QueuedConnection);
+            }, [this, id](double value) {
+                queueLiveMeter(id, value);
             });
         }));
     }
@@ -4319,16 +4375,14 @@ struct BrpTuWindow::Impl {
             watcher->deleteLater();
             auto stopRequest = std::exchange(analogStop, std::nullopt);
             const auto& route = checks[check].relayRoutes.at(channel);
-            {
+            const bool captureLost = [this] {
                 std::lock_guard<std::mutex> lock(dataMutex);
-                if (!acquisitionFault.isEmpty())
-                    stopRequest = DeferredStop{QStringLiteral("Потеря отсчётов Орбиты: %1").arg(acquisitionFault),
-                        RunVerdict::Error, false};
-            }
+                return !acquisitionFault.isEmpty();
+            }();
             QString diagnosticPath;
 #if BRP_ENABLE_MANUAL_TESTS
             // Сохраняем исходную выборку до выхода из обработчика ошибки или повтора В7.
-            if ((!result.codes.raw.empty() || result.codes.acquisition) && (stopRequest || result.cleanupPending
+            if ((!result.codes.raw.empty() || result.codes.acquisition) && (stopRequest || captureLost || result.cleanupPending
                 || result.codes.incomplete || !result.error.isEmpty() || !result.before || !result.after)) {
                 diagnosticPath = saveAnalogDiagnostic(result.codes, checks[check], channel,
                     result.before, result.after, result.stimulus, target, result.cleanupConfirmed,
@@ -4336,6 +4390,7 @@ struct BrpTuWindow::Impl {
             }
 #endif
             appendAnalogTimeline(result, route, diagnosticPath);
+            if (captureLost && !stopRequest && !result.cleanupPending && recoverAdcOverrun()) return;
             const bool captureHealthy = bridge && bridge->isRunning() && bridge->lastError().empty();
             if (tu::hardware::canRetryV7Point(result.v7Failed, result.cleanupPending,
                     v7Retry, stopRequest.has_value() || cancelAnalog.load(), captureHealthy)
@@ -4438,7 +4493,7 @@ struct BrpTuWindow::Impl {
                     showAutomaticMeasurement(sample);
                     if (!analogStop) setProgress(phase);
                 }, Qt::QueuedConnection);
-            }, 0, false, v7Resource, v7Retry);
+            }, 0, false, v7Resource, v7Retry, [this, id](double value) { queueLiveMeter(id, value); });
         }));
     }
 
@@ -5294,7 +5349,8 @@ struct BrpTuWindow::Impl {
             passiveCounter = (!simulation && BRP_COUNTER_BAREMETAL && !yasmMode && !m8Mode)
                 || (simulateBaremetal && (streamMode == 0 || streamMode == 3));
             const bool monitorCounter = passiveCounter && streamMode == 3;
-            const bool sendCounter = !simulation && streamMode == 0 && !passiveCounter;
+            const bool sendCounter = !simulation && streamMode == 0 && !passiveCounter
+                && (!interfaceForScenario || currentStage == 0);
 #if BRP_ENABLE_MANUAL_TESTS
             auto sessionProfile = miltech::yafk::Profile::Unverified;
 #endif
@@ -5394,6 +5450,10 @@ struct BrpTuWindow::Impl {
             coverageActive = false;
             acquisitionFault.clear();
             gatePassed = false;
+            if (adcRecovery == AdcRecovery::Syncing) {
+                adcRecoveryFrames.emplace();
+                adcRecoveryFrameAt = {};
+            }
 #if BRP_ENABLE_MANUAL_TESTS
             if (monitor) {
                 decoder = std::make_unique<orbita::Orbita>(
@@ -5579,6 +5639,15 @@ struct BrpTuWindow::Impl {
 #else
         const auto& words = receivedWords;
 #endif
+        if (adcRecoveryFrames && (simulation || origin) && words.size() == groupWords
+            && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - adcRecoveryFrameAt >= std::chrono::seconds(1)
+                || (adcRecoveryFrames->complete() && !adcRecoveryFrames->healthy()))
+                adcRecoveryFrames.emplace();
+            adcRecoveryFrameAt = now;
+            if (!adcRecoveryFrames->complete()) adcRecoveryFrames->observe(group, cycle, words.size());
+        }
         if (powerFrames && (simulation || (origin && *origin >= powerFrames->fence))
             && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4 && words.size() == groupWords) {
             auto& frames = *powerFrames;
@@ -5636,7 +5705,7 @@ struct BrpTuWindow::Impl {
                 overviewGroups.pop_front();
                 overviewGroups.front().interrupted = true;
             }
-            overviewGroups.push_back({words, gap});
+            overviewGroups.push_back({words, gap, receivedAt});
         }
         if (!monitorAnalog.isEmpty() && group >= 1 && group <= 32 && cycle >= 1 && cycle <= 4
             && words.size() == groupWords) {
@@ -5820,8 +5889,11 @@ struct BrpTuWindow::Impl {
         detailTrend->setVisible(visible);
     }
 
-    void accumulateOverview(const std::vector<uint16_t>& words, bool gap)
+    void accumulateOverview(const OverviewGroup& group)
     {
+        const auto& words = group.words;
+        const auto gap = group.interrupted;
+        const auto at = liveSeconds(group.at);
         for (std::size_t i = 0; i < tuAddressChannels.size(); ++i) {
             const auto [checkIndex, channel] = tuAddressChannels[i];
             const auto& check = checks[checkIndex];
@@ -5846,6 +5918,18 @@ struct BrpTuWindow::Impl {
                 reading.maximum = std::max(reading.maximum.value_or(code), code);
                 if (analog) window.add(code);
             }
+            if (check.scale && i < liveM16.size()) {
+                const auto missing = std::numeric_limits<double>::quiet_NaN();
+                auto& points = liveM16[i];
+                if (reading.interrupted) points.emplace_back(at, missing);
+                // Пики внутри группы наносятся в одной временной позиции.
+                if (reading.minimum != reading.maximum) {
+                    points.emplace_back(at, check.scale->volts(*reading.minimum));
+                    points.emplace_back(at, check.scale->volts(*reading.maximum));
+                }
+                points.emplace_back(at, reading.current ? check.scale->volts(*reading.current) : missing);
+                while (!points.empty() && points.front().x() < at - 15.0) points.pop_front();
+            }
             if (analog) {
                 window.finishGroup();
                 if (const auto& statistics = window.statistics; reading.current && statistics) {
@@ -5855,6 +5939,43 @@ struct BrpTuWindow::Impl {
                 }
             }
         }
+    }
+
+    double liveSeconds(std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now()) const
+    {
+        return std::chrono::duration<double>(at - liveEpoch).count();
+    }
+
+    void appendLiveMeter(double value, std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now())
+    {
+        if (currentStage < 3 || !std::isfinite(value)) return;
+        const auto second = liveSeconds(at);
+        liveV7.emplace_back(second, value);
+        while (!liveV7.empty() && liveV7.front().x() < second - 15.0) liveV7.pop_front();
+    }
+
+    void queueLiveMeter(unsigned id, double value)
+    {
+        const auto at = std::chrono::steady_clock::now();
+        QMetaObject::invokeMethod(&window, [this, id, value, at] {
+            if (id == pointId) {
+                appendLiveMeter(value, at);
+                if (currentStage >= 3) page->setLiveMeterReading(value);
+            }
+        }, Qt::QueuedConnection);
+    }
+
+    void renderLiveTrend()
+    {
+        if (currentStage < 3 || powerLimitsRun) return;
+        const auto point = voltagePoints.at(currentStage - 3);
+        const auto channel = std::find(tuAddressChannels.begin(), tuAddressChannels.end(), point);
+        QVector<QPointF> m16;
+        if (channel != tuAddressChannels.end()) {
+            const auto index = static_cast<std::size_t>(channel - tuAddressChannels.begin());
+            if (index < liveM16.size()) m16 = QVector<QPointF>(liveM16[index].begin(), liveM16[index].end());
+        }
+        page->setLiveTrend(m16, QVector<QPointF>(liveV7.begin(), liveV7.end()), liveSeconds());
     }
 
     void updateCommonOverview()
@@ -5905,7 +6026,7 @@ struct BrpTuWindow::Impl {
                     presence.append(int(point.samples[0].count > 0) + int(point.samples[1].count > 0));
             }
         }
-        for (const auto& group : groups) accumulateOverview(group.words, group.interrupted);
+        for (const auto& group : groups) accumulateOverview(group);
         QVector<TelemetryChannelReading> readings(commonLatest.size());
         for (qsizetype i = 0; i < readings.size(); ++i) {
             if (fresh) readings[i] = commonLatest[i];
@@ -5923,21 +6044,82 @@ struct BrpTuWindow::Impl {
                 : brp::ui::coverageMessage(fresh, windowSnapshot.healthy(), allPresent));
         }
         page->setTelemetrySnapshot(summary, readings);
+        renderLiveTrend();
         // Keep the interface plot unchanged during measurements.
         if (currentStage > 0 && currentStage <= 2) page->setSeries(saw);
     }
 
-    void update()
+    bool recoverAdcOverrun()
     {
         QString loss;
         {
             std::lock_guard<std::mutex> lock(dataMutex);
+            if (simulatedAdcOverrun && reading && groupCount && acquisitionFault.isEmpty()
+                && simulatedAdcOverrun(currentStage))
+                acquisitionFault = QStringLiteral("E2010: ADC buffer overrun; имитация.");
             loss = acquisitionFault;
+            if (!loss.isEmpty()) {
+                groupGap = true;
+                captureGapReason = loss;
+            }
         }
-        if (!loss.isEmpty()) {
-            endSession(QStringLiteral("Потеря отсчётов Орбиты: %1").arg(loss), RunVerdict::Error);
-            return;
+        if (loss.isEmpty()) return false;
+        const auto detail = QStringLiteral("Потеря отсчётов Орбиты: %1").arg(loss);
+        if (currentStage < 0 || streamMode != 0 || lastAdcRecoveryStage == currentStage
+            || adcRecovery != AdcRecovery::Idle) {
+            endSession(detail, RunVerdict::Error);
+            return true;
         }
+        // Действующая операция должна закончить снятие воздействия. Её
+        // обработчик сохраняет аппаратную ошибку, если OFF не подтверждён.
+        if (analogWatcher || bbPrBusy || powerWatcher || preparingIsd || meterBusy) {
+            if (analogWatcher) cancelAnalog.store(true);
+            if (bbPrBusy) cancelBbPr.store(true);
+            setProgress(QStringLiteral("Переполнение Е20-10. Ожидание завершения операции стенда."));
+            return true;
+        }
+        lastAdcRecoveryStage = currentStage;
+        stageAwaitingFifo.reset();
+        pointActive = waitingForPoint = pendingDecision = equipmentFaultPaused = forcedOkActive = false;
+        page->setRetryAvailable(false);
+        {
+            std::lock_guard<std::mutex> lock(dataMutex);
+            reading = coverageActive = false;
+        }
+        if (!recordStage(RunVerdict::Error, detail)
+            || !recordStageEvent("ADC_POINT_OVERRUN", detail)) {
+            if (currentStage >= 0) endSession(QStringLiteral("Не удалось сохранить прерванную попытку."), RunVerdict::Error, true);
+            return true;
+        }
+        adcRecovery = AdcRecovery::Closing;
+        setProgress(QStringLiteral("Переполнение Е20-10. Закрываем захват и очищаем очередь."));
+        if (powerLimitsRun && currentStage >= 3)
+            page->setPowerLimitStatus(QStringLiteral("Переполнение Е20-10"), QStringLiteral("Закрываем захват."));
+        shutdown(true);
+        return true;
+    }
+
+    void resumeAdcPoint()
+    {
+        adcRecovery = AdcRecovery::Idle;
+        // Только пункт RS-485 заново подтверждает счётчик. Для остальных
+        // остаётся ранее записанный результат интерфейсной проверки.
+        gatePassed = currentStage != 0;
+        gateClock.restart();
+        if (!recordStageEvent("ADC_POINT_RETRY", QStringLiteral("Получены свежие M16. Повторяется только текущий пункт."))) return;
+        if (currentStage == 0) setProgress(QStringLiteral("Повтор проверки RS-485 по свежим кадрам."));
+        else if (currentStage == 1) startIsdPreparation();
+        else if (currentStage == 2) beginCoverage();
+        else if (powerLimitsRun) {
+            powerLimitOutcome.clear();
+            powerLimitPassed = false;
+            setPowerLimitVoltage(false);
+        } else enterMeasurementStage();
+    }
+
+    void update()
+    {
+        if (recoverAdcOverrun()) return;
         if (counterTxWorker) {
             const auto txError = counterTxWorker->lastError();
             if (!txError.isEmpty()) {
@@ -5967,6 +6149,34 @@ struct BrpTuWindow::Impl {
         if (!sourceError.empty() || !bridge->isRunning()) {
             if (interfaceForScenario) page->clearTelemetrySnapshot();
             endSession(QStringLiteral("Ошибка потока Орбита: %1").arg(QString::fromStdString(sourceError)));
+            return;
+        }
+
+        if (adcRecovery != AdcRecovery::Idle) {
+            if (adcRecovery == AdcRecovery::Syncing) {
+                bool fresh;
+                {
+                    std::lock_guard<std::mutex> lock(dataMutex);
+                    fresh = adcRecoveryFrames && adcRecoveryFrames->healthy()
+                        && std::chrono::steady_clock::now() - adcRecoveryFrameAt < std::chrono::seconds(1);
+                    if (fresh) adcRecoveryFrames.reset();
+                }
+                if (fresh) {
+                    if (powerLimitsRun && currentStage >= 3) {
+                        adcRecovery = AdcRecovery::RestoringPower;
+                        setPowerLimitVoltage(true);
+                    } else resumeAdcPoint();
+                } else if (gateClock.elapsed() >= powerLimitRecoveryTimeoutMs) {
+                    endSession(QStringLiteral("После переоткрытия Е20-10 не подтверждены свежие M16."), RunVerdict::Error, true);
+                }
+            }
+            return;
+        }
+        if (stageAwaitingFifo) {
+            if (source->fifoCheckPending() || recoverAdcOverrun()) return;
+            auto stage = std::exchange(stageAwaitingFifo, std::nullopt);
+            commitStage(stage->verdict, stage->message, std::move(stage->measurements), stage->skipped,
+                        stage->continueAfterFail);
             return;
         }
 
@@ -6888,6 +7098,7 @@ struct BrpTuWindow::Impl {
             finishPoint(pointName() + QStringLiteral(" Ошибка вольтметра. %1").arg(result.error), RunVerdict::Error);
             return;
         }
+        if (!driven) appendLiveMeter(result.volts);
         if (!after) {
             referenceBefore = result.volts;
             if (currentStage >= 2) page->setVoltage(QStringLiteral("%1 В").arg(result.volts, 0, 'f', 3), {}, {});
@@ -7039,12 +7250,13 @@ struct BrpTuWindow::Impl {
         finishPoint(pointName() + detail, verdict, std::move(measurements), driven != nullptr);
     }
 
-    void shutdown()
+    void shutdown(bool preserveStand = false)
     {
         powerLimitPhase = PowerLimitPhase::Idle;
         {
             std::lock_guard<std::mutex> lock(dataMutex);
             powerFrames.reset();
+            adcRecoveryFrames.reset();
         }
         if (interfaceForScenario) page->clearTelemetrySnapshot();
         if (monitorCounterLabel) monitorCounterLabel->hide();
@@ -7054,7 +7266,7 @@ struct BrpTuWindow::Impl {
         refresh.stop();
         pendingCounterPort.clear();
         stopCounterTransmission();
-        powerMonitor.stop();
+        if (!preserveStand) powerMonitor.stop();
         // Ожидание завершения тракта 10 Мвыб/с идёт в рабочем потоке.
         // Источник, декодер и адаптер остаются живы до конца остановки.
         // Адаптер сначала останавливает источник, затем декодер.
@@ -7073,8 +7285,8 @@ struct BrpTuWindow::Impl {
                 std::lock_guard<std::mutex> lock(dataMutex);
                 oldSource = std::move(source);
             }
-            auto device = std::exchange(poweredDevice, std::nullopt);
-            const bool simulatedPower = std::exchange(simulatedPowerActive, false);
+            auto device = preserveStand ? std::nullopt : std::exchange(poweredDevice, std::nullopt);
+            const bool simulatedPower = !preserveStand && std::exchange(simulatedPowerActive, false);
             const bool recordOff = device.has_value() || simulatedPower;
             auto lastPowerRead = powerTelemetryWatcher ? powerTelemetryWatcher->future()
                                                        : QFuture<PowerTelemetry>{};
@@ -7084,7 +7296,7 @@ struct BrpTuWindow::Impl {
                 ? QString::fromStdString(run.runId) : QStringLiteral("BRP-MANUAL"))
                 + QLatin1Char('-') + QUuid::createUuid().toString(QUuid::Id128).left(12);
             QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
-                [this, watcher, recordOff, simulatedPower, device] {
+                [this, watcher, recordOff, simulatedPower, device, preserveStand] {
                     const auto result = watcher->result();
                     const auto& powerError = result.powerError;
                     adcStopError = result.adcError;
@@ -7094,12 +7306,12 @@ struct BrpTuWindow::Impl {
                             .arg(stats->maxReadGapUs).arg(stats->maxCallbackUs).arg(stats->maxFifoPollUs)
                             .arg(stats->fifoPolls).arg(stats->fifoMaxBytes).arg(stats->fifoCapacityBytes).arg(stats->overruns);
                         appendLog(detail);
-                        if (!run.runId.empty() && finalizeAfterStop) {
+                        if (!run.runId.empty() && (finalizeAfterStop || preserveStand)) {
                             run.events.push_back({std::chrono::system_clock::now(), "rs485", "ADC_DIAGNOSTICS",
                                 detail.toStdString(), RunVerdict::NotRun});
                             // Остановка может начаться до того, как UI увидит
                             // флаг переполнения. Учитываем и итог драйвера.
-                            if (stats->overruns && std::none_of(run.events.begin(), run.events.end(),
+                            if (!preserveStand && stats->overruns && std::none_of(run.events.begin(), run.events.end(),
                                     [](const auto& event) { return event.stage == "ADC_OVERRUN"; }))
                                 run.events.push_back({std::chrono::system_clock::now(), "adc", "ADC_OVERRUN",
                                     detail.toStdString(), RunVerdict::Error});
@@ -7109,7 +7321,7 @@ struct BrpTuWindow::Impl {
                         const auto detail = QStringLiteral("Орбита: максимум очереди %1 отсчётов. Максимум обработки группы M16 %2 мкс.")
                             .arg(stats->peakQueuedSamples).arg(stats->maxGroupCallbackUs);
                         appendLog(detail);
-                        if (!run.runId.empty() && finalizeAfterStop)
+                        if (!run.runId.empty() && (finalizeAfterStop || preserveStand))
                             run.events.push_back({std::chrono::system_clock::now(), "rs485", "DECODER_DIAGNOSTICS",
                                 detail.toStdString(), RunVerdict::NotRun});
                     }
@@ -7118,7 +7330,7 @@ struct BrpTuWindow::Impl {
                         const auto detail = saved ? QStringLiteral("Трасса чтения Е20-10: %1").arg(result.timingTracePath)
                             : QStringLiteral("Не удалось сохранить трассу чтения Е20-10: %1").arg(result.timingTraceError);
                         appendLog(detail);
-                        if (!run.runId.empty() && finalizeAfterStop)
+                        if (!run.runId.empty() && (finalizeAfterStop || preserveStand))
                             run.events.push_back({std::chrono::system_clock::now(), "adc", "ADC_BATCH_TRACE",
                                 detail.toStdString(), RunVerdict::NotRun});
                     }
@@ -7136,6 +7348,27 @@ struct BrpTuWindow::Impl {
                     if (stopWatcher == watcher) stopWatcher = nullptr;
                     stoppingStream = false;
                     watcher->deleteLater();
+                    if (preserveStand) {
+                        const auto requested = std::exchange(adcRecoveryStop, std::nullopt);
+                        if (!adcStopError.isEmpty()) {
+                            adcRecovery = AdcRecovery::Idle;
+                            const auto detail = QStringLiteral("Не подтверждено закрытие Е20-10: %1").arg(adcStopError);
+                            recordStageEvent("ADC_REOPEN_FAILED", detail);
+                            if (currentStage >= 0) endSession(detail, RunVerdict::Error, true);
+                        } else if (requested || closeWhenStopped) {
+                            adcRecovery = AdcRecovery::Idle;
+                            endSession(requested ? requested->message : QStringLiteral("Окно закрыто при восстановлении захвата."),
+                                       requested ? requested->verdict : RunVerdict::Aborted, true);
+                        } else {
+                            adcRecovery = AdcRecovery::Syncing;
+                            if (!recordStageEvent("ADC_REOPEN", QStringLiteral("FIFO проверен, предыдущий захват Е20-10 закрыт."))) return;
+                            setProgress(QStringLiteral("Е20-10 переоткрывается. Ожидание свежих M16."));
+                            if (powerLimitsRun && currentStage >= 3)
+                                page->setPowerLimitStatus(QStringLiteral("Восстановление захвата"), QStringLiteral("Ожидание свежих M16"));
+                            startInterface();
+                        }
+                        return;
+                    }
                     if (!adcStopError.isEmpty()) {
                         const auto detail = QStringLiteral("Остановка Е20-10 не подтверждена: %1").arg(adcStopError);
                         appendLog(detail);
@@ -7180,6 +7413,7 @@ struct BrpTuWindow::Impl {
                     }
                     if (tx) tx->wait();
                     if (oldBridge) oldBridge->stopDiscardPending();
+                    if (oldSource) oldSource->close();
                     const auto* stopError = oldSource ? oldSource->stopError() : nullptr;
                     const auto adcError = stopError ? QString::fromUtf8(stopError) : QString{};
                     const auto diagnostics = oldSource ? oldSource->stopDiagnostics() : std::nullopt;
@@ -7214,6 +7448,11 @@ struct BrpTuWindow::Impl {
     void endSession(const QString& message, RunVerdict result = RunVerdict::Error,
                     bool stageAlreadyRecorded = false)
     {
+        if (adcRecovery == AdcRecovery::Closing) {
+            adcRecoveryStop = DeferredStop{message, result, true};
+            return;
+        }
+        stageAwaitingFifo.reset();
         if (manualHoldWatcher) {
             manualHoldStopStream = true;
             cancelManualHold.store(true);
@@ -7245,6 +7484,7 @@ struct BrpTuWindow::Impl {
             setProgress(QStringLiteral("Отмена подготовки питания. Ожидание подтверждения АКИП."));
             return;
         }
+        adcRecovery = AdcRecovery::Idle;
         shutdown();
         if (status) status->setText(message);
         appendLog(message);
@@ -7328,11 +7568,10 @@ struct BrpTuWindow::Impl {
     };
     QVector<TelemetryChannelReading> commonLatest;
     QVector<AnalogBarWindow> commonStatistics;
-    struct OverviewGroup {
-        std::vector<uint16_t> words;
-        bool interrupted;
-    };
     std::deque<OverviewGroup> overviewGroups;
+    std::chrono::steady_clock::time_point liveEpoch{};
+    std::vector<std::deque<QPointF>> liveM16;
+    std::deque<QPointF> liveV7;
     std::deque<unsigned> commonCounterTrace;
     std::chrono::steady_clock::time_point commonLastGroup{};
     int commonOrdinal = -1;
@@ -7427,6 +7666,21 @@ struct BrpTuWindow::Impl {
         RunVerdict verdict;
         bool stageAlreadyRecorded;
     };
+    enum class AdcRecovery { Idle, Closing, Syncing, RestoringPower };
+    AdcRecovery adcRecovery = AdcRecovery::Idle;
+    int lastAdcRecoveryStage = -1;
+    std::optional<DeferredStop> adcRecoveryStop;
+    std::optional<M16PresenceWindow> adcRecoveryFrames;
+    std::chrono::steady_clock::time_point adcRecoveryFrameAt{};
+    SimulatedAdcOverrun simulatedAdcOverrun;
+    struct PendingStage {
+        RunVerdict verdict;
+        QString message;
+        std::vector<tu::MeasurementResult> measurements;
+        bool skipped;
+        bool continueAfterFail;
+    };
+    std::optional<PendingStage> stageAwaitingFifo;
     std::atomic_bool cancelBbPr{false};
     QFutureWatcher<BbPrCommandResult>* bbPrWatcher = nullptr;
     std::optional<DeferredStop> bbPrStop;
@@ -7540,6 +7794,11 @@ BrpTuWindow::BrpTuWindow(SimulatedVoltageSource voltageSource, QWidget* parent)
 BrpTuWindow::BrpTuWindow(SimulatedCounterSource counterSource, QWidget* parent)
     : QWidget(parent), impl_(std::make_unique<Impl>(*this, true, SimulatedVoltageSource{},
           counterSource == SimulatedCounterSource::Baremetal))
+{}
+
+BrpTuWindow::BrpTuWindow(SimulatedVoltageSource voltageSource, SimulatedAdcOverrun adcOverrun, QWidget* parent)
+    : QWidget(parent), impl_(std::make_unique<Impl>(*this, true, std::move(voltageSource), true,
+          std::move(adcOverrun)))
 {}
 
 BrpTuWindow::~BrpTuWindow() = default;

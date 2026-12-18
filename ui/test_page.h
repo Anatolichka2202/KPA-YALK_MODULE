@@ -43,6 +43,9 @@ public:
                   bool keepPreviousVoltage = false,
                   std::optional<std::pair<double, double>> voltageRange = std::nullopt);
     void startVoltagePlot();
+    void setLiveTrend(const QVector<QPointF>& m16, const QVector<QPointF>& v7, double elapsed);
+    void setLiveMeterReading(double value);
+    void setDiscreteExpectation(int expected, std::optional<double> voltage);
     void setStageResult(int index, const tu::StepRunResult& result);
     void setProgress(const QString& detail, bool pointCanStart, bool canForceOk = false);
     void setPowerLimitStatus(const QString& phase, const QString& detail);

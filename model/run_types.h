@@ -69,6 +69,7 @@ struct ScenarioRunResult {
     std::vector<StepRunResult> steps;
     std::vector<RunEvent> events;
     std::map<std::string, std::string> configuration;
+    std::string testConditions; // Условия для шапки протокола, без влияния на критерии.
 };
 
 inline bool usedWorkingTolerance(const StepRunResult& step)

@@ -95,6 +95,7 @@ private:
     QLineEdit* completionOperator_ = nullptr;
     QWidget* operatorControls_ = nullptr;
     QPushButton* completionBack_ = nullptr;
+    QComboBox* reportConditions_ = nullptr;
     QPushButton* buildReport_ = nullptr;
     QLabel* reportError_ = nullptr;
     QLabel* completionVerdict_ = nullptr;

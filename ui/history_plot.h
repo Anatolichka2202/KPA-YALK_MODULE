@@ -57,6 +57,8 @@ public:
         QVector<QPointF> points; // x — время от начала захвата по монотонным часам, y — исходный код M16.
         double nowSeconds = 0.0;
         double windowSeconds = 15.0;
+        QVector<QPointF> reference;
+        QString referenceName;
     };
     struct VoltageSeries {
         QVector<double> raw;
@@ -146,6 +148,8 @@ public:
         if (enabled) verticalZoom_ = 1.0;
         update();
     }
+
+    void setSectionHeading() { sectionHeading_ = true; update(); }
 
     void setActiveBar(const QString& address)
     {
@@ -239,7 +243,8 @@ protected:
         }
 
         p.setPen(palette::text);
-        p.setFont(QFont(QStringLiteral("Segoe UI"), operatorStyle_ ? 10 : 9, QFont::DemiBold));
+        p.setFont(QFont(QStringLiteral("Segoe UI"), sectionHeading_ ? 12 : operatorStyle_ ? 10 : 9,
+                        sectionHeading_ ? QFont::Bold : QFont::DemiBold));
         p.drawText(QRectF(12, 6, width() - 24, 20), Qt::AlignLeft | Qt::AlignVCenter, title_);
 
         const bool operatorBars = operatorStyle_ && !bars_.isEmpty();
@@ -264,11 +269,15 @@ protected:
             const double left = right - window;
             bool any = false;
             double low = 0.0, high = 0.0;
-            for (const auto& point : trend.points) {
-                if (point.x() < left || point.x() > right || !std::isfinite(point.y())) continue;
-                if (!any) { low = high = point.y(); any = true; }
-                else { low = std::min(low, point.y()); high = std::max(high, point.y()); }
-            }
+            const auto includeRange = [&](const QVector<QPointF>& points) {
+                for (const auto& point : points) {
+                    if (point.x() < left || point.x() > right || !std::isfinite(point.y())) continue;
+                    if (!any) { low = high = point.y(); any = true; }
+                    else { low = std::min(low, point.y()); high = std::max(high, point.y()); }
+                }
+            };
+            includeRange(trend.points);
+            includeRange(trend.reference);
             if (!any) {
                 p.setPen(palette::dim);
                 p.drawText(area, Qt::AlignCenter, QStringLiteral("Нет подтверждённых отсчётов"));
@@ -276,8 +285,9 @@ protected:
             }
             // Автомасштаб по амплитуде видимого окна. Сами отсчёты не меняются.
             const double centre = (low + high) / 2.0;
-            const double margin = std::max(2.0, (high - low) * 0.15);
-            if (high - low < 2.0) { low = centre - margin; high = centre + margin; }
+            const double minimumMargin = unit_ == QStringLiteral("В") ? 0.1 : 2.0;
+            const double margin = std::max(minimumMargin, (high - low) * 0.15);
+            if (high - low < minimumMargin) { low = centre - margin; high = centre + margin; }
             else { low -= margin; high += margin; }
             const auto ordinate = [&](double y) {
                 return area.bottom() - (y - low) * area.height() / (high - low);
@@ -347,15 +357,32 @@ protected:
             p.save();
             p.setClipRect(area.adjusted(1, 1, -1, -1));
             p.setRenderHint(QPainter::Antialiasing, false);
-            p.setPen(QPen(palette::cyan, 0));
+            const auto m16 = operatorStyle_ ? QColor("#a0c9bb") : palette::cyan;
+            const QColor v7("#d2b595");
+            p.setPen(QPen(m16, 0));
             p.drawLines(lines.constData(), lines.size());
+            p.setPen(QPen(v7, 2));
+            std::optional<QPointF> previous;
+            for (const auto& point : trend.reference) {
+                if (point.x() < left || point.x() > right || !std::isfinite(point.y())) { previous.reset(); continue; }
+                const auto screen = mapPoint(point);
+                if (previous && point.x() - previous->x() <= 1.0) p.drawLine(mapPoint(*previous), screen);
+                p.drawPoint(screen);
+                previous = point;
+            }
             p.restore();
             drawAxis(p, area, left, right, true);
-            drawLegend(p, area, {{QStringLiteral("Код M16"), palette::cyan}});
-            p.setPen(palette::muted);
-            p.drawText(QRectF(area.right() - 195, 6, 185, 20), Qt::AlignRight,
-                       QStringLiteral("%1 · %2 точек")
-                         .arg(trend.name).arg(trend.points.size()));
+            if (operatorStyle_) {
+                QVector<LegendKey> keys;
+                if (!trend.name.isEmpty()) keys.append({trend.name, m16});
+                if (!trend.referenceName.isEmpty()) keys.append({trend.referenceName, v7});
+                drawLegend(p, area, keys);
+            } else {
+                drawLegend(p, area, {{QStringLiteral("Код M16"), m16}});
+                p.setPen(palette::muted);
+                p.drawText(QRectF(area.right() - 195, 6, 185, 20), Qt::AlignRight,
+                           QStringLiteral("%1 · %2 точек").arg(trend.name).arg(trend.points.size()));
+            }
             return;
         }
 
@@ -695,6 +722,7 @@ private:
     }
 
     bool operatorStyle_ = false;
+    bool sectionHeading_ = false;
     double overlayOpacity_ = .45;
     double verticalZoom_ = 1.0;
     std::function<void(int)> timeZoom_;

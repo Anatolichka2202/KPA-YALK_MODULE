@@ -478,6 +478,16 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     completionOperator_->setPlaceholderText(QStringLiteral("Введите фамилию и имя"));
     completionOperator_->hide();
     controls->addWidget(completionOperator_);
+    controls->addWidget(muted(QStringLiteral("Условия испытаний"), operatorControls_));
+    reportConditions_ = new QComboBox(operatorControls_);
+    reportConditions_->setObjectName(QStringLiteral("brpReportConditions"));
+    reportConditions_->setAccessibleName(QStringLiteral("Условия испытаний"));
+    reportConditions_->addItems({QStringLiteral("Нормальные условия"),
+        QStringLiteral("Климатические условия · −50 °C"), QStringLiteral("Климатические условия · +50 °C")});
+    reportConditions_->setStyleSheet(QStringLiteral(
+        "QComboBox{color:#eaf4fb;background:#0e1e2c;border:1px solid #384852;border-radius:6px;padding:7px;}"
+        "QAbstractItemView{background:#102333;color:#eaf4fb;selection-background-color:#27485a;}"));
+    controls->addWidget(reportConditions_);
 #if BRP_ENABLE_MANUAL_TESTS
     buildReport_ = new QPushButton(QStringLiteral("СФОРМИРОВАТЬ ОТЧЁТ"), operatorControls_);
 #else
@@ -675,6 +685,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     connect(buildReport_, &QPushButton::clicked, this, [this] {
         activeOperator_ = completionOperator_->text().trimmed();
         if (activeOperator_.isEmpty()) return;
+        result_.testConditions = reportConditions_->currentText().toStdString();
         try {
             reportPath_ = writeTuReport(result_, activeOperator_);
         } catch (const std::exception& error) {
@@ -905,6 +916,8 @@ void TuFlowWidget::showNotReady(const QString& detail)
 void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result, const QString& saveError)
 {
     result_ = result;
+    const auto conditions = reportConditions_->findText(QString::fromStdString(result.testConditions));
+    reportConditions_->setCurrentIndex(conditions < 0 ? 0 : conditions);
     completionCause_->setToolTip({});
     reportError_->setToolTip({});
     using tu::RunVerdict;

@@ -222,12 +222,14 @@ if(BUILD_TESTING)
     add_dependencies(brp_scenario_test brp_runtime_data)
     add_test(NAME brp.scenario COMMAND brp_scenario_test -platform offscreen)
     set_tests_properties(brp.scenario PROPERTIES TIMEOUT 120)
+    add_test(NAME brp.adc_recovery COMMAND brp_scenario_test -platform offscreen --adc-recovery)
+    set_tests_properties(brp.adc_recovery PROPERTIES TIMEOUT 120)
     if(BRP_ENABLE_MANUAL_TESTS)
         add_test(NAME brp.power_limits COMMAND brp_scenario_test -platform offscreen --power-limits)
         set_tests_properties(brp.power_limits PROPERTIES TIMEOUT 120)
     endif()
     if(WIN32)
-        set_tests_properties(brp.frame_checks brp.scenario orbita.m8 brp.serial_tx_worker brp.counter_capture brp.v7_exchange brp.m16_origin
+        set_tests_properties(brp.frame_checks brp.scenario brp.adc_recovery orbita.m8 brp.serial_tx_worker brp.counter_capture brp.v7_exchange brp.m16_origin
             PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
         if(BRP_ENABLE_MANUAL_TESTS)
