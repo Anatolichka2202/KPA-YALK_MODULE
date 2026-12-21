@@ -607,6 +607,10 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
             detail->setWordWrap(false);
             detail->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
         }
+        // Длинное пояснение В7 переносится внутри карточки и не увеличивает
+        // минимальную ширину всего окна.
+        maximumError->setWordWrap(true);
+        maximumError->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
         return instrumentPanel;
     }
 
@@ -919,7 +923,8 @@ void TestPage::setStage(int index, const QString& title, const QString& graphTit
     impl_->showMeasurement->setChecked(false);
     impl_->showMeasurement->hide();
     if (impl_->liveMode)
-        impl_->livePlot->configure(title, QStringLiteral("В"), {});
+        impl_->livePlot->configure(discrete ? QStringLiteral("Напряжение В7 · последние 15 с") : title,
+                                   QStringLiteral("В"), {});
     impl_->telemetryPanel->setVisible(!impl_->telemetryProfile.isEmpty());
     impl_->voltageRange = voltageRange;
     if (voltage) {

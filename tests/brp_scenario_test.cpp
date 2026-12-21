@@ -1002,7 +1002,9 @@ void testWindow()
     mode->setCurrentIndex(1);
     require(window.findChild<QLineEdit*>("brpYasmCodes"), "independent manual input is missing");
     start->click();
-    require(waitUntil([&] { return log->toPlainText().contains(QStringLiteral("ЯСМ: ожидаемая последовательность")); }),
+    require(waitUntil([&] {
+        return log->toPlainText().contains(QStringLiteral("ЯСМ: полученная последовательность совпала с эталоном"));
+    }),
             "YASM mode did not validate the external pattern");
     list->setCurrentIndex(2); // Строка 3, ББ СУ.
     require(capture->isEnabled(), "analog measurement did not become available");

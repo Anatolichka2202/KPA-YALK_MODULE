@@ -1973,7 +1973,7 @@ struct BrpTuWindow::Impl {
         interfaceMode->setObjectName(QStringLiteral("brpInterfaceMode"));
         interfaceMode->addItems({BRP_COUNTER_BAREMETAL ? QStringLiteral("RS-485 · аппаратный счётчик")
                                                         : QStringLiteral("RS-485 → ячейка · счётчик"),
-                                 QStringLiteral("ЯСМ · внешний тест"),
+                                 QStringLiteral("ЯСМ · Манчестер"),
                                  QStringLiteral("Орбита M8 · приём"), QStringLiteral("Орбита M16 · приём")});
         port = new QComboBox(interfaceBox);
         port->setObjectName(QStringLiteral("brpManualRs485Port"));
@@ -2054,6 +2054,9 @@ struct BrpTuWindow::Impl {
         yasmUseController->setEnabled(!simulation);
         QObject::connect(yasmUseController, &QCheckBox::toggled, &window, [this](bool checked) {
             yasmCodes->setVisible(!checked && selectedMode() == 1);
+            if (status && selectedMode() == 1)
+                status->setText(checked ? QStringLiteral("М2620 передаст счётчик при запуске проверки.")
+                                        : QStringLiteral("Приём M16P1A22 от внешнего источника."));
         });
         interfaceLayout->addWidget(yasmSettings);
         m8Addresses = new QLineEdit(interfaceBox);
@@ -2285,6 +2288,13 @@ struct BrpTuWindow::Impl {
             yasmCodes->setVisible(index == 1 && !yasmUseController->isChecked());
             yasmSettings->setVisible(index == 1 && !this->simulation);
             graph->setVisible(index == 0 || index == 1);
+            if (index <= 1) {
+                graph->configure(index == 1 ? QStringLiteral("Манчестер · M16P1A22")
+                                            : QStringLiteral("Счётчик RS-485 · принятые коды"),
+                                 QStringLiteral("код"), index == 1 ? QStringLiteral("ЯСМ") : QStringLiteral("Орбита M16 · ЯФК"));
+                graph->clear();
+                graph->setFixedRange(0.0, index == 0 && !BRP_COUNTER_BAREMETAL ? 1023.0 : 0.0);
+            }
             columns->setAlignment(interfaceBox, index == 0 ? Qt::Alignment{} : Qt::AlignTop);
             m8Addresses->setVisible(index >= 2);
             if (index >= 2) {
@@ -2304,7 +2314,11 @@ struct BrpTuWindow::Impl {
             checksPanel->setVisible(index != 2);
             start->setText(index >= 2 ? QStringLiteral("Начать приём Орбиты")
                                      : QStringLiteral("Проверить интерфейс"));
-            if (index >= 2 || BRP_COUNTER_BAREMETAL)
+            if (index == 1)
+                status->setText(yasmUseController->isChecked()
+                    ? QStringLiteral("М2620 передаст счётчик при запуске проверки.")
+                    : QStringLiteral("Приём M16P1A22 от внешнего источника."));
+            else if (index >= 2 || BRP_COUNTER_BAREMETAL)
                 status->setText(QStringLiteral("Пассивный приём через Е20-10. Передача с ПК отключена."));
             else
                 status->setText(QStringLiteral("Приём кадра через Е20-10. Передача тестового счётчика с ПК доступна в режиме RS-485."));
@@ -3105,8 +3119,19 @@ struct BrpTuWindow::Impl {
             const auto stand = loadStand(root, &digest);
             const auto profile = loadManchesterProfile(stand);
             QDialog dialog(&window);
+            dialog.setObjectName(QStringLiteral("brpManchesterConfigurator"));
             dialog.setWindowTitle(QStringLiteral("ЯСМ · конфигуратор счётчика М2620"));
-            dialog.resize(840, 420);
+            dialog.setStyleSheet(QStringLiteral(
+                "#brpManchesterConfigurator{background:#172129;}"
+                "#brpManchesterConfigurator QLabel{color:#eaf4fb;}"
+                "#brpManchesterConfigurator QLineEdit,#brpManchesterConfigurator QSpinBox,"
+                "#brpManchesterConfigurator QComboBox,#brpManchesterConfigurator QTableWidget"
+                "{color:#eaf4fb;background:#10202b;border:1px solid #384852;padding:4px;}"
+                "#brpManchesterConfigurator QTableWidget{gridline-color:#384852;}"
+                "#brpManchesterConfigurator QHeaderView::section{background:#20333e;color:#eaf4fb;padding:5px;border:0;}"
+                "#brpManchesterConfigurator QPushButton{color:#eaf4fb;background:#20333e;"
+                "border:1px solid #384852;border-radius:6px;padding:8px 14px;}"));
+            dialog.resize(860, 440);
             QVBoxLayout layout(&dialog);
             QFormLayout form;
             layout.addLayout(&form);
@@ -3124,7 +3149,11 @@ struct BrpTuWindow::Impl {
             form.addRow(QStringLiteral("Подадрес"), &subaddress);
             form.addRow(QStringLiteral("Канал"), &channel);
             QTableWidget messages(4, 2, &dialog);
+            messages.setAccessibleName(QStringLiteral("Сообщения счётчика Манчестер"));
             messages.setHorizontalHeaderLabels({QStringLiteral("Интервал, мкс"), QStringLiteral("Слова DATA, HEX")});
+            messages.setWordWrap(true);
+            messages.setTextElideMode(Qt::ElideNone);
+            messages.verticalHeader()->setDefaultSectionSize(46);
             messages.horizontalHeader()->setStretchLastSection(true);
             const auto initial = manchesterSettings(profile)["messages"];
             for (int i = 0; i < messages.rowCount(); ++i) {
@@ -3133,6 +3162,8 @@ struct BrpTuWindow::Impl {
             }
             layout.addWidget(&messages);
             QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+            buttons.button(QDialogButtonBox::Save)->setText(QStringLiteral("Сохранить"));
+            buttons.button(QDialogButtonBox::Cancel)->setText(QStringLiteral("Отмена"));
             layout.addWidget(&buttons);
             QObject::connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
             QObject::connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
