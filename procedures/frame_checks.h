@@ -119,6 +119,7 @@ public:
     static YasmCheck fromBusWords(const std::vector<uint16_t>& words);
     void consume(const std::vector<uint16_t>& words, int group, int cycle);
     bool passed() const { return passed_; }
+    unsigned groupsReceived() const { return groupsReceived_; }
     std::vector<unsigned> trace() const { return {recent_.begin(), recent_.end()}; }
 
 private:
@@ -126,6 +127,7 @@ private:
     std::vector<unsigned> alternate_;
     std::deque<unsigned> recent_;
     int lastOrdinal_ = -1;
+    unsigned groupsReceived_ = 0;
     bool passed_ = false;
 };
 

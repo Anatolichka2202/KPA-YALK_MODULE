@@ -83,6 +83,46 @@ std::vector<uint16_t> groupWordsAt(std::size_t index)
     return words;
 }
 
+void testYasmLpiPayload()
+{
+    // Три посылки из требования старого ТУ моделируем синтетическими данными.
+    // Проверяем запись в M16, без слов состояния ОУ и без открытия контроллера.
+    std::vector<uint16_t> expected;
+    std::vector<std::vector<uint16_t>> groups;
+    for (const auto wordCount : {32, 32, 16}) {
+        // Служебные слоты между данными должны быть исключены при сравнении.
+        auto& group = groups.emplace_back(groupWords, 2);
+        std::size_t slot = 6;
+        for (int i = 0; i < wordCount; ++i) {
+            const auto word = static_cast<uint16_t>(0x4000 + expected.size());
+            expected.push_back(word);
+            group[slot] = static_cast<uint16_t>((word & 0xFF) << 3);
+            group[slot + 4] = static_cast<uint16_t>((word >> 8) << 3);
+            slot += 8;
+        }
+    }
+
+    auto complete = YasmCheck::fromBusWords(expected);
+    complete.consume(groups[0], 1, 1);
+    complete.consume(groups[1], 2, 1);
+    require(!complete.passed(), "YASM accepted an incomplete LPI payload");
+    complete.consume(groups[2], 3, 1);
+    require(complete.passed(), "YASM did not accept the complete synthetic LPI payload");
+
+    auto reordered = YasmCheck::fromBusWords(expected);
+    reordered.consume(groups[1], 1, 1);
+    reordered.consume(groups[0], 2, 1);
+    reordered.consume(groups[2], 3, 1);
+    require(!reordered.passed(), "YASM accepted reordered LPI data");
+
+    auto broken = YasmCheck::fromBusWords(expected);
+    broken.consume(groups[0], 1, 1);
+    broken.consume(groups[1], 3, 1);
+    broken.consume(groups[2], 4, 1);
+    require(!broken.passed(), "YASM matched an LPI payload across a gap in M16");
+    std::cout << "Synthetic LPI payload: complete data accepted, incomplete/reordered/interrupted data rejected\n";
+}
+
 void testDryPointExecution()
 {
     using miltech::brp::DryPointIo;
@@ -609,8 +649,10 @@ int main(int argc, char** argv)
                 "ordinary payload did not follow the addressed bit and range");
 
         YasmCheck absent({0x01, 0x02, 0x03});
+        absent.consume({}, 1, 1);
+        require(!absent.groupsReceived(), "YASM counted an invalid group as received");
         absent.consume(groupWordsAt(0), 1, 1);
-        require(!absent.passed(), "YASM accepted unrelated stream");
+        require(!absent.passed() && absent.groupsReceived() == 1, "YASM failed to distinguish unrelated data from missing data");
         auto busFixture = YasmCheck::fromBusWords({0x1234, 0x45AB});
         std::vector<uint16_t> yasmSlots(groupWords, 0x2AA);
         // Вставляем командный слот между двумя словами данных контроллера.
@@ -625,6 +667,7 @@ int main(int argc, char** argv)
         yasmSlots[14] ^= 1 << 3;
         corruptBus.consume(yasmSlots, 1, 1);
         require(!corruptBus.passed(), "BC fixture accepted a corrupted payload");
+        testYasmLpiPayload();
 
         // Сквозной прогон использует штатный тракт отсчёты → декодер M16.
         // Никакие COM-порты, источники питания и ИСД здесь не открываются.

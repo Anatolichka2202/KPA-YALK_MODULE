@@ -3028,11 +3028,20 @@ struct BrpTuWindow::Impl {
         flow->beginStandCheck(serialNumber, {connection, isd, meter, supply, stimulus, adc, config});
         QString error;
         const int mode = formalInterfaceMode();
+        // Временный флаг до завершения стендовой проверки ЯСМ. Удалить вместе с конфигурацией.
+        try {
+            const auto profile = loadStand(root);
+            const auto scenario = profile["scenario"];
+            skipYasm = scenario ? scenario["skip_yasm"].as<bool>(false) : false;
+        } catch (const std::exception& exception) {
+            flow->setEquipmentStatus(config, false, QString::fromUtf8(exception.what()));
+            return;
+        }
         if (!simulation && mode == 0 && !BRP_COUNTER_BAREMETAL) {
             const auto selected = canonicalComPort(page->flow()->rs485Port());
             error = counterPortError(selected);
         }
-        if (error.isEmpty() && mode == 1 && yasmCodes->text().trimmed().isEmpty())
+        if (error.isEmpty() && mode == 1 && !skipYasm && yasmCodes->text().trimmed().isEmpty())
             error = QStringLiteral("Укажите ожидаемые коды ЯСМ.");
         else if (error.isEmpty() && (bridge || stoppingStream || powerWatcher || powerTelemetryWatcher
                  || preparingIsd || manualIsdBusy || bbPrBusy || checkingRecovery || probing || meterBusy))
@@ -3333,6 +3342,16 @@ struct BrpTuWindow::Impl {
             run.steps[3].equipmentGroup = run.steps[4].equipmentGroup = "Границы питания";
         }
 
+        // Временная запись пропуска ЯСМ для сценария, начинающегося с RS-485.
+        if (skipYasm && !yasmMode) {
+            run.steps.push_back({"yasm", "ЯСМ · проверка пропущена", "3.2.1.12.1"});
+            auto& skipped = run.steps.back();
+            skipped.equipmentGroup = "ЯСМ";
+            skipped.verdict = RunVerdict::Incomplete;
+            skipped.operatorSkipped = true;
+            skipped.message = "ЯСМ временно пропущена по настройке scenario.skip_yasm. Проверка не выполнена.";
+        }
+
         // Проверяем запись первого протокола перед активацией оборудования.
         // При недоступном каталоге результатов испытание не запускается.
         QString saveError;
@@ -3427,6 +3446,17 @@ struct BrpTuWindow::Impl {
     {
         setProgress(QStringLiteral("Ожидание тестовой последовательности в кадре M16."));
         startInterface();
+        if (formalInterfaceMode() == 1 && skipYasm
+            && bridge && currentStage == 0) {
+            const auto detail = QStringLiteral("ЯСМ временно пропущена по настройке scenario.skip_yasm. Проверка не выполнена.");
+            gatePassed = true;
+            if (!recordStage(RunVerdict::Incomplete, detail, {}, true)) {
+                endSession(QStringLiteral("Не удалось сохранить пропуск проверки ЯСМ."), RunVerdict::Error, true);
+                return;
+            }
+            appendLog(detail);
+            advanceStage();
+        }
     }
 
     void samplePower()
@@ -3663,6 +3693,9 @@ struct BrpTuWindow::Impl {
     void advanceStage()
     {
         ++currentStage;
+        if (static_cast<std::size_t>(currentStage) < run.steps.size()
+            && run.steps[currentStage].nodeId == "yasm" && run.steps[currentStage].operatorSkipped)
+            ++currentStage;
         forcedOkActive = false;
         pendingDecision = false;
         page->setRetryAvailable(false);
@@ -5360,7 +5393,7 @@ struct BrpTuWindow::Impl {
             auto sessionProfile = miltech::yafk::Profile::Unverified;
 #endif
             double sampleRate = 10'000'000;
-            if (yasmMode) {
+            if (yasmMode && !(interfaceForScenario && skipYasm)) {
                 std::vector<unsigned> expected;
                 for (const auto& item : yasmCodes->text().split(QRegularExpression(QStringLiteral("\\s+")),
                                                               Qt::SkipEmptyParts)) {
@@ -6547,6 +6580,7 @@ struct BrpTuWindow::Impl {
             const bool yasmMode = yasm.has_value();
             std::vector<unsigned> trace;
             std::optional<unsigned> sawMaximum;
+            unsigned yasmGroups = 0;
             {
                 std::lock_guard<std::mutex> lock(dataMutex);
                 if (!acquisitionFault.isEmpty()) return;
@@ -6556,6 +6590,7 @@ struct BrpTuWindow::Impl {
                     && (!passiveCounter || std::chrono::steady_clock::now() - monitorCounterUpdatedAt < std::chrono::seconds(1));
                 if (gatePassed) counterGateActive = false;
                 trace = yasmMode ? yasm->trace() : counter.trace();
+                if (yasmMode) yasmGroups = yasm->groupsReceived();
                 if (passiveCounter) sawMaximum = counter.sawMaximum();
             }
             const QVector<double> series(trace.begin(), trace.end());
@@ -6564,7 +6599,8 @@ struct BrpTuWindow::Impl {
             if (gatePassed) {
                 if (!yasmMode && !passiveCounter) stopCounterTransmission();
                 const auto result = yasmMode
-                    ? QStringLiteral("ЯСМ: ожидаемая последовательность получена в кадре.")
+                    ? QStringLiteral("ЯСМ: полученная последовательность совпала с эталоном. Групп M16: %1.")
+                        .arg(yasmGroups)
                     : passiveCounter ? QStringLiteral("RS-485 RX · M16P2: два периода подтверждены.")
                     : QStringLiteral("RS-485: получены два непрерывных периода счётчика. Передача счётчика прекращена, приём M16 продолжается.");
                 const auto message = simulation ? QStringLiteral("Имитатор. ") + result : result;
@@ -6580,9 +6616,18 @@ struct BrpTuWindow::Impl {
                 } else if (currentStage == 0) completeStage(RunVerdict::Ok, message);
                 updateCaptureControls();
             } else if (gateClock.elapsed() >= counterTimeoutMs) {
+                if (yasmMode) {
+                    const auto detail = yasmGroups == 0
+                        ? QStringLiteral("ЯСМ: за %1 с для сверки не принято ни одной группы M16.")
+                            .arg(counterTimeoutMs / 1000)
+                        : QStringLiteral("ЯСМ: за %1 с эталон не найден. Групп M16: %2.")
+                            .arg(counterTimeoutMs / 1000).arg(yasmGroups);
+                    endSession(detail, RunVerdict::Fail);
+                    return;
+                }
                 QString counterDetail;
                 bool inputIncomplete = false;
-                if (!yasmMode) {
+                {
                     std::lock_guard<std::mutex> lock(dataMutex);
                     inputIncomplete = passiveCounter && (!counter.knowsEncoding() || !counter.markedWords());
                     if (passiveCounter && !counter.knowsEncoding())
@@ -6593,10 +6638,9 @@ struct BrpTuWindow::Impl {
                         .arg(counter.groupsReceived()).arg(counter.markedWords()).arg(counter.decodedValues())
                         .arg(counter.contiguous()).arg(counter.breaks());
                 }
-                const auto detail = yasmMode ? QStringLiteral("Последовательность ЯСМ за 5 с не найдена.")
-                    : inputIncomplete
-                        ? QStringLiteral("RS-485: проверка пилы не выполнена.") + counterDetail
-                        : QStringLiteral("RS-485: за 5 с не получены два непрерывных периода.") + counterDetail;
+                const auto detail = inputIncomplete
+                    ? QStringLiteral("RS-485: проверка пилы не выполнена.") + counterDetail
+                    : QStringLiteral("RS-485: за 5 с не получены два непрерывных периода.") + counterDetail;
                 endSession(detail, inputIncomplete ? RunVerdict::Incomplete : RunVerdict::Fail);
             }
             return;
@@ -7773,6 +7817,7 @@ struct BrpTuWindow::Impl {
     bool counterTimeoutLogged = false;
     bool counterResultLogged = false;
     bool gatePassed = false, manualFramesReady = false;
+    bool skipYasm = false;
     bool reading = false, groupGap = false;
     bool captureForceRaw = false;
     int groupCount = 0, lastOrdinal = 0, captureGroupTarget = groupsPerSecond;

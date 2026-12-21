@@ -14,6 +14,7 @@ if(NOT BRP_COUNTER_SOURCE STREQUAL "baremetal" AND NOT BRP_COUNTER_SOURCE STREQU
 endif()
 option(BRP_ENABLE_MB2620 "Включить аппаратный контроллер MB26.20 через RTL2 5.6 (Windows x64)" OFF)
 set(RTL2_ROOT "" CACHE PATH "Корень распакованного SDK RTL2 5.6")
+set(RTL2_BRIDGE_DIR "" CACHE PATH "Каталог с DLL и импортной библиотекой моста RTL2, собранного MSVC")
 set(RTL2_FTD2XX_DLL "" CACHE FILEPATH "64-bit ftd2xx.dll из FTDI D2XX runtime (не входит в архив RTL2)")
 find_package(Qt6 6.8 REQUIRED COMPONENTS Core Widgets SerialPort Network Concurrent)
 if(BRP_ENABLE_MANUAL_TESTS)
@@ -56,18 +57,23 @@ target_include_directories(tu_hardware
 target_link_libraries(tu_hardware PRIVATE Qt6::SerialPort Qt6::Network)
 
 if(BRP_ENABLE_MB2620)
-    if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-        message(FATAL_ERROR "RTL2 5.6 из приложенного SDK: в проекте настроена интеграция только для Windows x64 / MSVC.")
+    if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "Поддержка контроллера MB26.20 через мост RTL2 доступна на Windows x64.")
     endif()
     if(NOT EXISTS "${RTL2_ROOT}/include/rtl2/access.h")
         message(FATAL_ERROR "Не найден ${RTL2_ROOT}/include/rtl2/access.h. Укажите RTL2_ROOT — корень распакованного rtl2-5.6.zip.")
     endif()
-    set(RTL2_LIBRARY "${RTL2_ROOT}/lib/vc2012/x64/Release/rtl2.lib")
-    if(NOT EXISTS "${RTL2_LIBRARY}")
-        message(FATAL_ERROR "Не найдена x64 RTL2 library: ${RTL2_LIBRARY}")
+    set(rtl2_bridge_dll "${RTL2_BRIDGE_DIR}/brp_rtl2_bridge.dll")
+    set(rtl2_bridge_implib "${RTL2_BRIDGE_DIR}/brp_rtl2_bridge.lib")
+    if(NOT EXISTS "${rtl2_bridge_dll}" OR NOT EXISTS "${rtl2_bridge_implib}")
+        message(FATAL_ERROR "Соберите hardware/rtl2_bridge через MSVC и задайте RTL2_BRIDGE_DIR.")
     endif()
-    target_include_directories(tu_hardware PRIVATE "${RTL2_ROOT}/include")
-    target_link_libraries(tu_hardware PRIVATE "${RTL2_LIBRARY}")
+    add_library(brp_rtl2_bridge SHARED IMPORTED)
+    set_target_properties(brp_rtl2_bridge PROPERTIES
+        IMPORTED_LOCATION "${rtl2_bridge_dll}"
+        IMPORTED_IMPLIB "${rtl2_bridge_implib}"
+        INTERFACE_INCLUDE_DIRECTORIES "${RTL2_ROOT}/include")
+    target_link_libraries(tu_hardware PRIVATE brp_rtl2_bridge)
     target_compile_definitions(tu_hardware PRIVATE BRP_WITH_RTL2=1)
     if(RTL2_FTD2XX_DLL AND NOT EXISTS "${RTL2_FTD2XX_DLL}")
         message(FATAL_ERROR "Не найден FTDI D2XX runtime: ${RTL2_FTD2XX_DLL}")
@@ -193,6 +199,13 @@ if(NOT BRP_ENABLE_MANUAL_TESTS)
     )
 endif()
 install(TARGETS tu_app RUNTIME DESTINATION .)
+if(BRP_ENABLE_MB2620)
+    add_custom_command(TARGET brp_runtime_data POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:brp_rtl2_bridge>" "$<TARGET_FILE_DIR:tu_app>"
+        VERBATIM)
+    install(FILES "$<TARGET_FILE:brp_rtl2_bridge>" DESTINATION .)
+endif()
 if(BRP_ENABLE_MB2620 AND RTL2_FTD2XX_DLL)
     add_custom_command(TARGET brp_runtime_data POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -248,6 +261,11 @@ if(BUILD_TESTING)
     target_link_libraries(mb2620_request_test PRIVATE tu_hardware Qt6::Core)
     add_test(NAME mb2620.request_validation COMMAND mb2620_request_test)
     set_tests_properties(mb2620.request_validation PROPERTIES TIMEOUT 5)
+    if(BRP_ENABLE_MB2620)
+        target_compile_definitions(mb2620_request_test PRIVATE BRP_WITH_RTL2=1)
+        target_link_libraries(mb2620_request_test PRIVATE brp_rtl2_bridge)
+        add_dependencies(mb2620_request_test brp_runtime_data)
+    endif()
 
     qt_add_executable(brp_v7_exchange_test tests/v7_exchange_test.cpp)
     target_link_libraries(brp_v7_exchange_test PRIVATE tu_hardware)
@@ -265,13 +283,15 @@ if(BUILD_TESTING)
     if(BRP_ENABLE_MANUAL_TESTS)
         add_test(NAME brp.power_limits COMMAND brp_scenario_test -platform offscreen --power-limits)
         set_tests_properties(brp.power_limits PROPERTIES TIMEOUT 120)
+        add_test(NAME brp.yasm_simulation COMMAND brp_scenario_test -platform offscreen --yasm-simulation)
+        set_tests_properties(brp.yasm_simulation PROPERTIES TIMEOUT 45)
     endif()
     if(WIN32)
-        set_tests_properties(brp.frame_checks brp.scenario brp.adc_recovery orbita.m8 brp.serial_tx_worker brp.counter_capture brp.v7_exchange brp.m16_origin
+        set_tests_properties(brp.frame_checks brp.scenario brp.adc_recovery orbita.m8 brp.serial_tx_worker brp.counter_capture brp.v7_exchange brp.m16_origin mb2620.request_validation
             PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
         if(BRP_ENABLE_MANUAL_TESTS)
-            set_tests_properties(brp.power_limits PROPERTIES ENVIRONMENT_MODIFICATION
+            set_tests_properties(brp.power_limits brp.yasm_simulation PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
         endif()
     endif()

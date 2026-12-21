@@ -1435,6 +1435,7 @@ void testScenarioAndReport()
     const auto liveText = readText(readLatestTranscript());
     require(liveText.contains(QStringLiteral("ВЫПОЛНЯЕТСЯ"))
         && liveText.contains(QStringLiteral("M16"))
+        && liveText.contains(QStringLiteral("ЯСМ: полученная последовательность совпала с эталоном. Групп M16: "))
         && !liveText.contains(QStringLiteral("ЖУРНАЛ ПРОГОНА"))
         && !liveText.contains(QStringLiteral("Сброс ИСД")),
         "live TXT did not separate completed checks from engineering events");
@@ -1587,32 +1588,149 @@ void testScenarioAndReport()
     require(cancelledTxt != completeTxt && !name->isVisible() && !buildReport->isVisible()
         && stageResult(0) == QStringLiteral("ОСТАНОВЛЕНО") && stageResult(1) == QStringLiteral("НЕ ВЫПОЛНЕНО"),
         "cancelled run left a stale result");
+}
 
-    newCheck();
-    manual->click();
-    mode->setCurrentIndex(1);
-    // Допустимая последовательность, которой нет в потоке имитатора.
-    yasmCodes->setText(QStringLiteral("3FF 3FE 3FF 3FE"));
-    back->click();
-    check->click();
-    start->click();
-    require(waitUntil([&] { return completionBack->isVisible(); }), "YASM timeout did not end the scenario");
-    const auto failureTxt = readLatestTranscript();
-    require(stageResult(0) == QStringLiteral("НЕ НОРМА")
-        && stageResult(1) == QStringLiteral("НЕ ВЫПОЛНЕНО")
-        && stageResult(2) == QStringLiteral("НЕ ВЫПОЛНЕНО"), "failed interface let the scenario progress");
-    require(readText(failureTxt).contains(QStringLiteral("за 5 с не найдена"))
-        && !name->isVisible() && !buildReport->isVisible(), "interface failure lost its TXT or prompted for a report");
-    newCheck();
-    manual->click();
-    mode->setCurrentIndex(3);
-    auto* receive = window.findChild<QPushButton*>("brpInterfaceStart");
-    auto* receiveStatus = window.findChild<QLabel*>("brpInterfaceStatus");
-    require(receive && receiveStatus && receive->isEnabled(), "manual receiver stayed locked after a failed TU run");
-    receive->click();
-    require(waitUntil([&] { return receiveStatus->text().contains(QStringLiteral("M16P1A10B60C11T01 = 512")); }),
-        "fresh manual telemetry did not resume after a failed TU run");
-    back->click();
+void testYasmSimulation()
+{
+    // Пункт 3.2.1.12.1 нового ТУ. Здесь проверяем программную цепочку приёма
+    // и отчёт на синтетических кодах. Физический обмен имитатор не оценивает.
+    for (const bool matches : {true, false}) {
+        const QTemporaryDir reports;
+        require(reports.isValid(), "YASM report directory could not be created");
+        qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
+
+        BrpTuWindow window(true);
+        window.resize(1440, 900);
+        window.show();
+        auto* serial = window.findChild<QLineEdit*>("tuManualSerial");
+        auto* manual = window.findChild<QPushButton*>("brpManualOpen");
+        auto* back = window.findChild<QPushButton*>("brpManualBack");
+        auto* mode = window.findChild<QComboBox*>("brpInterfaceMode");
+        auto* yasmCodes = window.findChild<QLineEdit*>("brpYasmCodes");
+        auto* completion = window.findChild<QPushButton*>("brpCompletionBack");
+        require(serial && manual && back && mode && yasmCodes && completion,
+                "engineering YASM controls are missing");
+
+        serial->setText(matches ? QStringLiteral("YASM-SIM-MATCH") : QStringLiteral("YASM-SIM-MISMATCH"));
+        manual->click();
+        mode->setCurrentIndex(1);
+        // Для отрицательного случая задаём допустимый шаблон, отсутствующий в имитации.
+        if (!matches) yasmCodes->setText(QStringLiteral("3FF 3FE 3FF 3FE"));
+        back->click();
+        action(window, "tuStandAction")->click();
+        auto* start = action(window, "tuStartAction");
+        require(start->isVisible() && start->isEnabled(), "YASM simulator could not start");
+        start->click();
+        if (matches) {
+            require(waitUntil([&] { return action(window, "brpPointAction")->isVisible(); }),
+                    "matching synthetic YASM sequence did not let the scenario progress");
+            saveHmiScreenshot(window, QStringLiteral("yasm_sim_match"));
+            action(window, "tuStopAction")->click();
+        }
+        require(waitUntil([&] { return completion->isVisible(); }), "YASM scenario did not finish");
+
+        const auto files = listTuCheckpoints();
+        require(files.size() == 1, "YASM run did not save its JSON report");
+        const auto report = readTuCheckpoint(files.first().absoluteFilePath());
+        const auto steps = report.value(QStringLiteral("steps")).toArray();
+        require(!steps.isEmpty() && report.value(QStringLiteral("simulation")).toBool(),
+                "YASM result did not identify itself as simulation");
+        const auto step = steps.first().toObject();
+        const auto detail = step.value(QStringLiteral("message")).toString();
+        const auto verdict = matches ? QStringLiteral("OK") : QStringLiteral("FAIL");
+        const auto expectedDetail = matches
+            ? QStringLiteral("ЯСМ: полученная последовательность совпала с эталоном.")
+            : QStringLiteral("ЯСМ: за 5 с эталон не найден.");
+        bool validGroupCount = false;
+        const auto groups = detail.section(QStringLiteral("Групп M16: "), 1).section(QLatin1Char('.'), 0, 0)
+            .toUInt(&validGroupCount);
+        require(step.value(QStringLiteral("id")).toString() == QStringLiteral("yasm")
+                && step.value(QStringLiteral("requirement")).toString() == QStringLiteral("3.2.1.12.1")
+                && step.value(QStringLiteral("verdict")).toString() == verdict
+                && detail.contains(expectedDetail) && validGroupCount && groups > 0,
+                "YASM result or TU requirement was not preserved in JSON");
+        const auto transcript = files.first().dir().filePath(files.first().completeBaseName() + QStringLiteral(".txt"));
+        const auto text = readText(transcript);
+        require(text.contains(QStringLiteral("Имитация")) && text.contains(detail),
+                "YASM result or simulation marker was not preserved in TXT");
+
+        if (!matches) {
+            require(steps.size() >= 3
+                    && steps.at(1).toObject().value(QStringLiteral("verdict")).toString() == QStringLiteral("NOT_RUN")
+                    && steps.at(2).toObject().value(QStringLiteral("verdict")).toString() == QStringLiteral("NOT_RUN")
+                    && !action(window, "tuReportAction")->isVisible(),
+                    "YASM mismatch allowed further stages or an official report");
+            saveHmiScreenshot(window, QStringLiteral("yasm_sim_mismatch"));
+            completion->click();
+            manual->click();
+            mode->setCurrentIndex(3);
+            auto* receive = window.findChild<QPushButton*>("brpInterfaceStart");
+            auto* receiveStatus = window.findChild<QLabel*>("brpInterfaceStatus");
+            require(receive && receiveStatus && receive->isEnabled(), "receiver stayed locked after the YASM mismatch");
+            receive->click();
+            require(waitUntil([&] { return receiveStatus->text().contains(QStringLiteral("M16P1A10B60C11T01 = 512")); }),
+                    "manual telemetry did not resume after the YASM mismatch");
+            back->click();
+        }
+        std::cout << "YASM 3.2.1.12.1, simulation: " << verdict.toStdString()
+                  << ", M16 groups: " << groups << ", JSON and TXT verified\n";
+    }
+    for (const int interfaceIndex : {1, 0}) {
+        const QTemporaryDir reports;
+        require(reports.isValid(), "YASM skip report directory could not be created");
+        qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
+        const auto configPath = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("data/stand_brp.yaml"));
+        QFile config(configPath);
+        require(config.open(QIODevice::ReadOnly), "YASM skip profile missing");
+        const auto originalConfig = config.readAll();
+        config.close();
+        struct RestoreProfile {
+            QString path;
+            QByteArray contents;
+            ~RestoreProfile() {
+                QFile file(path);
+                if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) file.write(contents);
+            }
+        } restore{configPath, originalConfig};
+        require(config.open(QIODevice::WriteOnly | QIODevice::Truncate), "YASM skip profile cannot be written");
+        auto skipConfig = originalConfig;
+        if (skipConfig.contains("skip_yasm: false"))
+            skipConfig.replace("skip_yasm: false", "skip_yasm: true");
+        else
+            skipConfig += "\nscenario:\n  skip_yasm: true\n";
+        require(config.write(skipConfig) == skipConfig.size(), "YASM skip profile write failed");
+        config.close();
+        BrpTuWindow window(true);
+        window.show();
+        auto* serial = window.findChild<QLineEdit*>("tuManualSerial");
+        auto* manual = window.findChild<QPushButton*>("brpManualOpen");
+        auto* back = window.findChild<QPushButton*>("brpManualBack");
+        auto* mode = window.findChild<QComboBox*>("brpInterfaceMode");
+        require(serial && manual && back && mode, "YASM skip controls are missing");
+        serial->setText(QStringLiteral("YASM-SKIP"));
+        manual->click();
+        mode->setCurrentIndex(interfaceIndex);
+        back->click();
+        action(window, "tuStandAction")->click();
+        action(window, "tuStartAction")->click();
+        require(waitUntil([&] { return action(window, "brpPointAction")->isVisible(); }),
+                "YASM skip did not reach measurement stage");
+        action(window, "tuStopAction")->click();
+        require(waitUntil([&] { return window.findChild<QPushButton*>("brpCompletionBack")->isVisible(); }),
+                "YASM skip did not finish");
+        const auto files = listTuCheckpoints();
+        require(files.size() == 1, "YASM skip report missing");
+        const auto report = readTuCheckpoint(files.first().absoluteFilePath());
+        QJsonObject step;
+        for (const auto& value : report.value(QStringLiteral("steps")).toArray()) {
+            if (value.toObject().value(QStringLiteral("id")).toString() == QStringLiteral("yasm"))
+                step = value.toObject();
+        }
+        require(step.value(QStringLiteral("id")).toString() == QStringLiteral("yasm")
+                && step.value(QStringLiteral("verdict")).toString() == QStringLiteral("INCOMPLETE")
+                && step.value(QStringLiteral("operatorSkipped")).toBool(),
+                "YASM skip was not recorded as incomplete");
+    }
 }
 
 #endif
@@ -2321,6 +2439,10 @@ int main(int argc, char** argv)
         }
         if (application.arguments().contains(QStringLiteral("--power-limits"))) {
             testSupplyLimits();
+            return 0;
+        }
+        if (application.arguments().contains(QStringLiteral("--yasm-simulation"))) {
+            testYasmSimulation();
             return 0;
         }
         if (application.arguments().contains(QStringLiteral("--checkpoint-child"))) {

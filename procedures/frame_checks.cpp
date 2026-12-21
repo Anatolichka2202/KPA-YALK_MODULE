@@ -183,6 +183,7 @@ void YasmCheck::consume(const std::vector<uint16_t>& words, int group, int cycle
     const int ordinal = (cycle - 1) * 32 + group - 1;
     if (lastOrdinal_ >= 0 && ordinal != (lastOrdinal_ + 1) % 128) recent_.clear();
     lastOrdinal_ = ordinal;
+    ++groupsReceived_;
     // M16P1A22, 65536 слотов/с. Первый слот — третье слово группы,
     // затем каждое четвёртое. MAIN.v хранит десять бит ЯСМ в разрядах 10:1.
     for (std::size_t slot = 2; slot < words.size(); slot += 4) {

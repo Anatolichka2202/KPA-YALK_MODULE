@@ -9,11 +9,7 @@
 #include <utility>
 
 #ifdef BRP_WITH_RTL2
-#include <rtl2/access.h>
-#include <rtl2/bc.h>
-#include <rtl2/cash.h>
-#include <rtl2/config.h>
-#include <rtl2/errors.h>
+#include "rtl2_bridge/rtl2_abi.h"
 #endif
 
 namespace tu::hardware {
@@ -30,6 +26,22 @@ struct Mb2620Controller::Impl {
 
 #ifdef BRP_WITH_RTL2
     msp_DEVHANDLE device = msp_NOHANDLE;
+
+    bool ensureRuntime(QString* error)
+    {
+        if (runtimeStarted) return true;
+        if (brp_rtl2_abi_v1() != rtl2Layout()) {
+            if (error) *error = QStringLiteral("Несовместимый ABI моста RTL2. Проверьте версию SDK и DLL.");
+            return false;
+        }
+        const auto result = msp_Startup();
+        if (result != msp_NOERROR) {
+            if (error) *error = QStringLiteral("RTL2 msp_Startup(): ошибка %1.").arg(result);
+            return false;
+        }
+        runtimeStarted = true;
+        return true;
+    }
 #endif
 };
 
@@ -66,18 +78,11 @@ bool Mb2620Controller::enumerateDevices(QVector<Mb2620DeviceInfo>* devices, QStr
 
 #ifndef BRP_WITH_RTL2
     if (error) *error = QStringLiteral(
-        "Поддержка RTL2 не включена в сборку. На Windows задайте BRP_ENABLE_MB2620=ON и RTL2_ROOT.");
+        "Поддержка RTL2 не включена в сборку. На Windows задайте BRP_ENABLE_MB2620=ON, RTL2_ROOT и RTL2_BRIDGE_DIR.");
     return false;
 #else
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (!impl_->runtimeStarted) {
-        const auto result = msp_Startup();
-        if (result != msp_NOERROR) {
-            if (error) *error = QStringLiteral("RTL2 msp_Startup(): ошибка %1.").arg(result);
-            return false;
-        }
-        impl_->runtimeStarted = true;
-    }
+    if (!impl_->ensureRuntime(error)) return false;
 
     const int count = msp_GetNumberOfDevices();
     if (count < 0) {
@@ -117,7 +122,7 @@ bool Mb2620Controller::open(int deviceIndex, QString* error)
 #ifndef BRP_WITH_RTL2
     Q_UNUSED(deviceIndex);
     if (error) *error = QStringLiteral(
-        "Поддержка RTL2 не включена в сборку. На Windows задайте BRP_ENABLE_MB2620=ON и RTL2_ROOT.");
+        "Поддержка RTL2 не включена в сборку. На Windows задайте BRP_ENABLE_MB2620=ON, RTL2_ROOT и RTL2_BRIDGE_DIR.");
     return false;
 #else
     std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -125,14 +130,7 @@ bool Mb2620Controller::open(int deviceIndex, QString* error)
         if (error) *error = QStringLiteral("MB26.20 уже открыт.");
         return false;
     }
-    if (!impl_->runtimeStarted) {
-        const auto startup = msp_Startup();
-        if (startup != msp_NOERROR) {
-            if (error) *error = QStringLiteral("RTL2 msp_Startup(): ошибка %1.").arg(startup);
-            return false;
-        }
-        impl_->runtimeStarted = true;
-    }
+    if (!impl_->ensureRuntime(error)) return false;
 
     msp_DeviceInfoEx info{};
     auto result = msp_GetDeviceInfoEx(deviceIndex, &info);

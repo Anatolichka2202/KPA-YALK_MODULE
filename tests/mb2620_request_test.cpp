@@ -4,6 +4,10 @@
 #include <cstdlib>
 #include <iostream>
 
+#ifdef BRP_WITH_RTL2
+#include "hardware/rtl2_bridge/rtl2_abi.h"
+#endif
+
 using tu::hardware::Mb2620Controller;
 using tu::hardware::Mb2620MessageProfile;
 using tu::hardware::Mb2620MessageRequest;
@@ -20,6 +24,16 @@ void require(bool condition, const char* message)
 
 int main()
 {
+#ifdef BRP_WITH_RTL2
+    require(brp_rtl2_abi_v1() == tu::hardware::rtl2Layout(), "GCC/MSVC RTL2 ABI mismatch");
+    // Формируем структуру в памяти через DLL. Контроллер и шина в тесте не используются.
+    msp_Message message{};
+    msp_WORD sampleWords[] = {0x1234, 0xABCD};
+    require(msp_BCtoRT(&message, 1, 3, 2, sampleWords, msp_BCCW_CHANNEL_A) != nullptr
+            && message.dataWordCount == 2 && message.Data[0] == sampleWords[0]
+            && message.Data[1] == sampleWords[1], "RTL2 DLL did not populate the caller's message");
+    std::cout << "RTL2 DLL ABI and in-memory message verified\n";
+#endif
     Mb2620MessageRequest request;
     request.remoteTerminal = 1;
     request.subaddress = 3;
