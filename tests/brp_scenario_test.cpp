@@ -1734,6 +1734,38 @@ void testYasmSimulation()
 }
 
 #endif
+
+void testYasmCounterScope()
+{
+    const QTemporaryDir reports;
+    require(reports.isValid(), "YASM counter report directory could not be created");
+    qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
+    BrpTuWindow window(true);
+    window.show();
+    auto* mode = window.findChild<QComboBox*>(BRP_ENABLE_MANUAL_TESTS ? "brpRunMode" : "brpOperatorRunMode");
+    auto* serial = window.findChild<QLineEdit*>("tuManualSerial");
+    require(mode && serial && mode->findData(2) >= 0, "standalone YASM route is missing");
+    mode->setCurrentIndex(mode->findData(2));
+    serial->setText(QStringLiteral("YASM-COUNTER-SIM"));
+    action(window, "tuStandAction")->click();
+    auto* detail = window.findChild<QLabel*>("tuReadyDetail");
+    require(detail && detail->text().contains(QStringLiteral("М2620")), "wizard did not include М2620");
+    action(window, "tuStartAction")->click();
+    auto* operatorEntry = window.findChild<QLineEdit*>("tuCompletionOperator");
+    require(operatorEntry && waitUntil([&] { return operatorEntry->isVisible(); }, 20000),
+            "standalone YASM did not reach the successful completion screen");
+    const auto files = QDir(reports.path()).entryInfoList({QStringLiteral("TU_*.json")}, QDir::Files);
+    require(files.size() == 1, "standalone YASM did not save a report");
+    const auto report = QJsonDocument::fromJson(readText(files.first().absoluteFilePath()).toUtf8()).object();
+    const auto steps = report.value(QStringLiteral("steps")).toArray();
+    require(steps.size() == 2 && steps.at(0).toObject().value(QStringLiteral("id")) == QStringLiteral("rs485")
+        && steps.at(1).toObject().value(QStringLiteral("id")) == QStringLiteral("yasm")
+        && steps.at(0).toObject().value(QStringLiteral("verdict")) == QStringLiteral("OK")
+        && steps.at(1).toObject().value(QStringLiteral("verdict")) == QStringLiteral("OK"),
+        "standalone YASM report must contain the two counter results");
+    qunsetenv("TU_REPORT_DIR");
+}
+
 void testBaremetalCounter()
 {
     const QTemporaryDir reports;
@@ -2432,6 +2464,10 @@ int main(int argc, char** argv)
             testAdcPointRecovery();
             return 0;
         }
+        if (application.arguments().contains(QStringLiteral("--yasm-counter"))) {
+            testYasmCounterScope();
+            return 0;
+        }
 #if BRP_ENABLE_MANUAL_TESTS
         if (application.arguments().contains(QStringLiteral("--manual-hmi"))) {
             testWindow();
@@ -2443,6 +2479,7 @@ int main(int argc, char** argv)
         }
         if (application.arguments().contains(QStringLiteral("--yasm-simulation"))) {
             testYasmSimulation();
+            testYasmCounterScope();
             return 0;
         }
         if (application.arguments().contains(QStringLiteral("--checkpoint-child"))) {

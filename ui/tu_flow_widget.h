@@ -42,6 +42,7 @@ public:
     QString rs485Port() const;
     bool voltageAverageEnabled() const;
     bool powerLimitsSelected() const;
+    bool yasmCounterSelected() const;
     int testScope() const; // 0: весь БРП, 3/4: ячейка, -1: выбранные проверки.
     QStringList selectedTestAddresses() const;
 #if BRP_ENABLE_MANUAL_TESTS

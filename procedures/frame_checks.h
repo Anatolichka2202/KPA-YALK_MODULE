@@ -111,8 +111,7 @@ private:
     std::optional<unsigned> latestValue_;
 };
 
-// Входной тест ЯСМ выполняется на внешнем источнике. Здесь сверяются
-// известные коды, уже принятые по адресу МКО в кадре M16.
+// Сверка данных на адресе МКО в кадре M16 с ожидаемым воздействием.
 class YasmCheck {
 public:
     explicit YasmCheck(std::vector<unsigned> expected);
@@ -120,6 +119,7 @@ public:
     void consume(const std::vector<uint16_t>& words, int group, int cycle);
     bool passed() const { return passed_; }
     unsigned groupsReceived() const { return groupsReceived_; }
+    uint64_t idleSlots() const { return idleSlots_; }
     std::vector<unsigned> trace() const { return {recent_.begin(), recent_.end()}; }
 
 private:
@@ -128,6 +128,7 @@ private:
     std::deque<unsigned> recent_;
     int lastOrdinal_ = -1;
     unsigned groupsReceived_ = 0;
+    uint64_t idleSlots_ = 0;
     bool passed_ = false;
 };
 

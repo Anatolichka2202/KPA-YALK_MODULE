@@ -188,6 +188,11 @@ void YasmCheck::consume(const std::vector<uint16_t>& words, int group, int cycle
     // затем каждое четвёртое. MAIN.v хранит десять бит ЯСМ в разрядах 10:1.
     for (std::size_t slot = 2; slot < words.size(); slot += 4) {
         unsigned code = (words[slot] >> 1) & counterLimit;
+        // 341 (0x155) — допустимый заполнитель между данными счётчика ЯСМ.
+        if (code == 341 && !alternate_.empty()) {
+            ++idleSlots_;
+            continue;
+        }
         if (!alternate_.empty()) {
             // main_fifo.v ЯСМ: бит 0 отмечает командное слово (также он
             // установлен в некоторых словах), биты 9:2 несут байт данных.

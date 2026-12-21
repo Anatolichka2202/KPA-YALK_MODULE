@@ -91,7 +91,7 @@ void testYasmLpiPayload()
     std::vector<std::vector<uint16_t>> groups;
     for (const auto wordCount : {32, 32, 16}) {
         // Служебные слоты между данными должны быть исключены при сравнении.
-        auto& group = groups.emplace_back(groupWords, 2);
+        auto& group = groups.emplace_back(groupWords, 341 << 1);
         std::size_t slot = 6;
         for (int i = 0; i < wordCount; ++i) {
             const auto word = static_cast<uint16_t>(0x4000 + expected.size());
@@ -100,6 +100,7 @@ void testYasmLpiPayload()
             group[slot + 4] = static_cast<uint16_t>((word >> 8) << 3);
             slot += 8;
         }
+        group[2] = 2;
     }
 
     auto complete = YasmCheck::fromBusWords(expected);
@@ -108,6 +109,12 @@ void testYasmLpiPayload()
     require(!complete.passed(), "YASM accepted an incomplete LPI payload");
     complete.consume(groups[2], 3, 1);
     require(complete.passed(), "YASM did not accept the complete synthetic LPI payload");
+    require(complete.idleSlots() > 0, "YASM did not count inter-message filler 341");
+
+    auto idleOnly = YasmCheck::fromBusWords(expected);
+    idleOnly.consume(std::vector<uint16_t>(groupWords, 341 << 1), 1, 1);
+    require(!idleOnly.passed() && idleOnly.idleSlots() == groupWords / 4,
+            "YASM treated filler without payload as a valid sequence");
 
     auto reordered = YasmCheck::fromBusWords(expected);
     reordered.consume(groups[1], 1, 1);

@@ -16,6 +16,7 @@
 #include "hardware/v7_exchange.h"
 #include "hardware/serial_tx_worker.h"
 #include "mb2620_panel.h"
+#include "tu/hardware/mb2620_profile.h"
 #include "miltech/yafk/data_processor.h"
 #if BRP_ENABLE_MANUAL_TESTS
 #include "metadata_service.h"
@@ -31,6 +32,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QInputDialog>
 #include <QMenu>
 #include <QMessageBox>
@@ -86,10 +88,12 @@ namespace {
 using namespace miltech::brp;
 using namespace orbita::stand;
 using tu::RunVerdict;
+using tu::hardware::Mb2620CounterProfile;
 
 constexpr int groupsPerSecond = 128;
 const auto rs485Address = QStringLiteral("M16P2");
 constexpr int counterTimeoutMs = 5000;
+const auto mb2620Equipment = QStringLiteral("М2620");
 constexpr double powerLimitLowV = 24.0;
 constexpr double powerLimitHighV = 35.0;
 constexpr double powerLimitNominalV = 27.0;
@@ -104,6 +108,7 @@ struct CaptureStopResult {
     std::optional<orbita::CaptureDiagnostics> decoderDiagnostics;
     QString timingTracePath;
     QString timingTraceError;
+    QString yasmTxError;
 };
 constexpr int captureTimeoutMs = 3000;
 
@@ -1209,12 +1214,79 @@ struct Readiness {
     YAML::Node profile;
     QString supplyDetail;
     QString stimulusDetail;
+    QString mb2620Error;
+    QString mb2620Detail;
     bool stimulusChecked = false;
     bool mainChecked = false;
     std::array<bool, 2> replacementConfirmed{false, false};
     bool powerIdentitiesResolved = false;
     std::optional<tu::hardware::IsdPreparedState::Baseline> confirmedIsdBaseline;
 };
+
+Mb2620CounterProfile loadManchesterProfile(const YAML::Node& stand)
+{
+    const auto node = stand["mb2620"];
+    Mb2620CounterProfile profile;
+    profile.serial = QString::fromStdString(node ? node["serial"].as<std::string>("784") : "784").trimmed();
+    if (profile.serial.isEmpty()) throw std::runtime_error("Укажите серийный номер М2620.");
+    const auto configured = node ? node["messages"] : YAML::Node{};
+    if (!configured || configured.IsNull()) {
+        // Проверенный стендовый шаблон из 128 слов. Повтор 005C входит в эталон.
+        constexpr std::array<quint16, 4> intervals{4700, 18800, 4000, 4500};
+        for (int i = 0; i < 4; ++i) {
+            tu::hardware::Mb2620MessageRequest request{1, 1, {}, true};
+            for (int j = 0; j < 32; ++j) {
+                const auto word = i * 32 + j;
+                request.dataWords.append(word == 0x5E ? 0x5C : word);
+            }
+            profile.messages.append({std::move(request), intervals[i]});
+        }
+        return profile;
+    }
+    const auto channel = node["channel"].as<std::string>();
+    if (!configured.IsSequence() || configured.size() != 4 || (channel != "A" && channel != "B"))
+        throw std::runtime_error("Для счётчика М2620 нужны канал A/B и четыре сообщения.");
+    for (const auto& message : configured) {
+        tu::hardware::Mb2620MessageRequest request{
+            node["rt_address"].as<int>(), node["subaddress"].as<int>(), {}, channel == "A"};
+        const auto payload = QString::fromStdString(message["words"].as<std::string>());
+        for (const auto& item : payload.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts)) {
+            bool ok = false;
+            const auto value = item.toUInt(&ok, 16);
+            if (!ok || value > 0xFFFF) throw std::runtime_error("Слова М2620 задаются в HEX, до FFFF.");
+            request.dataWords.append(static_cast<quint16>(value));
+        }
+        QString error;
+        if (!tu::hardware::Mb2620Controller::isValidRequest(request, &error))
+            throw std::runtime_error(error.toStdString());
+        const auto gap = message["interval_us"].as<int>();
+        const int minimum = std::max(200, 20 * (static_cast<int>(request.dataWords.size()) + 2) + 24);
+        if (gap < minimum || gap > 65535) throw std::runtime_error("Интервал сообщения М2620 вне допустимого диапазона.");
+        profile.messages.append({std::move(request), static_cast<quint16>(gap)});
+    }
+    YasmCheck::fromBusWords(profile.words());
+    return profile;
+}
+
+YAML::Node manchesterSettings(const Mb2620CounterProfile& profile)
+{
+    YAML::Node node;
+    node["serial"] = profile.serial.toStdString();
+    const auto& request = profile.messages.front().request;
+    node["rt_address"] = request.remoteTerminal;
+    node["subaddress"] = request.subaddress;
+    node["channel"] = request.channelA ? "A" : "B";
+    for (const auto& message : profile.messages) {
+        YAML::Node item;
+        item["interval_us"] = message.intervalUs;
+        QStringList words;
+        for (const auto word : message.request.dataWords)
+            words.append(QStringLiteral("%1").arg(word, 4, 16, QLatin1Char('0')).toUpper());
+        item["words"] = words.join(QLatin1Char(' ')).toStdString();
+        node["messages"].push_back(item);
+    }
+    return node;
+}
 
 struct BrpPowerProfile {
     tu::hardware::AkipConfig device;
@@ -1584,13 +1656,20 @@ PowerTelemetry readPowerTelemetry(const YAML::Node& profile, const QString& rs48
 
 Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString& host, const QString& rs485,
                      const std::optional<tu::hardware::AkipConfig>& unconfirmedDevice,
-                     bool baselineAlreadyConfirmed,
+                     bool baselineAlreadyConfirmed, const std::optional<Mb2620CounterProfile>& yasmProfile,
                      const std::function<void(const QString&)>& reportOperation)
 {
     Readiness result;
     const auto announce = [&reportOperation](const QString& operation) {
         if (reportOperation) reportOperation(operation);
     };
+    if (yasmProfile) {
+        announce(QStringLiteral("Обнаружение и проверка М2620"));
+        tu::hardware::Mb2620Controller controller;
+        if (!controller.openSerial(yasmProfile->serial, &result.mb2620Error)) return result;
+        result.mb2620Detail = QStringLiteral("М2620 · SN %1 · прошивка %2")
+            .arg(yasmProfile->serial, controller.firmwareVersion());
+    }
     announce(QStringLiteral("Проверка связи с ИСД"));
     try {
         tu::hardware::IsdRouter router({host.toStdString()});
@@ -1598,12 +1677,14 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
     } catch (const std::exception& exception) {
         result.errors[0] = QString::fromUtf8(exception.what());
     }
-    announce(QStringLiteral("Проверка вольтметра"));
-    try {
-        const auto reading = readMeter(root);
-        if (!reading.error.isEmpty()) result.errors[1] = reading.error;
-    } catch (const std::exception& exception) {
-        result.errors[1] = QString::fromUtf8(exception.what());
+    if (!yasmProfile) {
+        announce(QStringLiteral("Проверка вольтметра"));
+        try {
+            const auto reading = readMeter(root);
+            if (!reading.error.isEmpty()) result.errors[1] = reading.error;
+        } catch (const std::exception& exception) {
+            result.errors[1] = QString::fromUtf8(exception.what());
+        }
     }
     QString powerDiscoveryDiagnostic;
     announce(QStringLiteral("Проверка источников питания и состояния восстановления"));
@@ -1686,8 +1767,9 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
                 reportOperation, ensureIsdReset);
             result.powerIdentitiesResolved = true;
             // If identity was already known, readiness still establishes the
-            // baseline once. Unknown active is checked only after this step.
-            ensureIsdReset();
+            // baseline once for scenarios that use ISD outputs. A replacement
+            // check establishes its own baseline before applying a stimulus.
+            if (!yasmProfile) ensureIsdReset();
         } catch (const std::exception& error) {
             if (identifyingActive) {
                 result.stimulusChecked = true;
@@ -1960,6 +2042,20 @@ struct BrpTuWindow::Impl {
             yasmCodes->setText(example.join(QLatin1Char(' ')));
         }
         interfaceLayout->addWidget(yasmCodes);
+        yasmSettings = new QGroupBox(QStringLiteral("ЯСМ · настройки М2620"), interfaceBox);
+        yasmSettings->hide();
+        auto* yasmForm = new QFormLayout(yasmSettings);
+        yasmUseController = new QCheckBox(QStringLiteral("Передавать счётчик через М2620"), yasmSettings);
+        yasmForm->addRow(yasmUseController);
+        auto* setupYasm = new QPushButton(QStringLiteral("Настроить счётчик М2620…"), yasmSettings);
+        setupYasm->setObjectName(QStringLiteral("brpConfigureManchester"));
+        yasmForm->addRow(setupYasm);
+        QObject::connect(setupYasm, &QPushButton::clicked, &window, [this] { configureManchester(); });
+        yasmUseController->setEnabled(!simulation);
+        QObject::connect(yasmUseController, &QCheckBox::toggled, &window, [this](bool checked) {
+            yasmCodes->setVisible(!checked && selectedMode() == 1);
+        });
+        interfaceLayout->addWidget(yasmSettings);
         m8Addresses = new QLineEdit(interfaceBox);
         m8Addresses->setObjectName(QStringLiteral("brpM8Addresses"));
         m8Addresses->setPlaceholderText(QStringLiteral("Адреса M08… через пробел"));
@@ -2186,8 +2282,9 @@ struct BrpTuWindow::Impl {
             counterToCom->setVisible(false);
             experimentPanel->setVisible(index == 3);
             experimentText->setText(QStringLiteral("Ожидание пассивного приёма. Не формирует вердикты ТУ."));
-            yasmCodes->setVisible(index == 1);
-            graph->setVisible(index == 0);
+            yasmCodes->setVisible(index == 1 && !yasmUseController->isChecked());
+            yasmSettings->setVisible(index == 1 && !this->simulation);
+            graph->setVisible(index == 0 || index == 1);
             columns->setAlignment(interfaceBox, index == 0 ? Qt::Alignment{} : Qt::AlignTop);
             m8Addresses->setVisible(index >= 2);
             if (index >= 2) {
@@ -2486,6 +2583,8 @@ struct BrpTuWindow::Impl {
         refresh.stop();
         stopCounterTransmission();
         if (counterTxWorker) counterTxWorker->wait();
+        yasmTxStop.store(true);
+        if (yasmTx.isValid()) yasmTx.waitForFinished();
         powerMonitor.stop();
         if (manualHoldWatcher) {
             cancelManualHold.store(true);
@@ -2999,6 +3098,78 @@ struct BrpTuWindow::Impl {
         }));
     }
 
+    void configureManchester()
+    {
+        try {
+            std::string digest;
+            const auto stand = loadStand(root, &digest);
+            const auto profile = loadManchesterProfile(stand);
+            QDialog dialog(&window);
+            dialog.setWindowTitle(QStringLiteral("ЯСМ · конфигуратор счётчика М2620"));
+            dialog.resize(840, 420);
+            QVBoxLayout layout(&dialog);
+            QFormLayout form;
+            layout.addLayout(&form);
+            QLineEdit serial(profile.serial, &dialog);
+            QSpinBox terminal(&dialog), subaddress(&dialog);
+            terminal.setRange(0, 30);
+            subaddress.setRange(1, 30);
+            terminal.setValue(profile.messages.front().request.remoteTerminal);
+            subaddress.setValue(profile.messages.front().request.subaddress);
+            QComboBox channel(&dialog);
+            channel.addItems({QStringLiteral("A"), QStringLiteral("B")});
+            channel.setCurrentIndex(profile.messages.front().request.channelA ? 0 : 1);
+            form.addRow(QStringLiteral("Серийный номер"), &serial);
+            form.addRow(QStringLiteral("Адрес ОУ"), &terminal);
+            form.addRow(QStringLiteral("Подадрес"), &subaddress);
+            form.addRow(QStringLiteral("Канал"), &channel);
+            QTableWidget messages(4, 2, &dialog);
+            messages.setHorizontalHeaderLabels({QStringLiteral("Интервал, мкс"), QStringLiteral("Слова DATA, HEX")});
+            messages.horizontalHeader()->setStretchLastSection(true);
+            const auto initial = manchesterSettings(profile)["messages"];
+            for (int i = 0; i < messages.rowCount(); ++i) {
+                messages.setItem(i, 0, new QTableWidgetItem(QString::number(initial[i]["interval_us"].as<int>())));
+                messages.setItem(i, 1, new QTableWidgetItem(QString::fromStdString(initial[i]["words"].as<std::string>())));
+            }
+            layout.addWidget(&messages);
+            QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+            layout.addWidget(&buttons);
+            QObject::connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+            QObject::connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+                try {
+                    YAML::Node settings;
+                    settings["mb2620"]["serial"] = serial.text().trimmed().toStdString();
+                    settings["mb2620"]["rt_address"] = terminal.value();
+                    settings["mb2620"]["subaddress"] = subaddress.value();
+                    settings["mb2620"]["channel"] = channel.currentText().toStdString();
+                    for (int i = 0; i < messages.rowCount(); ++i) {
+                        YAML::Node item;
+                        item["interval_us"] = messages.item(i, 0)->text().trimmed().toStdString();
+                        item["words"] = messages.item(i, 1)->text().trimmed().toStdString();
+                        settings["mb2620"]["messages"].push_back(item);
+                    }
+                    loadManchesterProfile(settings);
+                    const auto path = root.filePath(QStringLiteral("data/stand_brp.yaml"));
+                    const auto expected = QByteArray::fromStdString(digest);
+                    const auto original = brp::ui::readProfileRevision(path, expected);
+                    auto updated = QString::fromUtf8(original);
+                    const QRegularExpression section(QStringLiteral("^mb2620:[^\\r\\n]*(?:\\r?\\n[ \t]+[^\\r\\n]*)*"),
+                                                     QRegularExpression::MultilineOption);
+                    const auto replacement = QString::fromStdString(YAML::Dump(settings));
+                    if (section.match(updated).hasMatch()) updated.replace(section, replacement);
+                    else updated += QLatin1Char('\n') + replacement + QLatin1Char('\n');
+                    brp::ui::saveProfileRevision(path, expected, updated.toUtf8());
+                    dialog.accept();
+                } catch (const std::exception& error) {
+                    QMessageBox::warning(&dialog, QStringLiteral("Настройки М2620"), QString::fromUtf8(error.what()));
+                }
+            });
+            dialog.exec();
+        } catch (const std::exception& error) {
+            QMessageBox::warning(&window, QStringLiteral("Настройки М2620"), QString::fromUtf8(error.what()));
+        }
+    }
+
     int selectedMode() const
     {
         return interfaceMode ? interfaceMode->currentIndex() : 0;
@@ -3007,6 +3178,7 @@ struct BrpTuWindow::Impl {
     int formalInterfaceMode() const
     {
         // Диагностический монитор M8/M16 не меняет исходный этап БРП-ТУ.
+        if (page->flow()->yasmCounterSelected()) return currentStage == 1 ? 1 : 0;
         return selectedMode() == 1 ? 1 : 0;
     }
 
@@ -3025,14 +3197,19 @@ struct BrpTuWindow::Impl {
         const auto stimulus = QStringLiteral("Генератор тестового напряжения");
         const auto adc = QStringLiteral("Е20-10");
         const auto config = QStringLiteral("Конфигурация");
-        flow->beginStandCheck(serialNumber, {connection, isd, meter, supply, stimulus, adc, config});
+        const bool counterYasm = flow->yasmCounterSelected();
+        QStringList equipment{connection, isd, supply, stimulus, adc, config};
+        if (counterYasm) equipment.insert(1, mb2620Equipment);
+        else equipment.insert(2, meter);
+        flow->beginStandCheck(serialNumber, equipment);
         QString error;
         const int mode = formalInterfaceMode();
+        discoveredYasmProfile.reset();
         // Временный флаг до завершения стендовой проверки ЯСМ. Удалить вместе с конфигурацией.
         try {
             const auto profile = loadStand(root);
             const auto scenario = profile["scenario"];
-            skipYasm = scenario ? scenario["skip_yasm"].as<bool>(false) : false;
+            skipYasm = !counterYasm && scenario && scenario["skip_yasm"].as<bool>(false);
         } catch (const std::exception& exception) {
             flow->setEquipmentStatus(config, false, QString::fromUtf8(exception.what()));
             return;
@@ -3041,7 +3218,7 @@ struct BrpTuWindow::Impl {
             const auto selected = canonicalComPort(page->flow()->rs485Port());
             error = counterPortError(selected);
         }
-        if (error.isEmpty() && mode == 1 && !skipYasm && yasmCodes->text().trimmed().isEmpty())
+        if (error.isEmpty() && mode == 1 && !counterYasm && !skipYasm && yasmCodes->text().trimmed().isEmpty())
             error = QStringLiteral("Укажите ожидаемые коды ЯСМ.");
         else if (error.isEmpty() && (bridge || stoppingStream || powerWatcher || powerTelemetryWatcher
                  || preparingIsd || manualIsdBusy || bbPrBusy || checkingRecovery || probing || meterBusy))
@@ -3057,6 +3234,7 @@ struct BrpTuWindow::Impl {
             flow->setEquipmentStatus(supply, true);
             flow->setEquipmentStatus(stimulus, true);
             flow->setEquipmentStatus(adc, true);
+            if (counterYasm) flow->setEquipmentStatus(mb2620Equipment, true, QStringLiteral("М2620 — имитация"));
             flow->setEquipmentStatus(config, true, QStringLiteral("Имитация: профиль не изменяется"));
             return;
         }
@@ -3074,6 +3252,15 @@ struct BrpTuWindow::Impl {
         } catch (const std::exception& exception) {
             flow->setEquipmentStatus(config, false, QString::fromUtf8(exception.what()));
             return;
+        }
+        std::optional<Mb2620CounterProfile> yasmProfile;
+        if (counterYasm) {
+            try {
+                yasmProfile = loadManchesterProfile(profile);
+            } catch (const std::exception& exception) {
+                flow->setEquipmentStatus(mb2620Equipment, false, QString::fromUtf8(exception.what()));
+                return;
+            }
         }
         try {
             scenarioIsdHost = QString::fromStdString(profile["isd"]["host"].as<std::string>()).trimmed();
@@ -3098,11 +3285,20 @@ struct BrpTuWindow::Impl {
             if (!watcher->isFinished()) page->flow()->setCurrentPreparationOperation(operation);
         });
         QObject::connect(watcher, &QFutureWatcherBase::finished, &window,
-                         [this, watcher, host, isd, meter, supply, stimulus, adc, config, standDigest] {
+                         [this, watcher, host, isd, meter, supply, stimulus, adc, config, standDigest, yasmProfile] {
             const auto result = watcher->result();
             watcher->deleteLater();
             probing = false;
             page->flow()->setCurrentPreparationOperation({});
+            if (yasmProfile) {
+                page->flow()->setEquipmentStatus(mb2620Equipment, result.mb2620Error.isEmpty(),
+                    result.mb2620Error.isEmpty() ? result.mb2620Detail : result.mb2620Error);
+                if (!result.mb2620Error.isEmpty()) {
+                    updateCaptureControls();
+                    return;
+                }
+                discoveredYasmProfile = yasmProfile;
+            }
             if (!result.errors[0].isEmpty()) invalidateIsdPreparation();
             else if (result.confirmedIsdBaseline) {
                 preparedIsdState.confirm(host.toStdString(), *result.confirmedIsdBaseline);
@@ -3138,14 +3334,14 @@ struct BrpTuWindow::Impl {
         });
         watcher->setFuture(QtConcurrent::run([host, root = root, profile, rs485 = flow->rs485Port(),
                                              unconfirmedDevice = unconfirmedPowerDevice,
-                                             baselineAlreadyConfirmed](QPromise<Readiness>& promise) {
+                                             baselineAlreadyConfirmed, yasmProfile](QPromise<Readiness>& promise) {
             promise.setProgressRange(0, 256);
             int stage = 0;
             const auto reportOperation = [&promise, &stage](const QString& operation) {
                 promise.setProgressValueAndText(++stage, operation);
             };
             promise.addResult(probeStand(root, profile, host, rs485, unconfirmedDevice,
-                                        baselineAlreadyConfirmed, reportOperation));
+                                        baselineAlreadyConfirmed, yasmProfile, reportOperation));
         }));
     }
 
@@ -3155,13 +3351,16 @@ struct BrpTuWindow::Impl {
             || powerTelemetryWatcher || preparingIsd || manualIsdBusy || bbPrBusy
             || checkingRecovery || probing || meterBusy) return;
         const bool includePowerLimits = BRP_ENABLE_MANUAL_TESTS && page->flow()->powerLimitsSelected();
-        const int scope = includePowerLimits ? 0 : page->flow()->testScope();
+        const bool counterYasm = page->flow()->yasmCounterSelected();
+        const int scope = counterYasm ? -2 : includePowerLimits ? 0 : page->flow()->testScope();
         const auto selectedAddresses = page->flow()->selectedTestAddresses();
         if (scope == -1 && selectedAddresses.isEmpty()) return;
         if (!simulation) {
             try {
                 if (!discoveredStand.IsMap())
                     throw std::runtime_error("Сначала выполните обнаружение оборудования.");
+                if (counterYasm && !discoveredYasmProfile)
+                    throw std::runtime_error("Сначала подтвердите подключение М2620 в мастере.");
                 runPowerProfile = loadPowerProfile(discoveredStand, page->flow()->rs485Port());
                 if (includePowerLimits && (runPowerProfile->external
                     || runPowerProfile->voltage != powerLimitNominalV
@@ -3238,6 +3437,14 @@ struct BrpTuWindow::Impl {
         if (powerLimitsRun) {
             run.scenarioId += ".power_limits";
             run.scenarioTitle = simulation ? "Имитация · питание 24–35 В" : "Питание БРП · 24–35 В";
+        } else if (counterYasm) {
+            run.scenarioId += ".yasm_counter";
+            run.scenarioTitle = simulation ? "Имитация · ЯСМ" : "ЯСМ · п. 3.2.1.12";
+            if (discoveredYasmProfile) {
+                run.configuration.emplace("mb2620_serial", discoveredYasmProfile->serial.toStdString());
+                run.configuration.emplace("mb2620_settings_sha256",
+                    sha256(QByteArray::fromStdString(YAML::Dump(manchesterSettings(*discoveredYasmProfile)))));
+            }
         } else if (scope == -1) {
             run.scenarioId += ".selected";
             run.scenarioTitle += " · Выборочный инженерный прогон (не весь БРП)";
@@ -3251,12 +3458,26 @@ struct BrpTuWindow::Impl {
             + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz_"))
             + QUuid::createUuid().toString(QUuid::Id128).left(8)).toStdString();
         run.steps.push_back({yasmMode ? "yasm" : "rs485",
-            yasmMode ? "ЯСМ · сверка внешнего теста"
+            counterYasm ? "RS-485" : yasmMode ? "ЯСМ · сверка внешнего теста"
                 : BRP_COUNTER_BAREMETAL ? "RS-485 · пила 0…N" : "RS-485 · счётчик 0–1023", input->requirement});
-        if (yasmMode) run.steps.back().equipmentGroup = "ЯСМ";
-        run.steps.push_back({"isd_off", "Сброс ИСД · ЦАП OFF", {}});
-        run.steps.push_back({"m16_coverage", "M16 · наличие адресов БРП",
-            "3.2.1.6–3.2.1.13"});
+        run.steps.back().equipmentGroup = "ЯСМ";
+        if (counterYasm) {
+            const auto manchester = std::find_if(checks.begin(), checks.end(), [](const auto& check) {
+                return check.number == 13;
+            });
+            if (manchester == checks.end()) {
+                standPowerLock.reset();
+                page->flow()->setEquipmentStatus(QStringLiteral("Конфигурация"), false,
+                    QStringLiteral("В настройках отсутствует подпункт «Манчестер»."));
+                return;
+            }
+            run.steps.push_back({"yasm", "Манчестер", manchester->requirement});
+            run.steps.back().equipmentGroup = "ЯСМ";
+        } else {
+            run.steps.push_back({"isd_off", "Сброс ИСД · ЦАП OFF", {}});
+            run.steps.push_back({"m16_coverage", "M16 · наличие адресов БРП",
+                "3.2.1.6–3.2.1.13"});
+        }
         voltagePoints.clear();
         pointTargets.clear();
         digitalExpectations.clear();
@@ -3368,6 +3589,7 @@ struct BrpTuWindow::Impl {
         equipmentFaultPaused = false;
         forcedOkActive = false;
         page->beginRun(run);
+        if (counterYasm) page->showYasmCounters();
         powerMonitor.start(1000);
         page->setStage(0, QString::fromStdString(run.steps.front().title),
             yasmMode ? QStringLiteral("Последовательность ЯСМ в M16P1A22")
@@ -3703,6 +3925,8 @@ struct BrpTuWindow::Impl {
             currentStage = -1;
             endSession(QStringLiteral("Сбор кадров завершён."));
             finishScenario();
+        } else if (currentStage == 1 && page->flow()->yasmCounterSelected()) {
+            startManchesterStage();
         } else if (currentStage == 1) {
             page->setStage(currentStage, QStringLiteral("Подготовка стенда · ИСД OFF"),
                 QStringLiteral("Общий план · телеметрия во время сброса ИСД"), QStringLiteral("код"),
@@ -3997,7 +4221,9 @@ struct BrpTuWindow::Impl {
     void commitStage(RunVerdict result, const QString& detail, std::vector<tu::MeasurementResult> measurements,
                      bool skipped, bool continueAfterFail)
     {
-        if (currentStage < 2 && result != RunVerdict::Ok) {
+        if (currentStage < 2 && result != RunVerdict::Ok
+            && !(currentStage == 0 && page->flow()->yasmCounterSelected()
+                 && (result == RunVerdict::Fail || result == RunVerdict::Incomplete))) {
             endSession(detail, result);
             return;
         }
@@ -5384,6 +5610,17 @@ struct BrpTuWindow::Impl {
 #endif
             const auto config = !simulation
                 ? (interfaceForScenario && discoveredStand.IsMap() ? discoveredStand : loadStand(root)) : YAML::Node{};
+            std::optional<Mb2620CounterProfile> txProfile;
+            if (!simulation && yasmMode) {
+                if (interfaceForScenario && page->flow()->yasmCounterSelected()) {
+                    if (!discoveredYasmProfile) throw std::runtime_error("М2620 не проверен мастером.");
+                    txProfile = discoveredYasmProfile;
+                } else if (!interfaceForScenario && yasmUseController && yasmUseController->isChecked()) {
+                    txProfile = loadManchesterProfile(config);
+                }
+            }
+            yasmUsesController = txProfile.has_value();
+            yasmTxFence.reset();
             passiveCounter = (!simulation && BRP_COUNTER_BAREMETAL && !yasmMode && !m8Mode)
                 || (simulateBaremetal && (streamMode == 0 || streamMode == 3));
             const bool monitorCounter = passiveCounter && streamMode == 3;
@@ -5395,14 +5632,20 @@ struct BrpTuWindow::Impl {
             double sampleRate = 10'000'000;
             if (yasmMode && !(interfaceForScenario && skipYasm)) {
                 std::vector<unsigned> expected;
-                for (const auto& item : yasmCodes->text().split(QRegularExpression(QStringLiteral("\\s+")),
+                if (txProfile) {
+                    yasm = YasmCheck::fromBusWords(txProfile->words());
+                } else if (simulation && interfaceForScenario && page->flow()->yasmCounterSelected()) {
+                    yasm.emplace(std::vector<unsigned>(simulatedYasmPattern.begin(), simulatedYasmPattern.end()));
+                } else {
+                    for (const auto& item : yasmCodes->text().split(QRegularExpression(QStringLiteral("\\s+")),
                                                               Qt::SkipEmptyParts)) {
-                    bool ok = false;
-                    const auto value = item.toUInt(&ok, 16);
-                    if (!ok) throw std::runtime_error("Коды внешнего теста ЯСМ задаются в HEX");
-                    expected.push_back(value);
+                        bool ok = false;
+                        const auto value = item.toUInt(&ok, 16);
+                        if (!ok) throw std::runtime_error("Коды внешнего теста ЯСМ задаются в HEX");
+                        expected.push_back(value);
+                    }
+                    yasm.emplace(std::move(expected));
                 }
-                yasm.emplace(std::move(expected));
             }
             const auto counterPort = sendCounter ? selectedPort() : QString{};
             if (sendCounter) {
@@ -5611,6 +5854,7 @@ struct BrpTuWindow::Impl {
                 if (interfaceForScenario || coverageActive || (yasm && !gatePassed)) acquisitionFault = detail;
             });
             if (!bridge->start()) throw std::runtime_error(bridge->lastError());
+            if (txProfile) startManchesterTransmission(std::move(*txProfile));
             if (start) start->setEnabled(false);
             if (stop) stop->setEnabled(true);
             if (port) port->setEnabled(false);
@@ -5618,6 +5862,7 @@ struct BrpTuWindow::Impl {
             if (counterToCom) counterToCom->setEnabled(false);
             if (interfaceMode) interfaceMode->setEnabled(false);
             if (yasmCodes) yasmCodes->setEnabled(false);
+            if (yasmSettings) yasmSettings->setEnabled(false);
             if (m8Addresses) m8Addresses->setEnabled(false);
             if (profileBar) profileBar->setEnabled(false);
             if (m8Invert) m8Invert->setEnabled(false);
@@ -5625,7 +5870,8 @@ struct BrpTuWindow::Impl {
             if (interfaceForScenario) page->setBoardTime(QStringLiteral("Бортовое время · ожидание маркера M16"));
             else if (manualBoardTime) manualBoardTime->setText(QStringLiteral("Бортовое время · ожидание приёма"));
             if (status) status->setText(monitor ? QStringLiteral("Ожидание синхронизации Орбиты") : yasmMode
-                ? QStringLiteral("Ожидание кодов внешнего теста ЯСМ в M16P1A22")
+                ? (yasmUsesController ? QStringLiteral("М2620 · подготовка передачи счётчика")
+                                      : QStringLiteral("Ожидание кодов ЯСМ в M16P1A22"))
                 : QStringLiteral("Ожидание двух непрерывных периодов счётчика 0–1023"));
             gateClock.start();
             refresh.start(60);
@@ -5637,6 +5883,48 @@ struct BrpTuWindow::Impl {
         } catch (const std::exception& error) {
             endSession(QStringLiteral("Запуск не выполнен: %1").arg(QString::fromUtf8(error.what())));
         }
+    }
+
+    void startManchesterStage()
+    {
+        try {
+            const auto expected = simulation
+                ? YasmCheck({simulatedYasmPattern.begin(), simulatedYasmPattern.end()})
+                : YasmCheck::fromBusWords(discoveredYasmProfile.value().words());
+            {
+                std::lock_guard<std::mutex> lock(dataMutex);
+                streamMode = 1;
+                observeCounter = false;
+                passiveCounter = false;
+                yasmUsesController = !simulation;
+                yasmTxFence.reset();
+                yasm = expected;
+                gatePassed = false;
+            }
+            page->setStage(currentStage, QStringLiteral("Манчестер"), QStringLiteral("M16P1A22"),
+                           QStringLiteral("код"), QStringLiteral("Манчестер"));
+            gateClock.restart();
+            setProgress(QStringLiteral("Манчестер · ожидание последовательности в M16P1A22."));
+            if (!simulation) startManchesterTransmission(*discoveredYasmProfile);
+        } catch (const std::exception& error) {
+            endSession(QStringLiteral("Манчестер: %1").arg(QString::fromUtf8(error.what())));
+        }
+    }
+
+    void startManchesterTransmission(Mb2620CounterProfile profile)
+    {
+        yasmTxStop.store(false);
+        yasmTxStarted.store(false);
+        appendLog(QStringLiteral("ЯСМ · М2620 SN %1 · %2 сообщений")
+            .arg(profile.serial).arg(profile.messages.size()));
+        yasmTx = QtConcurrent::run([this, profile = std::move(profile)] {
+            QString error;
+            tu::hardware::Mb2620Controller controller;
+            if (!yasmTxStop.load() && controller.openSerial(profile.serial, &error))
+                controller.transmitFrame(profile.messages, counterTimeoutMs + 2000, yasmTxStop,
+                    [this] { yasmTxStarted.store(true); }, &error);
+            return error;
+        });
     }
 
     void stopCounterTransmission() noexcept
@@ -5702,7 +5990,8 @@ struct BrpTuWindow::Impl {
                 frames.window = {};
             }
         }
-        if (yasm) yasm->consume(words, group, cycle);
+        if (yasm && (!yasmUsesController || (yasmTxFence && origin && *origin >= *yasmTxFence)))
+            yasm->consume(words, group, cycle);
         if (counterBurstFence && origin && *origin >= *counterBurstFence)
             counterFenceReady = true;
         if (observeCounter && (!counterBurstFence || !counterFenceReady)) {
@@ -6146,7 +6435,10 @@ struct BrpTuWindow::Impl {
         gateClock.restart();
         if (!recordStageEvent("ADC_POINT_RETRY", QStringLiteral("Получены свежие M16. Повторяется только текущий пункт."))) return;
         if (currentStage == 0) setProgress(QStringLiteral("Повтор проверки RS-485 по свежим кадрам."));
-        else if (currentStage == 1) startIsdPreparation();
+        else if (currentStage == 1 && page->flow()->yasmCounterSelected()) {
+            gatePassed = false;
+            setProgress(QStringLiteral("Повтор проверки «Манчестер» по свежим кадрам."));
+        } else if (currentStage == 1) startIsdPreparation();
         else if (currentStage == 2) beginCoverage();
         else if (powerLimitsRun) {
             powerLimitOutcome.clear();
@@ -6578,29 +6870,63 @@ struct BrpTuWindow::Impl {
 
         if (!gatePassed && streamMode != 3) {
             const bool yasmMode = yasm.has_value();
+            if (yasmMode && yasmUsesController) {
+                if (yasmTx.isValid() && yasmTx.isFinished()) {
+                    const auto error = yasmTx.result();
+                    yasmTx = {};
+                    if (!error.isEmpty()) {
+                        endSession(QStringLiteral("Ошибка М2620: %1").arg(error));
+                        return;
+                    }
+                }
+                if (yasmTxStarted.exchange(false)) {
+                    {
+                        std::lock_guard<std::mutex> lock(dataMutex);
+                        yasmTxFence = source->freshSampleFence();
+                    }
+                    if (!yasmTxFence) {
+                        endSession(QStringLiteral("ЯСМ: не удалось установить границу свежих отсчётов M16."));
+                        return;
+                    }
+                    gateClock.restart();
+                    const auto detail = QStringLiteral("М2620 передаёт счётчик · ожидание M16P1A22");
+                    if (status) status->setText(detail);
+                    setProgress(detail);
+                }
+            }
             std::vector<unsigned> trace;
             std::optional<unsigned> sawMaximum;
             unsigned yasmGroups = 0;
+            uint64_t yasmIdle = 0;
             {
                 std::lock_guard<std::mutex> lock(dataMutex);
                 if (!acquisitionFault.isEmpty()) return;
                 // Не переходим к следующему этапу, пока worker не освободил COM.
                 if (!yasmMode && counter.passed() && !counterTransmissionStopped()) return;
+                if (yasmMode && yasmUsesController && yasm->passed() && yasmTx.isValid()) {
+                    yasmTxStop.store(true);
+                    return;
+                }
                 gatePassed = yasmMode ? yasm->passed() : counter.passed()
                     && (!passiveCounter || std::chrono::steady_clock::now() - monitorCounterUpdatedAt < std::chrono::seconds(1));
                 if (gatePassed) counterGateActive = false;
                 trace = yasmMode ? yasm->trace() : counter.trace();
-                if (yasmMode) yasmGroups = yasm->groupsReceived();
+                if (yasmMode) {
+                    yasmGroups = yasm->groupsReceived();
+                    yasmIdle = yasm->idleSlots();
+                }
                 if (passiveCounter) sawMaximum = counter.sawMaximum();
             }
             const QVector<double> series(trace.begin(), trace.end());
-            if (currentStage == 0) page->setSeries(series);
-            if (!yasmMode && graph) graph->setSeries(series);
+            const bool yasmBlock = interfaceForScenario && page->flow()->yasmCounterSelected();
+            if (currentStage == 0 || (yasmBlock && currentStage == 1)) page->setSeries(series);
+            if (yasmBlock && !trace.empty()) page->setYasmCounterValue(yasmMode, trace.back());
+            if (graph) graph->setSeries(series);
             if (gatePassed) {
                 if (!yasmMode && !passiveCounter) stopCounterTransmission();
                 const auto result = yasmMode
-                    ? QStringLiteral("ЯСМ: полученная последовательность совпала с эталоном. Групп M16: %1.")
-                        .arg(yasmGroups)
+                    ? QStringLiteral("ЯСМ: полученная последовательность совпала с эталоном. Групп M16: %1. Слотов с кодом 341: %2.")
+                        .arg(yasmGroups).arg(yasmIdle)
                     : passiveCounter ? QStringLiteral("RS-485 RX · M16P2: два периода подтверждены.")
                     : QStringLiteral("RS-485: получены два непрерывных периода счётчика. Передача счётчика прекращена, приём M16 продолжается.");
                 const auto message = simulation ? QStringLiteral("Имитатор. ") + result : result;
@@ -6613,16 +6939,21 @@ struct BrpTuWindow::Impl {
                     sequence.verdict = RunVerdict::Ok;
                     if (sawMaximum) sequence.attributes["observed_max"] = std::to_string(*sawMaximum);
                     completeStage(RunVerdict::Ok, message, {std::move(sequence)});
-                } else if (currentStage == 0) completeStage(RunVerdict::Ok, message);
+                } else if (currentStage == 0 || (yasmBlock && currentStage == 1)) {
+                    completeStage(RunVerdict::Ok, message);
+                }
                 updateCaptureControls();
             } else if (gateClock.elapsed() >= counterTimeoutMs) {
                 if (yasmMode) {
-                    const auto detail = yasmGroups == 0
+                    const auto detail = (yasmUsesController && !yasmTxFence)
+                        ? QStringLiteral("М2620: запуск передачи счётчика не подтверждён.")
+                        : yasmGroups == 0
                         ? QStringLiteral("ЯСМ: за %1 с для сверки не принято ни одной группы M16.")
                             .arg(counterTimeoutMs / 1000)
                         : QStringLiteral("ЯСМ: за %1 с эталон не найден. Групп M16: %2.")
                             .arg(counterTimeoutMs / 1000).arg(yasmGroups);
-                    endSession(detail, RunVerdict::Fail);
+                    endSession(detail + QStringLiteral(" Слотов с кодом 341: %1.").arg(yasmIdle),
+                        yasmUsesController && !yasmTxFence ? RunVerdict::Error : RunVerdict::Fail);
                     return;
                 }
                 QString counterDetail;
@@ -6641,7 +6972,14 @@ struct BrpTuWindow::Impl {
                 const auto detail = inputIncomplete
                     ? QStringLiteral("RS-485: проверка пилы не выполнена.") + counterDetail
                     : QStringLiteral("RS-485: за 5 с не получены два непрерывных периода.") + counterDetail;
-                endSession(detail, inputIncomplete ? RunVerdict::Incomplete : RunVerdict::Fail);
+                if (yasmBlock && currentStage == 0) {
+                    pendingCounterPort.clear();
+                    stopCounterTransmission();
+                    gatePassed = true;
+                    completeStage(inputIncomplete ? RunVerdict::Incomplete : RunVerdict::Fail, detail);
+                } else {
+                    endSession(detail, inputIncomplete ? RunVerdict::Incomplete : RunVerdict::Fail);
+                }
             }
             return;
         }
@@ -7315,6 +7653,7 @@ struct BrpTuWindow::Impl {
         refresh.stop();
         pendingCounterPort.clear();
         stopCounterTransmission();
+        yasmTxStop.store(true);
         if (!preserveStand) powerMonitor.stop();
         // Ожидание завершения тракта 10 Мвыб/с идёт в рабочем потоке.
         // Источник, декодер и адаптер остаются живы до конца остановки.
@@ -7349,6 +7688,13 @@ struct BrpTuWindow::Impl {
                     const auto result = watcher->result();
                     const auto& powerError = result.powerError;
                     adcStopError = result.adcError;
+                    if (!result.yasmTxError.isEmpty()) {
+                        const auto detail = QStringLiteral("М2620: %1").arg(result.yasmTxError);
+                        appendLog(detail);
+                        if (finalizeAfterStop)
+                            run.events.push_back({std::chrono::system_clock::now(), "yasm", "MB2620_STOP",
+                                detail.toStdString(), RunVerdict::Error});
+                    }
                     if (const auto& stats = result.adcDiagnostics) {
                         const auto detail = QStringLiteral("Е20-10: максимальные интервалы, мкс · ReadData %1 · callback %2 · запрос FIFO %3. "
                             "Опросов FIFO %4 · максимум %5/%6 байт · переполнений %7.")
@@ -7450,7 +7796,8 @@ struct BrpTuWindow::Impl {
             watcher->setFuture(QtConcurrent::run(
                 [oldBridge = std::move(oldBridge), oldDecoder = std::move(oldDecoder),
                  oldSource = std::move(oldSource), device = std::move(device),
-                 lastPowerRead = std::move(lastPowerRead), tx = counterTxWorker.get(), timingName]() mutable {
+                 lastPowerRead = std::move(lastPowerRead), tx = counterTxWorker.get(), timingName,
+                 mb2620 = std::exchange(yasmTx, QFuture<QString>{})]() mutable {
                     if (lastPowerRead.isValid()) lastPowerRead.waitForFinished();
                     auto powerError = device ? stopBrpPower(*device) : QString{};
                     if (device && powerError.isEmpty()) {
@@ -7471,7 +7818,8 @@ struct BrpTuWindow::Impl {
                     oldBridge.reset();
                     oldDecoder.reset();
                     oldSource.reset();
-                    CaptureStopResult result{powerError, adcError, diagnostics, decoderDiagnostics, {}, {}};
+                    CaptureStopResult result{powerError, adcError, diagnostics, decoderDiagnostics, {}, {},
+                        mb2620.isValid() ? mb2620.result() : QString{}};
                     if (!timingTrace.batches.empty()) {
                         try { result.timingTracePath = saveBatchTiming(timingTrace, timingName); }
                         catch (const std::exception& error) { result.timingTraceError = QString::fromUtf8(error.what()); }
@@ -7544,6 +7892,7 @@ struct BrpTuWindow::Impl {
         if (counterToCom) counterToCom->setEnabled(true);
         if (interfaceMode) interfaceMode->setEnabled(true);
         if (yasmCodes) yasmCodes->setEnabled(true);
+        if (yasmSettings) yasmSettings->setEnabled(true);
         if (m8Addresses) m8Addresses->setEnabled(true);
         if (profileBar) profileBar->setEnabled(true);
         if (m8Invert) m8Invert->setEnabled(true);
@@ -7684,6 +8033,8 @@ struct BrpTuWindow::Impl {
     QComboBox *interfaceMode = nullptr, *port = nullptr, *checkList = nullptr,
               *channelList = nullptr, *expectedState = nullptr;
     QLineEdit *isdHost = nullptr, *yasmCodes = nullptr, *m8Addresses = nullptr;
+    QGroupBox* yasmSettings = nullptr;
+    QCheckBox* yasmUseController = nullptr;
     QComboBox* manualIsdRoute = nullptr;
     QComboBox* dryChannel = nullptr;
     QPushButton* dryTest = nullptr;
@@ -7807,6 +8158,11 @@ struct BrpTuWindow::Impl {
     double rawTrendGroupStart = 0.0;
     CounterCheck counter;
     std::optional<YasmCheck> yasm;
+    std::optional<Mb2620CounterProfile> discoveredYasmProfile;
+    std::optional<uint64_t> yasmTxFence;
+    QFuture<QString> yasmTx;
+    std::atomic_bool yasmTxStop{false}, yasmTxStarted{false};
+    bool yasmUsesController = false;
     bool observeCounter = false;
     bool monitorCounterActive = false;
     bool passiveCounter = false, counterExpired = false;

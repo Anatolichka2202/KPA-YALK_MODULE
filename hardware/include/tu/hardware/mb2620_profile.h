@@ -20,4 +20,11 @@ struct Mb2620MessageProfile {
                          QString* error = nullptr);
 };
 
+struct Mb2620CounterProfile {
+    QString serial;
+    QVector<Mb2620FrameMessage> messages;
+
+    std::vector<uint16_t> words() const;
+};
+
 } // namespace tu::hardware

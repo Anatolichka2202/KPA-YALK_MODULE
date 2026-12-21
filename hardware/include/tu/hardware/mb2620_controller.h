@@ -5,6 +5,8 @@
 #include <QVector>
 
 #include <cstdint>
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -25,6 +27,11 @@ struct Mb2620MessageRequest {
     int subaddress = 0;          // 1..30; 0 and 31 are mode-code fields.
     QVector<quint16> dataWords;  // 1..32 words.
     bool channelA = false;
+};
+
+struct Mb2620FrameMessage {
+    Mb2620MessageRequest request;
+    quint16 intervalUs = 0;
 };
 
 struct Mb2620TraceRecord {
@@ -49,6 +56,7 @@ public:
 
     bool enumerateDevices(QVector<Mb2620DeviceInfo>* devices, QString* error = nullptr);
     bool open(int deviceIndex, QString* error = nullptr);
+    bool openSerial(const QString& serial, QString* error);
     bool isOpen() const;
     QString deviceDescription() const;
     QString firmwareVersion() const;
@@ -57,10 +65,14 @@ public:
                   Mb2620TraceRecord* trace,
                   int timeoutMs = 1500,
                   QString* error = nullptr);
+    bool transmitFrame(const QVector<Mb2620FrameMessage>& messages, int timeoutMs,
+                       const std::atomic_bool& stop, const std::function<void()>& started,
+                       QString* error);
 
     void close() noexcept;
 
 private:
+    bool openDevice(int deviceIndex, const QString& serial, QString* error);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

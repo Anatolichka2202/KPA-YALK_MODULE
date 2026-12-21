@@ -35,6 +35,14 @@ bool fail(QString* error, const QString& message)
 
 } // namespace
 
+std::vector<uint16_t> Mb2620CounterProfile::words() const
+{
+    std::vector<uint16_t> result;
+    for (const auto& message : messages)
+        result.insert(result.end(), message.request.dataWords.begin(), message.request.dataWords.end());
+    return result;
+}
+
 bool Mb2620MessageProfile::isValid(QString* reason) const
 {
     if (name.trimmed().isEmpty())

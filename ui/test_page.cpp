@@ -492,6 +492,16 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
         discreteStatusLayout->addWidget(actualDiscrete, 1);
         stagePageLayout->addWidget(discreteStatus);
         discreteStatus->hide();
+        yasmCounters = makePanel(stagePage);
+        auto* countersLayout = new QHBoxLayout(yasmCounters);
+        rs485Counter = heading({}, 11, yasmCounters);
+        manchesterCounter = heading({}, 11, yasmCounters);
+        rs485Counter->setObjectName(QStringLiteral("brpRs485Counter"));
+        manchesterCounter->setObjectName(QStringLiteral("brpManchesterCounter"));
+        countersLayout->addWidget(rs485Counter, 1);
+        countersLayout->addWidget(manchesterCounter, 1);
+        stagePageLayout->addWidget(yasmCounters);
+        yasmCounters->hide();
         stagePageLayout->addWidget(plot, 1);
         livePlot = new HistoryPlot(stagePage);
         livePlot->setObjectName(QStringLiteral("brpLiveTrend"));
@@ -735,6 +745,9 @@ QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transpa
     QVector<int> tuRowForStep;
     QStringList tuRequirementForStep;
     QVector<TuStepState> tuStepResults;
+    QWidget* yasmCounters = nullptr;
+    QLabel* rs485Counter = nullptr;
+    QLabel* manchesterCounter = nullptr;
     HistoryPlot* plot = nullptr;
     HistoryPlot* livePlot = nullptr;
     QPushButton* showMeasurement = nullptr;
@@ -763,8 +776,23 @@ void TestPage::showFlow()
     impl_->pages->setCurrentWidget(impl_->tuFlow);
 }
 
+void TestPage::showYasmCounters()
+{
+    impl_->rs485Counter->setText(QStringLiteral("RS-485 · —"));
+    impl_->manchesterCounter->setText(QStringLiteral("Манчестер · —"));
+    impl_->yasmCounters->show();
+}
+
+void TestPage::setYasmCounterValue(bool manchester, unsigned value)
+{
+    auto* label = manchester ? impl_->manchesterCounter : impl_->rs485Counter;
+    const auto name = manchester ? QStringLiteral("Манчестер") : QStringLiteral("RS-485");
+    label->setText(QStringLiteral("%1 · %2").arg(name).arg(value));
+}
+
 void TestPage::beginRun(const tu::ScenarioRunResult& result)
 {
+    impl_->yasmCounters->hide();
     for (const auto& row : std::as_const(impl_->tuRows)) delete row.frame;
     impl_->tuRows.clear();
     while (auto* item = impl_->tuRequirementLayout->takeAt(0)) {

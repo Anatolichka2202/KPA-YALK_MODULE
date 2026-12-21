@@ -284,6 +284,7 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     runMode_->setObjectName(QStringLiteral("brpRunMode"));
     runMode_->addItem(QStringLiteral("Штатная проверка по ТУ"), false);
     runMode_->addItem(QStringLiteral("Питание БРП · 24–35 В"), true);
+    runMode_->addItem(QStringLiteral("ЯСМ · п. 3.2.1.12"), 2);
     modeLabel->setBuddy(runMode_);
     serialLayout->addWidget(modeLabel);
     serialLayout->addWidget(runMode_);
@@ -315,6 +316,15 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     serialLayout->addLayout(scopeRow);
     connect(editTestScope_, &QPushButton::clicked, this, &TuFlowWidget::editEngineeringTestSelection);
     connect(testScope_, &QComboBox::currentIndexChanged, this, [this] { updateSelectionAvailability(); });
+#else
+    auto* modeLabel = new QLabel(QStringLiteral("Проверка"), serialCard);
+    runMode_ = new QComboBox(serialCard);
+    runMode_->setObjectName(QStringLiteral("brpOperatorRunMode"));
+    runMode_->addItem(QStringLiteral("Весь БРП"), 0);
+    runMode_->addItem(QStringLiteral("ЯСМ · п. 3.2.1.12"), 2);
+    modeLabel->setBuddy(runMode_);
+    serialLayout->addWidget(modeLabel);
+    serialLayout->addWidget(runMode_);
 #endif
     serialCard->setStyleSheet(QStringLiteral(
         "#tuSerialEntry QPushButton#primary:disabled{background:#0e1e2c;color:#8ea6b7;border-color:#264257;}"
@@ -803,7 +813,7 @@ QString TuFlowWidget::selectedSerial() const
 void TuFlowWidget::updateSelectionAvailability()
 {
     check_->setEnabled(scenarioAvailable_ && !selectedSerial().isEmpty()
-        && (powerLimitsSelected() || testScope() != -1 || !selectedTestAddresses().isEmpty()));
+        && (powerLimitsSelected() || yasmCounterSelected() || testScope() != -1 || !selectedTestAddresses().isEmpty()));
 }
 
 void TuFlowWidget::updateReadiness()
@@ -862,6 +872,8 @@ void TuFlowWidget::updateReadiness()
             active.isEmpty() ? QStringLiteral("Генератор тестового напряжения — имитация") : active,
             simulated ? QStringLiteral("Настройки — имитация") : QStringLiteral("Настройки загружены")
         };
+        if (equipmentState_.contains(QStringLiteral("М2620")))
+            status.append(equipmentDetail_.value(QStringLiteral("М2620")));
         readinessProgressDetail_->hide();
     }
     const auto summary = status.join(QLatin1Char('\n'));
@@ -971,6 +983,7 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result, const QStrin
     if (scenario.endsWith(QStringLiteral(".yagr3"))) summary.append(QStringLiteral("Объём проверки — ЯГР-3"));
     if (scenario.endsWith(QStringLiteral(".yagr4"))) summary.append(QStringLiteral("Объём проверки — ЯГР-4"));
     if (scenario.endsWith(QStringLiteral(".selected"))) summary.append(QStringLiteral("Выборочный инженерный прогон"));
+    if (scenario.endsWith(QStringLiteral(".yasm_counter"))) summary.append(QStringLiteral("Объём проверки — ЯСМ"));
     summary.append(QStringLiteral("Пройдено этапов %1 из %2.").arg(passed).arg(result.steps.size()));
     if (warnings) summary.append(QStringLiteral("Выше ориентира 1 %, в допуске 1,5 % — %1.").arg(warnings));
     QString voltageValues;
@@ -1073,7 +1086,8 @@ void TuFlowWidget::showReport()
         ? QStringLiteral("БРП: SN %1 · имитация").arg(activeSerial_)
         : QStringLiteral("БРП: SN %1").arg(activeSerial_);
     if (result_.scenarioId.find(".yagr") != std::string::npos
-        || result_.scenarioId.find(".selected") != std::string::npos)
+        || result_.scenarioId.find(".selected") != std::string::npos
+        || result_.scenarioId.find(".yasm_counter") != std::string::npos)
         serial += QStringLiteral(" · ") + QString::fromStdString(result_.scenarioTitle);
     reportSerial_->setText(serial);
     reportOperator_->setText(QStringLiteral("Оператор: %1").arg(activeOperator_));
@@ -1160,7 +1174,12 @@ bool TuFlowWidget::voltageAverageEnabled() const
 
 bool TuFlowWidget::powerLimitsSelected() const
 {
-    return runMode_ && runMode_->currentData().toBool();
+    return runMode_ && runMode_->currentData().toInt() == 1;
+}
+
+bool TuFlowWidget::yasmCounterSelected() const
+{
+    return runMode_ && runMode_->currentData().toInt() == 2;
 }
 
 int TuFlowWidget::testScope() const
