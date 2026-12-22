@@ -4,9 +4,11 @@
 #include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
+#include <QTemporaryDir>
 #include <stdexcept>
 #include <yaml-cpp/yaml.h>
 
@@ -48,16 +50,19 @@ void migrateAddressSets(const QString& source, const QString& destination)
 #if BRP_ENABLE_MANUAL_TESTS
 void migrateDatabase(const QString& source, const QString& destination)
 {
-    save(destination, read(source));
+    QTemporaryDir scratch(QFileInfo(destination).absolutePath() + QStringLiteral("/.db-migration-XXXXXX"));
+    if (!scratch.isValid()) throw std::runtime_error("Cannot stage SQLite");
+    const auto snapshot = scratch.filePath(QStringLiteral("parameters.db"));
+    save(snapshot, read(source));
     for (const auto& suffix : {QStringLiteral("-wal"), QStringLiteral("-journal")}) {
         if (QFile::exists(source + suffix))
-            save(destination + suffix, read(source + suffix));
+            save(snapshot + suffix, read(source + suffix));
     }
     const auto name = QStringLiteral("brp-update");
     bool ok = false;
     {
         auto database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
-        database.setDatabaseName(destination);
+        database.setDatabaseName(snapshot);
         if (database.open()) {
             QSqlQuery query(database);
             ok = query.exec(QStringLiteral("PRAGMA user_version")) && query.next();
@@ -67,28 +72,60 @@ void migrateDatabase(const QString& source, const QString& destination)
                 query.exec(QStringLiteral("PRAGMA quick_check")) && query.next() &&
                 query.value(0).toString() == QStringLiteral("ok") && !query.next();
             query.finish();
+            ok = ok && query.exec(QStringLiteral(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('parameters','addresses')"))
+                && query.next() && query.value(0).toInt() == 2;
+            query.finish();
             ok = ok && (version == 1 || query.exec(QStringLiteral("PRAGMA user_version = 1")));
+            query.finish();
+            // Объединяем WAL с копией БД до публикации одного файла.
+            ok = ok && query.exec(QStringLiteral("PRAGMA journal_mode = DELETE")) && query.next()
+                && query.value(0).toString() == QStringLiteral("delete");
         }
     }
     QSqlDatabase::removeDatabase(name);
     if (!ok) throw std::runtime_error(destination.toStdString());
+    save(destination, read(snapshot));
 }
 #endif
+
+void preserve(const QDir& target, const QString& name, const QByteArray& contents)
+{
+    const auto archive = QStringLiteral(".brp-preserved");
+    if (!target.mkpath(archive)) throw std::runtime_error("Cannot retain previous BRP settings");
+    save(target.filePath(archive + QStringLiteral("/") + name), contents);
+}
 }
 
-int migratePortableState(const QString& data, const QString& profile)
+int migratePortableState(const QString& data, const QString& profile, const QString& destination)
 {
     try {
         const QDir source(data);
-        const QDir target(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("data")));
+        const QDir templates(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("data")));
+        const QDir target(destination.isEmpty() ? templates.absolutePath() : destination);
         if (!source.exists() || !target.exists() || source.canonicalPath() == target.canonicalPath())
             throw std::runtime_error("Migration requires a separate staged runtime");
 
+        if (!destination.isEmpty() && templates.canonicalPath() != target.canonicalPath()) {
+            for (const auto& name : templates.entryList(QDir::Files | QDir::NoSymLinks))
+                save(target.filePath(name), read(templates.filePath(name)));
+        }
+        const auto receipt = target.filePath(QStringLiteral(".brp-data-v1"));
+        if (QFile::exists(receipt) && !QFile::remove(receipt))
+            throw std::runtime_error("Cannot clear prior migration result");
+        const auto standName = QStringLiteral("stand_brp.yaml");
+        const auto inner = read(source.filePath(standName));
         const auto yaml = read(profile);
         const auto stand = YAML::Load(yaml.toStdString());
         if (!stand.IsMap() || stand["schema"].as<int>() != 1)
             throw std::runtime_error("Unsupported stand profile schema");
-        save(target.filePath(QStringLiteral("stand_brp.yaml")), yaml);
+        if (inner != yaml)
+            preserve(target, QStringLiteral("stand_brp.previous-runtime.yaml"), inner);
+        save(target.filePath(standName), yaml);
+        for (const auto& name : {QStringLiteral("frame_checks.yaml"), QStringLiteral("yagr_wiring.yaml")}) {
+            if (source.exists(name) && (!target.exists(name) || read(source.filePath(name)) != read(target.filePath(name))))
+                preserve(target, name, read(source.filePath(name)));
+        }
         const auto addresses = QStringLiteral("brp_addresses.json");
         migrateAddressSets(source.filePath(addresses), target.filePath(addresses));
 #if BRP_ENABLE_MANUAL_TESTS
@@ -96,9 +133,12 @@ int migratePortableState(const QString& data, const QString& profile)
         if (source.exists(monitor))
             migrateAddressSets(source.filePath(monitor), target.filePath(monitor));
         const auto database = QStringLiteral("parameters.db");
-        migrateDatabase(source.filePath(database), target.filePath(database));
+        if (source.exists(database))
+            migrateDatabase(source.filePath(database), target.filePath(database));
+        else
+            migrateDatabase(templates.filePath(database), target.filePath(database));
 #endif
-        save(target.filePath(QStringLiteral(".brp-data-v1")), QByteArrayLiteral("1\n"));
+        save(receipt, QByteArrayLiteral("1\n"));
         return 0;
     } catch (const std::exception& error) {
         qCritical() << "BRP state migration failed:" << error.what();

@@ -4,14 +4,14 @@
 #include <QScreen>
 #include <string_view>
 
-int migratePortableState(const QString& data, const QString& profile);
+int migratePortableState(const QString& data, const QString& profile, const QString& destination);
 
 int main(int argc, char* argv[])
 {
-    if (argc == 4 && std::string_view(argv[1]) == "--migrate-portable-state") {
+    if ((argc == 4 || argc == 5) && std::string_view(argv[1]) == "--migrate-portable-state") {
         QCoreApplication app(argc, argv);
         const auto args = app.arguments();
-        return migratePortableState(args.at(2), args.at(3));
+        return migratePortableState(args.at(2), args.at(3), args.value(4));
     }
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("БРП · проверка по ТУ"));
