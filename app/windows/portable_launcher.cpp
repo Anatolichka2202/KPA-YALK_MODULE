@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -95,12 +96,17 @@ int run(const wchar_t* arguments)
     }
     // Отчёты всех версий остаются в прежнем каталоге поставки.
     if (installed) {
-        if (!SetEnvironmentVariableW(L"BRP_DATA_ROOT", storageRoot.c_str()) ||
+        const auto activeData = runtime == package / L"runtime" ? storageRoot
+            : storageRoot / L".brp-versions" / runtime.filename();
+        if (!SetEnvironmentVariableW(L"BRP_DATA_ROOT", activeData.c_str()) ||
             !SetEnvironmentVariableW(L"TU_REPORT_DIR", (storageRoot / L"reports").c_str()))
             throw std::runtime_error("Cannot configure BRP user data");
     } else if (!GetEnvironmentVariableW(L"TU_REPORT_DIR", nullptr, 0) && !fs::exists(L"C:/Orbita")) {
         SetEnvironmentVariableW(L"TU_REPORT_DIR", (package / L"runtime" / L"reports").c_str());
     }
+    if (!SetEnvironmentVariableW(L"BRP_LOCK_HANDLE",
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(lock.get())).c_str()))
+        throw std::runtime_error("Cannot prepare BRP package lock");
     std::wstring command = L"\"" + exe.wstring() + L"\"";
     if (*arguments) command += std::wstring(L" ") + arguments;
     // Приложение удерживает блокировку и при аварийном завершении запускателя.

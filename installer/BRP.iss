@@ -36,6 +36,9 @@ Type: files; Name: "{group}\БРП · Debug.lnk"
 
 [UninstallDelete]
 Type: files; Name: "{app}\.brp-installed"
+Type: files; Name: "{app}\.brp-active"
+Type: filesandordirs; Name: "{app}\.brp-versions"
+Type: filesandordirs; Name: "{app}\.brp-launchers"
 
 [Code]
 const

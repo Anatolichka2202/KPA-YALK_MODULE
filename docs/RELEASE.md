@@ -70,6 +70,39 @@ Setup устанавливает программу для текущего по
 Приложение мигрирует данные только в отдельную папку. При ошибке служебный
 маркер завершения отсутствует, исходная версия и её данные остаются доступными.
 
+## Обновление и возврат
+
+`runtime/brp_update.exe` — клиент Windows. Выберите канал явно и укажите
+манифест в проверенном источнике и SHA-256 сертификата, полученный отдельно.
+Пакет исходной поставки остается работоспособным без сети. Для
+Experimental требуется уже проверенная версия Stable, совпадающая с
+`baseStableRevision` в манифесте.
+
+```powershell
+.\runtime\brp_update.exe apply --channel stable --manifest $stableManifest --pin $stablePublisher
+.\runtime\brp_update.exe apply --channel experimental --manifest $experimentalManifest --pin $experimentalPublisher
+.\runtime\brp_update.exe status
+.\runtime\brp_update.exe rollback
+.\runtime\brp_update.exe stable
+```
+
+При использовании `--feeds <локальный JSON>` ключи `stable` и `experimental`
+хранят поля `manifest` и `pin` каждый. По умолчанию выбирается только Stable.
+Ошибка загрузки Stable не вызывает обращение к Experimental. Клиент
+использует системный Windows `tar.exe` для распаковки подписанного ZIP,
+приложения можно запускать при недоступной сети.
+
+Запускатель и непосредственно запущенное приложение удерживают одну
+блокировку. Обновлятор мигрирует данные и проверяет готовность EXE без
+обращения к оборудованию. Активная версия меняется после этих проверок.
+Программа предыдущей версии и проверенная Stable остаются доступны
+локально. При очистке неактивных версий их данные остаются в
+`.brp-recovery/<идентификатор>` в рабочей папке данных. Для возврата на
+Stable сеть не требуется.
+
+Из старых раздельных ZIP переходите через перенос пользовательских данных
+в новый Full или TU-only. Новый клиент отвергает их формат обновления.
+
 Документация инструментов: [развёртывание Qt](https://doc.qt.io/qt-6.8/windows-deployment.html),
 [Inno Setup для текущего пользователя](https://jrsoftware.org/inno-setup/documentation/topic_setup_privilegesrequired.htm),
 [ключи тихой установки](https://jrsoftware.org/inno-setup/documentation/topic_setupcmdline.htm).

@@ -145,3 +145,23 @@ int migratePortableState(const QString& data, const QString& profile, const QStr
         return 1;
     }
 }
+
+int checkReleaseData(const QString& data)
+{
+    try {
+        const QDir root(data);
+        const auto yaml = YAML::Load(read(root.filePath(QStringLiteral("stand_brp.yaml"))).toStdString());
+        if (!yaml.IsMap() || yaml["schema"].as<int>() != 1)
+            return 1;
+        AddressSetModel profiles;
+        if (!profiles.restore(read(root.filePath(QStringLiteral("brp_addresses.json")))))
+            return 1;
+#if BRP_ENABLE_MANUAL_TESTS
+        if (!QFile::exists(root.filePath(QStringLiteral("parameters.db"))))
+            return 1;
+#endif
+        return 0;
+    } catch (const std::exception&) {
+        return 1;
+    }
+}

@@ -1,0 +1,185 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Archive,
+    [Parameter(Mandatory)][string]$Scratch,
+    [string]$Setup
+)
+$ErrorActionPreference = 'Stop'
+$archivePath = (Resolve-Path -LiteralPath $Archive).ProviderPath
+$qa = [IO.Path]::GetFullPath($Scratch)
+if (Test-Path -LiteralPath $qa) { throw 'Scratch must be a new directory.' }
+[void][IO.Directory]::CreateDirectory($qa)
+$root = Join-Path $qa 'БРП установлено'
+$data = Join-Path $qa 'Данные БРП'
+$silent = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-')
+$uninstaller = $null
+if ($Setup) {
+    $setupPath = (Resolve-Path -LiteralPath $Setup).ProviderPath
+    $existing = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{633CB19C-47A3-4CA3-899F-581AF30516A4}_is1' -ErrorAction SilentlyContinue
+    if ($existing -or (Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'БРП'))) {
+        throw 'A BRP installation exists. Use a disposable user.'
+    }
+    $options = $silent + @(('/DIR="' + $root + '"'),('/BRPDATA="' + $data + '"'))
+    $process = Start-Process -FilePath $setupPath -ArgumentList $options -Wait -PassThru -WindowStyle Hidden
+    if ($process.ExitCode) { throw "Setup failed: $($process.ExitCode)" }
+    $uninstaller = Get-ChildItem -LiteralPath $root -File -Filter 'unins*.exe' | Select-Object -First 1
+} else {
+    Expand-Archive -LiteralPath $archivePath -DestinationPath $qa
+    Move-Item -LiteralPath (Join-Path $qa 'BRP') -Destination $root
+}
+
+$updater = Join-Path $root 'runtime/brp_update.exe'
+$marker = Join-Path $root '.brp-active'
+$key = [Security.Cryptography.RSACng]::new(2048)
+$request = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
+    'CN=BRP Native Update QA', $key, [Security.Cryptography.HashAlgorithmName]::SHA256,
+    [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+$now = [DateTimeOffset]::UtcNow
+$cert = $request.CreateSelfSigned($now.AddMinutes(-1), $now.AddHours(2))
+$sha = [Security.Cryptography.SHA256]::Create()
+$pin = [BitConverter]::ToString($sha.ComputeHash($cert.RawData)).Replace('-', '')
+$stableRevision = '1' * 40
+
+function Make-Feed([string]$Name, [string]$Revision, [string]$Channel, [int]$Sequence, [switch]$Broken) {
+    $feed = Join-Path $qa $Name
+    Expand-Archive -LiteralPath $archivePath -DestinationPath $feed
+    $metadata = Join-Path $feed 'BRP/.brp/build.json'
+    $build = Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json
+    $build.revision = $Revision
+    [IO.File]::WriteAllText($metadata, ($build | ConvertTo-Json))
+    if ($Broken) {
+        $brokenFile = Join-Path $feed 'BRP/runtime/brp_tu.exe'
+        [IO.File]::WriteAllBytes($brokenFile, [byte[]](0,1,2))
+    }
+    $archive = Join-Path $feed 'BRP-Update-x64.zip'
+    Push-Location -LiteralPath $feed
+    try {
+        cmake -E tar cf $archive --format=zip -- BRP
+        if ($LASTEXITCODE) { throw 'Cannot package the test feed.' }
+    } finally { Pop-Location }
+    $extra = @{}
+    if ($Channel -eq 'experimental') { $extra.BaseStableRevision = $stableRevision }
+    return (& (Join-Path $PSScriptRoot '../release/Sign-BrpUpdate.ps1') -Archive $archive -BuildMetadata $metadata -Channel $Channel -Sequence $Sequence -Certificate $cert @extra)
+}
+
+function Update([string]$Manifest, [string]$Channel, [string]$ErrorText) {
+    $output = & $updater apply --package $root --manifest $Manifest --channel $Channel --pin $pin 2>&1
+    $code = $LASTEXITCODE
+    if (($ErrorText -and ($code -eq 0 -or ($output -join ' ') -notlike "*$ErrorText*")) -or
+        (-not $ErrorText -and $code -ne 0)) { throw "Unexpected update outcome $code $output" }
+    $output | ForEach-Object { $_.ToString() }
+}
+
+function Active() { return [IO.File]::ReadAllLines($marker)[0] }
+function VersionData([string]$Id) {
+    $parent = if ($Setup) { $data } else { $root }
+    return (Join-Path $parent ".brp-versions/$Id/data")
+}
+function Switch-To([string]$Command, [string]$Expected) {
+    & $updater $Command --package $root
+    if ($LASTEXITCODE -or (Active) -ne $Expected) { throw "Unexpected rollback target for $Command." }
+}
+
+try {
+    $stable = Make-Feed 'S' $stableRevision stable 1
+    $e1 = Make-Feed 'E1' ('2' * 40) experimental 1
+    $e2 = Make-Feed 'E2' ('3' * 40) experimental 2
+    $s2 = Make-Feed 'S2' ('4' * 40) stable 2
+    $broken = Make-Feed 'broken' ('5' * 40) experimental 3 -Broken
+    [void][IO.Directory]::CreateDirectory((Join-Path $root '.brp-work-ABC123'))
+    Update $e1 experimental 'verified matching Stable'
+    if (Test-Path -LiteralPath $marker) { throw 'Experimental was installed without a Stable anchor.' }
+    Update $stable stable
+    $s = Active
+    $stableProfile = Join-Path (VersionData $s) 'stand_brp.yaml'
+    Add-Content -LiteralPath $stableProfile -Encoding utf8 -Value '# retained Stable content'
+    $sHash = (Get-FileHash -LiteralPath $stableProfile).Hash
+    $db = Join-Path (VersionData $s) 'parameters.db'
+    python -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('create table qa_stable(value text)'); c.execute('insert into qa_stable values(?)',('stable data',)); c.commit()" $db
+    if ($LASTEXITCODE) { throw 'Cannot create database fixture.' }
+    $dbHash = (Get-FileHash -LiteralPath $db).Hash
+    Update $e1 experimental
+    $first = Active
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $port = $listener.LocalEndpoint.Port
+    $listener.Stop()
+    $python = (Get-Command python.exe).Source
+    $server = Start-Process -FilePath $python -ArgumentList @('-m','http.server',"$port",'--bind','127.0.0.1') -WorkingDirectory $qa -PassThru -WindowStyle Hidden
+    $url = "http://127.0.0.1:$port/E2/manifest.json"
+    try {
+        $ready = $false
+        for ($attempt = 0; $attempt -lt 20 -and -not $ready; $attempt++) {
+            try { $ready = (Invoke-WebRequest -Uri $url -TimeoutSec 2).StatusCode -eq 200 }
+            catch { Start-Sleep -Milliseconds 100 }
+        }
+        if (-not $ready) { throw 'Local fixture server did not start.' }
+        Update $url experimental
+    } finally {
+        if (-not $server.HasExited) { Stop-Process -Id $server.Id }
+        [void]$server.WaitForExit(5000)
+        $server.Dispose()
+    }
+    $second = Active
+    if ($s -eq $first -or $s -eq $second -or $first -eq $second) { throw 'Version IDs were reused.' }
+    Switch-To rollback $first
+    Switch-To rollback $second
+    $reports = if ($Setup) { Join-Path $data 'reports' } else { Join-Path $root 'runtime/reports' }
+    [void][IO.Directory]::CreateDirectory($reports)
+    $report = Join-Path $reports 'fixture-experimental.txt'
+    [IO.File]::WriteAllText($report, 'report recorded under Experimental')
+    Update $broken experimental 'Process did not finish'
+    if ((Active) -ne $second) { throw 'Failed activation changed the working version.' }
+    Update $url stable 'download failed'
+    Switch-To stable $s
+    if ((Get-FileHash -LiteralPath $stableProfile).Hash -ne $sHash -or
+        (Get-FileHash -LiteralPath $db).Hash -ne $dbHash -or
+        -not (Test-Path -LiteralPath $report) -or
+        -not (Test-Path -LiteralPath (Join-Path (VersionData $second) 'stand_brp.yaml'))) {
+        throw 'Stable rollback lost data, protocol history, or Experimental data.'
+    }
+    $source = Join-Path $root ".brp-versions/$s/brp_tu.exe"
+    $launcher = Start-Process -FilePath (Join-Path $root 'brp_tu.exe') -WindowStyle Hidden -PassThru
+    $child = $null
+    try {
+        $deadline = [datetime]::UtcNow.AddSeconds(8)
+        do {
+            $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($launcher.Id)" |
+                Where-Object ExecutablePath -eq $source | Select-Object -First 1
+            if (-not $child) { Start-Sleep -Milliseconds 150 }
+        } while (-not $child -and -not $launcher.HasExited -and [datetime]::UtcNow -lt $deadline)
+        if (-not $child) { throw 'Launcher did not start the Stable runtime.' }
+        Stop-Process -Id $launcher.Id
+        [void]$launcher.WaitForExit(5000)
+        Update $s2 stable 'BRP is running'
+    } finally {
+        if ($child) { Stop-Process -Id $child.ProcessId -ErrorAction SilentlyContinue }
+        if (-not $launcher.HasExited) { Stop-Process -Id $launcher.Id -ErrorAction SilentlyContinue }
+        $launcher.Dispose()
+    }
+    $runtime = Start-Process -FilePath $source -WindowStyle Hidden -PassThru
+    try {
+        Start-Sleep -Milliseconds 900
+        if ($runtime.HasExited) { throw 'Direct runtime did not stay running.' }
+        Update $s2 stable 'BRP is running'
+    } finally {
+        if (-not $runtime.HasExited) { Stop-Process -Id $runtime.Id }
+        [void]$runtime.WaitForExit(5000)
+        $runtime.Dispose()
+    }
+    Update $s2 stable
+    if ((Active) -eq $s) { throw 'The next Stable did not activate.' }
+    if (Get-ChildItem -LiteralPath $root -Directory -Filter '.brp-work-*') { throw 'Update work directories remained.' }
+    if (-not (Test-Path -LiteralPath (Join-Path $(if ($Setup) { $data } else { $root }) ".brp-recovery/$second/stand_brp.yaml"))) {
+        throw 'Retired Experimental user data is inaccessible.'
+    }
+    "Native update passed: S -> E1 -> E2 -> E1 -> E2 -> S -> S2; data, both locks and failure verified."
+} finally {
+    $sha.Dispose()
+    $key.Dispose()
+    $cert.Dispose()
+    if ($uninstaller) {
+        $process = Start-Process -FilePath $uninstaller.FullName -ArgumentList $silent -Wait -PassThru -WindowStyle Hidden
+        if ($process.ExitCode) { throw 'Native update test uninstaller failed.' }
+    }
+}
