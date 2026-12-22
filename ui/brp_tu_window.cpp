@@ -1656,7 +1656,8 @@ PowerTelemetry readPowerTelemetry(const YAML::Node& profile, const QString& rs48
 
 Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString& host, const QString& rs485,
                      const std::optional<tu::hardware::AkipConfig>& unconfirmedDevice,
-                     bool baselineAlreadyConfirmed, const std::optional<Mb2620CounterProfile>& yasmProfile,
+                     bool baselineAlreadyConfirmed, bool yasmOnly,
+                     const std::optional<Mb2620CounterProfile>& yasmProfile,
                      const std::function<void(const QString&)>& reportOperation)
 {
     Readiness result;
@@ -1677,7 +1678,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
     } catch (const std::exception& exception) {
         result.errors[0] = QString::fromUtf8(exception.what());
     }
-    if (!yasmProfile) {
+    if (!yasmOnly) {
         announce(QStringLiteral("Проверка вольтметра"));
         try {
             const auto reading = readMeter(root);
@@ -1769,7 +1770,7 @@ Readiness probeStand(const QDir& root, const YAML::Node& profile, const QString&
             // If identity was already known, readiness still establishes the
             // baseline once for scenarios that use ISD outputs. A replacement
             // check establishes its own baseline before applying a stimulus.
-            if (!yasmProfile) ensureIsdReset();
+            if (!yasmOnly) ensureIsdReset();
         } catch (const std::exception& error) {
             if (identifyingActive) {
                 result.stimulusChecked = true;
@@ -3206,11 +3207,16 @@ struct BrpTuWindow::Impl {
         return interfaceMode ? interfaceMode->currentIndex() : 0;
     }
 
+    bool atManchesterStage() const
+    {
+        return currentStage >= 0 && currentStage == manchesterStage;
+    }
+
     int formalInterfaceMode() const
     {
-        // Диагностический монитор M8/M16 не меняет исходный этап БРП-ТУ.
-        if (page->flow()->yasmCounterSelected()) return currentStage == 1 ? 1 : 0;
-        return selectedMode() == 1 ? 1 : 0;
+        if (atManchesterStage()) return 1;
+        // Выбор ручного приёма ЯСМ доступен только инженерному маршруту.
+        return BRP_ENABLE_MANUAL_TESTS && !page->flow()->yasmCounterSelected() && selectedMode() == 1 ? 1 : 0;
     }
 
     QString selectedPort() const
@@ -3230,8 +3236,9 @@ struct BrpTuWindow::Impl {
         const auto config = QStringLiteral("Конфигурация");
         const bool counterYasm = flow->yasmCounterSelected();
         QStringList equipment{connection, isd, supply, stimulus, adc, config};
-        if (counterYasm) equipment.insert(1, mb2620Equipment);
-        else equipment.insert(2, meter);
+        const bool needsMb2620 = !BRP_ENABLE_MANUAL_TESTS || counterYasm;
+        if (!counterYasm) equipment.insert(2, meter);
+        if (needsMb2620) equipment.insert(1, mb2620Equipment);
         flow->beginStandCheck(serialNumber, equipment);
         QString error;
         const int mode = formalInterfaceMode();
@@ -3240,7 +3247,7 @@ struct BrpTuWindow::Impl {
         try {
             const auto profile = loadStand(root);
             const auto scenario = profile["scenario"];
-            skipYasm = !counterYasm && scenario && scenario["skip_yasm"].as<bool>(false);
+            skipYasm = !needsMb2620 && scenario && scenario["skip_yasm"].as<bool>(false);
         } catch (const std::exception& exception) {
             flow->setEquipmentStatus(config, false, QString::fromUtf8(exception.what()));
             return;
@@ -3265,7 +3272,7 @@ struct BrpTuWindow::Impl {
             flow->setEquipmentStatus(supply, true);
             flow->setEquipmentStatus(stimulus, true);
             flow->setEquipmentStatus(adc, true);
-            if (counterYasm) flow->setEquipmentStatus(mb2620Equipment, true, QStringLiteral("М2620 — имитация"));
+            if (needsMb2620) flow->setEquipmentStatus(mb2620Equipment, true, QStringLiteral("М2620 — имитация"));
             flow->setEquipmentStatus(config, true, QStringLiteral("Имитация: профиль не изменяется"));
             return;
         }
@@ -3285,7 +3292,7 @@ struct BrpTuWindow::Impl {
             return;
         }
         std::optional<Mb2620CounterProfile> yasmProfile;
-        if (counterYasm) {
+        if (needsMb2620) {
             try {
                 yasmProfile = loadManchesterProfile(profile);
             } catch (const std::exception& exception) {
@@ -3365,14 +3372,14 @@ struct BrpTuWindow::Impl {
         });
         watcher->setFuture(QtConcurrent::run([host, root = root, profile, rs485 = flow->rs485Port(),
                                              unconfirmedDevice = unconfirmedPowerDevice,
-                                             baselineAlreadyConfirmed, yasmProfile](QPromise<Readiness>& promise) {
+                                             baselineAlreadyConfirmed, counterYasm, yasmProfile](QPromise<Readiness>& promise) {
             promise.setProgressRange(0, 256);
             int stage = 0;
             const auto reportOperation = [&promise, &stage](const QString& operation) {
                 promise.setProgressValueAndText(++stage, operation);
             };
             promise.addResult(probeStand(root, profile, host, rs485, unconfirmedDevice,
-                                        baselineAlreadyConfirmed, yasmProfile, reportOperation));
+                                        baselineAlreadyConfirmed, counterYasm, yasmProfile, reportOperation));
         }));
     }
 
@@ -3383,15 +3390,19 @@ struct BrpTuWindow::Impl {
             || checkingRecovery || probing || meterBusy) return;
         const bool includePowerLimits = BRP_ENABLE_MANUAL_TESTS && page->flow()->powerLimitsSelected();
         const bool counterYasm = page->flow()->yasmCounterSelected();
+        const bool needsManchester = !BRP_ENABLE_MANUAL_TESTS || counterYasm;
         const int scope = counterYasm ? -2 : includePowerLimits ? 0 : page->flow()->testScope();
         const auto selectedAddresses = page->flow()->selectedTestAddresses();
         if (scope == -1 && selectedAddresses.isEmpty()) return;
+        if (!simulation && needsManchester && !discoveredYasmProfile) {
+            page->flow()->setEquipmentStatus(mb2620Equipment, false,
+                QStringLiteral("Сначала подтвердите подключение М2620 в мастере."));
+            return;
+        }
         if (!simulation) {
             try {
                 if (!discoveredStand.IsMap())
                     throw std::runtime_error("Сначала выполните обнаружение оборудования.");
-                if (counterYasm && !discoveredYasmProfile)
-                    throw std::runtime_error("Сначала подтвердите подключение М2620 в мастере.");
                 runPowerProfile = loadPowerProfile(discoveredStand, page->flow()->rs485Port());
                 if (includePowerLimits && (runPowerProfile->external
                     || runPowerProfile->voltage != powerLimitNominalV
@@ -3471,11 +3482,6 @@ struct BrpTuWindow::Impl {
         } else if (counterYasm) {
             run.scenarioId += ".yasm_counter";
             run.scenarioTitle = simulation ? "Имитация · ЯСМ" : "ЯСМ · п. 3.2.1.12";
-            if (discoveredYasmProfile) {
-                run.configuration.emplace("mb2620_serial", discoveredYasmProfile->serial.toStdString());
-                run.configuration.emplace("mb2620_settings_sha256",
-                    sha256(QByteArray::fromStdString(YAML::Dump(manchesterSettings(*discoveredYasmProfile)))));
-            }
         } else if (scope == -1) {
             run.scenarioId += ".selected";
             run.scenarioTitle += " · Выборочный инженерный прогон (не весь БРП)";
@@ -3483,6 +3489,11 @@ struct BrpTuWindow::Impl {
         } else if (scope != 0) {
             run.scenarioId += ".yagr" + std::to_string(scope);
             run.scenarioTitle += " · ЯГР-" + std::to_string(scope) + " (частичный инженерный прогон, не полный ТУ)";
+        }
+        if (needsManchester && discoveredYasmProfile) {
+            run.configuration.emplace("mb2620_serial", discoveredYasmProfile->serial.toStdString());
+            run.configuration.emplace("mb2620_settings_sha256",
+                sha256(QByteArray::fromStdString(YAML::Dump(manchesterSettings(*discoveredYasmProfile)))));
         }
         run.startedAt = std::chrono::system_clock::now();
         run.runId = (QStringLiteral("BRP_") + (simulation ? QStringLiteral("SIM_") : QString())
@@ -3492,19 +3503,7 @@ struct BrpTuWindow::Impl {
             counterYasm ? "RS-485" : yasmMode ? "ЯСМ · сверка внешнего теста"
                 : BRP_COUNTER_BAREMETAL ? "RS-485 · пила 0…N" : "RS-485 · счётчик 0–1023", input->requirement});
         run.steps.back().equipmentGroup = "ЯСМ";
-        if (counterYasm) {
-            const auto manchester = std::find_if(checks.begin(), checks.end(), [](const auto& check) {
-                return check.number == 13;
-            });
-            if (manchester == checks.end()) {
-                standPowerLock.reset();
-                page->flow()->setEquipmentStatus(QStringLiteral("Конфигурация"), false,
-                    QStringLiteral("В настройках отсутствует подпункт «Манчестер»."));
-                return;
-            }
-            run.steps.push_back({"yasm", "Манчестер", manchester->requirement});
-            run.steps.back().equipmentGroup = "ЯСМ";
-        } else {
+        if (!counterYasm) {
             run.steps.push_back({"isd_off", "Сброс ИСД · ЦАП OFF", {}});
             run.steps.push_back({"m16_coverage", "M16 · наличие адресов БРП",
                 "3.2.1.6–3.2.1.13"});
@@ -3604,6 +3603,22 @@ struct BrpTuWindow::Impl {
             skipped.message = "ЯСМ временно пропущена по настройке scenario.skip_yasm. Проверка не выполнена.";
         }
 
+        manchesterStage = -1;
+        if (needsManchester) {
+            const auto manchester = std::find_if(checks.begin(), checks.end(), [](const auto& check) {
+                return check.number == 13;
+            });
+            if (manchester == checks.end()) {
+                standPowerLock.reset();
+                page->flow()->setEquipmentStatus(QStringLiteral("Конфигурация"), false,
+                    QStringLiteral("В настройках отсутствует подпункт «Манчестер»."));
+                return;
+            }
+            manchesterStage = static_cast<int>(run.steps.size());
+            run.steps.push_back({"yasm", "Манчестер", manchester->requirement});
+            run.steps.back().equipmentGroup = "ЯСМ";
+        }
+
         // Проверяем запись первого протокола перед активацией оборудования.
         // При недоступном каталоге результатов испытание не запускается.
         QString saveError;
@@ -3620,7 +3635,7 @@ struct BrpTuWindow::Impl {
         equipmentFaultPaused = false;
         forcedOkActive = false;
         page->beginRun(run);
-        if (counterYasm) page->showYasmCounters();
+        if (needsManchester) page->setYasmCountersVisible(true);
         powerMonitor.start(1000);
         page->setStage(0, QString::fromStdString(run.steps.front().title),
             yasmMode ? QStringLiteral("Последовательность ЯСМ в M16P1A22")
@@ -3894,13 +3909,13 @@ struct BrpTuWindow::Impl {
     void updateScenario()
     {
         const bool idle = adcRecovery == AdcRecovery::Idle && !stageAwaitingFifo;
-        const bool canPulse = idle && !powerLimitsRun && currentStage >= 3 && !pendingDecision && !equipmentFaultPaused && (simulation || isdReady)
+        const bool canPulse = idle && !powerLimitsRun && !atManchesterStage() && currentStage >= 3 && !pendingDecision && !equipmentFaultPaused && (simulation || isdReady)
             && !bbPrBusy && !pointActive && !meterBusy && !coverageActive && !reading
             && !preparingIsd && !probing;
         page->setBbPrSignalAvailable(canPulse);
         if (currentStage >= 0)
             page->setProgress(powerLimitsRun && currentStage >= 3 ? QString{} : stageProgress,
-                pointCanStart(), idle && !powerLimitsRun && currentStage >= 3 && !pendingDecision && !forcedOkActive);
+                pointCanStart(), idle && !powerLimitsRun && !atManchesterStage() && currentStage >= 3 && !pendingDecision && !forcedOkActive);
     }
 
     bool persistRun(QString* failure = nullptr)
@@ -3956,9 +3971,10 @@ struct BrpTuWindow::Impl {
             currentStage = -1;
             endSession(QStringLiteral("Сбор кадров завершён."));
             finishScenario();
-        } else if (currentStage == 1 && page->flow()->yasmCounterSelected()) {
+        } else if (atManchesterStage()) {
             startManchesterStage();
         } else if (currentStage == 1) {
+            page->setYasmCountersVisible(false);
             page->setStage(currentStage, QStringLiteral("Подготовка стенда · ИСД OFF"),
                 QStringLiteral("Общий план · телеметрия во время сброса ИСД"), QStringLiteral("код"),
                 streamMode == 0 ? QStringLiteral("RS-485 / ЯФК") : QStringLiteral("ЯСМ"));
@@ -4856,7 +4872,10 @@ struct BrpTuWindow::Impl {
                 step.verdict == RunVerdict::NotRun ? RunVerdict::Incomplete : step.verdict);
         const bool adcOverrun = std::any_of(run.events.begin(), run.events.end(),
             [](const auto& event) { return event.stage == "ADC_OVERRUN"; });
-        if (adcOverrun || unconfirmedPowerDevice || !powerOffRecorded || !adcStopError.isEmpty())
+        const bool manchesterStopError = std::any_of(run.events.begin(), run.events.end(), [](const auto& event) {
+            return event.stage == "MB2620_STOP" && event.verdict == RunVerdict::Error;
+        });
+        if (adcOverrun || manchesterStopError || unconfirmedPowerDevice || !powerOffRecorded || !adcStopError.isEmpty())
             run.verdict = RunVerdict::Error;
         QString saveError;
         if (!persistRun(&saveError)) run.verdict = RunVerdict::Error;
@@ -5643,7 +5662,7 @@ struct BrpTuWindow::Impl {
                 ? (interfaceForScenario && discoveredStand.IsMap() ? discoveredStand : loadStand(root)) : YAML::Node{};
             std::optional<Mb2620CounterProfile> txProfile;
             if (!simulation && yasmMode) {
-                if (interfaceForScenario && page->flow()->yasmCounterSelected()) {
+                if (interfaceForScenario && atManchesterStage()) {
                     if (!discoveredYasmProfile) throw std::runtime_error("М2620 не проверен мастером.");
                     txProfile = discoveredYasmProfile;
                 } else if (!interfaceForScenario && yasmUseController && yasmUseController->isChecked()) {
@@ -5665,7 +5684,7 @@ struct BrpTuWindow::Impl {
                 std::vector<unsigned> expected;
                 if (txProfile) {
                     yasm = YasmCheck::fromBusWords(txProfile->words());
-                } else if (simulation && interfaceForScenario && page->flow()->yasmCounterSelected()) {
+                } else if (simulation && interfaceForScenario && atManchesterStage()) {
                     yasm.emplace(std::vector<unsigned>(simulatedYasmPattern.begin(), simulatedYasmPattern.end()));
                 } else {
                     for (const auto& item : yasmCodes->text().split(QRegularExpression(QStringLiteral("\\s+")),
@@ -5918,6 +5937,8 @@ struct BrpTuWindow::Impl {
 
     void startManchesterStage()
     {
+        waitingForPoint = false;
+        page->setYasmCountersVisible(true);
         try {
             const auto expected = simulation
                 ? YasmCheck({simulatedYasmPattern.begin(), simulatedYasmPattern.end()})
@@ -6325,7 +6346,7 @@ struct BrpTuWindow::Impl {
 
     void renderLiveTrend()
     {
-        if (currentStage < 3 || powerLimitsRun) return;
+        if (currentStage < 3 || powerLimitsRun || atManchesterStage()) return;
         const auto point = voltagePoints.at(currentStage - 3);
         const auto channel = std::find(tuAddressChannels.begin(), tuAddressChannels.end(), point);
         QVector<QPointF> m16;
@@ -6466,7 +6487,7 @@ struct BrpTuWindow::Impl {
         gateClock.restart();
         if (!recordStageEvent("ADC_POINT_RETRY", QStringLiteral("Получены свежие M16. Повторяется только текущий пункт."))) return;
         if (currentStage == 0) setProgress(QStringLiteral("Повтор проверки RS-485 по свежим кадрам."));
-        else if (currentStage == 1 && page->flow()->yasmCounterSelected()) {
+        else if (atManchesterStage()) {
             gatePassed = false;
             setProgress(QStringLiteral("Повтор проверки «Манчестер» по свежим кадрам."));
         } else if (currentStage == 1) startIsdPreparation();
@@ -6950,8 +6971,9 @@ struct BrpTuWindow::Impl {
             }
             const QVector<double> series(trace.begin(), trace.end());
             const bool yasmBlock = interfaceForScenario && page->flow()->yasmCounterSelected();
-            if (currentStage == 0 || (yasmBlock && currentStage == 1)) page->setSeries(series);
-            if (yasmBlock && !trace.empty()) page->setYasmCounterValue(yasmMode, trace.back());
+            if (currentStage == 0 || atManchesterStage()) page->setSeries(series);
+            if (manchesterStage >= 0 && interfaceForScenario && !trace.empty())
+                page->setYasmCounterValue(yasmMode, trace.back());
             if (graph) graph->setSeries(series);
             if (gatePassed) {
                 if (!yasmMode && !passiveCounter) stopCounterTransmission();
@@ -6970,7 +6992,7 @@ struct BrpTuWindow::Impl {
                     sequence.verdict = RunVerdict::Ok;
                     if (sawMaximum) sequence.attributes["observed_max"] = std::to_string(*sawMaximum);
                     completeStage(RunVerdict::Ok, message, {std::move(sequence)});
-                } else if (currentStage == 0 || (yasmBlock && currentStage == 1)) {
+                } else if (currentStage == 0 || atManchesterStage()) {
                     completeStage(RunVerdict::Ok, message);
                 }
                 updateCaptureControls();
@@ -8205,6 +8227,7 @@ struct BrpTuWindow::Impl {
     bool counterResultLogged = false;
     bool gatePassed = false, manualFramesReady = false;
     bool skipYasm = false;
+    int manchesterStage = -1;
     bool reading = false, groupGap = false;
     bool captureForceRaw = false;
     int groupCount = 0, lastOrdinal = 0, captureGroupTarget = groupsPerSecond;

@@ -37,7 +37,7 @@ public:
     TuFlowWidget* flow() const;
     QWidget* manualPage() const;
     void showFlow();
-    void showYasmCounters();
+    void setYasmCountersVisible(bool visible);
     void setYasmCounterValue(bool manchester, unsigned value);
     void beginRun(const tu::ScenarioRunResult& result);
     void setStage(int index, const QString& title, const QString& graphTitle,

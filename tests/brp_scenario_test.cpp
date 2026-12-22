@@ -1735,8 +1735,6 @@ void testYasmSimulation()
     }
 }
 
-#endif
-
 void testYasmCounterScope()
 {
     const QTemporaryDir reports;
@@ -1744,7 +1742,7 @@ void testYasmCounterScope()
     qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
     BrpTuWindow window(true);
     window.show();
-    auto* mode = window.findChild<QComboBox*>(BRP_ENABLE_MANUAL_TESTS ? "brpRunMode" : "brpOperatorRunMode");
+    auto* mode = window.findChild<QComboBox*>("brpRunMode");
     auto* serial = window.findChild<QLineEdit*>("tuManualSerial");
     require(mode && serial && mode->findData(2) >= 0, "standalone YASM route is missing");
     mode->setCurrentIndex(mode->findData(2));
@@ -1767,6 +1765,8 @@ void testYasmCounterScope()
         "standalone YASM report must contain the two counter results");
     qunsetenv("TU_REPORT_DIR");
 }
+
+#endif
 
 void testBaremetalCounter()
 {
@@ -1810,6 +1810,51 @@ void testBaremetalCounter()
 }
 
 #if !BRP_ENABLE_MANUAL_TESTS
+void testOperatorFullYasm()
+{
+    const QTemporaryDir reports;
+    require(reports.isValid(), "full TU report directory could not be created");
+    const auto previous = qgetenv("TU_REPORT_DIR");
+    qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
+    BrpTuWindow simulation(true);
+    simulation.resize(1366, 768);
+    simulation.show();
+    simulation.findChild<QLineEdit*>("tuManualSerial")->setText(QStringLiteral("OPERATOR-FULL-TU"));
+    action(simulation, "tuStandAction")->click();
+    const auto* readiness = simulation.findChild<QLabel*>("tuReadyDetail");
+    require(readiness && readiness->text().contains(QStringLiteral("М2620")),
+            "operator readiness did not include the mandatory Manchester controller");
+    action(simulation, "tuStartAction")->click();
+    auto* measure = action(simulation, "brpPointAction");
+    auto* proceed = simulation.findChild<QPushButton*>("brpContinueStage");
+    auto* complete = simulation.findChild<QPushButton*>("brpCompletionBack");
+    auto* operatorEntry = simulation.findChild<QLineEdit*>("tuCompletionOperator");
+    QElapsedTimer elapsed;
+    elapsed.start();
+    while (!complete->isVisible() && !operatorEntry->isVisible()) {
+        require(elapsed.elapsed() < 85000, "full operator TU did not finish");
+        QApplication::processEvents();
+        if (measure->isVisible() && measure->isEnabled()) measure->click();
+        else if (proceed->isVisible() && proceed->isEnabled()) proceed->click();
+        QThread::msleep(20);
+    }
+
+    const auto files = QDir(reports.path()).entryInfoList({QStringLiteral("TU_*.json")}, QDir::Files);
+    require(files.size() == 1, "full operator route did not save one report");
+    const auto report = QJsonDocument::fromJson(readText(files.front().absoluteFilePath()).toUtf8()).object();
+    const auto steps = report.value(QStringLiteral("steps")).toArray();
+    require(steps.size() > 30 && steps.first().toObject().value("id") == QStringLiteral("rs485")
+        && steps.last().toObject().value("id") == QStringLiteral("yasm")
+        && steps.first().toObject().value("verdict") == QStringLiteral("OK")
+        && steps.last().toObject().value("verdict") == QStringLiteral("OK"),
+        "full TU did not perform both YASM counters");
+    require(std::none_of(steps.cbegin(), steps.cend(), [](const auto& step) {
+        return step.toObject().value("verdict") == QStringLiteral("NOT_RUN");
+    }), "full TU left scheduled checks unexecuted");
+    if (previous.isNull()) qunsetenv("TU_REPORT_DIR");
+    else qputenv("TU_REPORT_DIR", previous);
+}
+
 void testOperatorBuild()
 {
     const QTemporaryDir reports;
@@ -1827,6 +1872,7 @@ void testOperatorBuild()
     require(rs485Port && rs485Port->isHidden(), "TU must not offer a runtime RS-485 port selection");
     require(!stand.findChild<QComboBox*>("brpTestScope") && !stand.findChild<QComboBox*>("brpVoltageMethod")
         && !stand.findChild<QPushButton*>("brpEditTestScope") && !stand.findChild<QComboBox*>("brpRunMode")
+        && !stand.findChild<QComboBox*>("brpOperatorRunMode")
         && !stand.findChild<QPushButton*>("tuSkipRevealHotspot") && !stand.findChild<QPushButton*>("skipStage"),
             "engineering scope or evaluation method leaked into production");
     require(!stand.findChild<QWidget*>("tuReportPage") && !stand.findChild<QTableWidget*>("tuReportTable"),
@@ -2466,11 +2512,11 @@ int main(int argc, char** argv)
             testAdcPointRecovery();
             return 0;
         }
+#if BRP_ENABLE_MANUAL_TESTS
         if (application.arguments().contains(QStringLiteral("--yasm-counter"))) {
             testYasmCounterScope();
             return 0;
         }
-#if BRP_ENABLE_MANUAL_TESTS
         if (application.arguments().contains(QStringLiteral("--manual-hmi"))) {
             testWindow();
             return 0;
@@ -2524,6 +2570,7 @@ int main(int argc, char** argv)
         testScenarioAndReport();
 #else
         testOperatorBuild();
+        testOperatorFullYasm();
 #endif
         return 0;
     } catch (const std::exception& error) {

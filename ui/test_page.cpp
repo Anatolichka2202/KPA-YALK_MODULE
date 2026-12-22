@@ -780,11 +780,9 @@ void TestPage::showFlow()
     impl_->pages->setCurrentWidget(impl_->tuFlow);
 }
 
-void TestPage::showYasmCounters()
+void TestPage::setYasmCountersVisible(bool visible)
 {
-    impl_->rs485Counter->setText(QStringLiteral("RS-485 · —"));
-    impl_->manchesterCounter->setText(QStringLiteral("Манчестер · —"));
-    impl_->yasmCounters->show();
+    impl_->yasmCounters->setVisible(visible);
 }
 
 void TestPage::setYasmCounterValue(bool manchester, unsigned value)
@@ -796,6 +794,8 @@ void TestPage::setYasmCounterValue(bool manchester, unsigned value)
 
 void TestPage::beginRun(const tu::ScenarioRunResult& result)
 {
+    impl_->rs485Counter->setText(QStringLiteral("RS-485 · —"));
+    impl_->manchesterCounter->setText(QStringLiteral("Манчестер · —"));
     impl_->yasmCounters->hide();
     for (const auto& row : std::as_const(impl_->tuRows)) delete row.frame;
     impl_->tuRows.clear();

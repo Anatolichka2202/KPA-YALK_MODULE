@@ -316,15 +316,6 @@ TuFlowWidget::TuFlowWidget(QWidget* parent) : QWidget(parent)
     serialLayout->addLayout(scopeRow);
     connect(editTestScope_, &QPushButton::clicked, this, &TuFlowWidget::editEngineeringTestSelection);
     connect(testScope_, &QComboBox::currentIndexChanged, this, [this] { updateSelectionAvailability(); });
-#else
-    auto* modeLabel = new QLabel(QStringLiteral("Проверка"), serialCard);
-    runMode_ = new QComboBox(serialCard);
-    runMode_->setObjectName(QStringLiteral("brpOperatorRunMode"));
-    runMode_->addItem(QStringLiteral("Весь БРП"), 0);
-    runMode_->addItem(QStringLiteral("ЯСМ · п. 3.2.1.12"), 2);
-    modeLabel->setBuddy(runMode_);
-    serialLayout->addWidget(modeLabel);
-    serialLayout->addWidget(runMode_);
 #endif
     serialCard->setStyleSheet(QStringLiteral(
         "#tuSerialEntry QPushButton#primary:disabled{background:#0e1e2c;color:#8ea6b7;border-color:#264257;}"
@@ -971,7 +962,8 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result, const QStrin
     }
     for (const auto& event : result.events) {
         adcOverrun |= event.stage == "ADC_OVERRUN";
-        if ((event.nodeId == "akip" || event.stage == "ADC_STOP") && event.verdict == RunVerdict::Error)
+        if ((event.nodeId == "akip" || event.stage == "ADC_STOP" || event.stage == "MB2620_STOP")
+            && event.verdict == RunVerdict::Error)
             equipmentError = QString::fromStdString(event.message);
     }
     const bool repeatAfterOverrun = adcOverrun && equipmentError.isEmpty() && saveError.isEmpty()
@@ -980,6 +972,7 @@ void TuFlowWidget::completeRun(const tu::ScenarioRunResult& result, const QStrin
                                               : QStringLiteral("Новая проверка"));
     QStringList summary;
     const auto scenario = QString::fromStdString(result.scenarioId);
+    if (scenario.startsWith(QStringLiteral("brp.m16.sim"))) summary.append(QStringLiteral("Режим · имитация"));
     if (scenario.endsWith(QStringLiteral(".yagr3"))) summary.append(QStringLiteral("Объём проверки — ЯГР-3"));
     if (scenario.endsWith(QStringLiteral(".yagr4"))) summary.append(QStringLiteral("Объём проверки — ЯГР-4"));
     if (scenario.endsWith(QStringLiteral(".selected"))) summary.append(QStringLiteral("Выборочный инженерный прогон"));
