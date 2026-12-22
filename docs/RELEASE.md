@@ -103,6 +103,32 @@ Stable сеть не требуется.
 Из старых раздельных ZIP переходите через перенос пользовательских данных
 в новый Full или TU-only. Новый клиент отвергает их формат обновления.
 
+## Локальный CI и публикация
+
+На сборочном Windows-ПК используйте PowerShell 7.4 и ту же конфигурацию
+инструментов, что для ручной сборки. Для запуска по изменениям ветки
+передавайте `-IfChanged`. Закреплённая последовательность относится к
+каналу и составу. `BRP_SIGNER_THUMBPRINT` указывает на сертификат в
+`CurrentUser/My`, `BRP_PUBLISHER_SHA256` задаёт независимый отпечаток.
+
+```powershell
+.\release\Invoke-BrpRelease.ps1 -Channel stable -Sequence $stableSequence -IfChanged
+.\release\Invoke-BrpRelease.ps1 -Channel experimental -Sequence $experimentalSequence -BaseStableRevision $acceptedStable -IfChanged
+.\release\Publish-BrpRelease.ps1 -Candidate $candidate -Verifier $verifier -PublisherSha256 $pin
+```
+
+Последняя команда проверяет локального кандидата без сети. Явное
+`-Publish` требует целевого `-Repository`. Для Stable укажите также
+`-Gitea` и `-StableApproval`. Подтверждение содержит `accepted: true`,
+`revision` и `candidateSha256` конкретного кандидата. Токен Gitea
+читается из `GITEA_TOKEN`; GitHub использует авторизацию `gh`.
+Перед активацией скрипт загружает файлы черновика обратно и сравнивает
+их SHA-256 с протоколом. Experimental публикует только пакет обновления.
+Установщик Stable публикуется в Gitea после подтверждения.
+
+[GitHub CLI](https://cli.github.com/manual/gh_release_create) ·
+[Gitea Releases](https://docs.gitea.com/api/operations/repo-edit-release/)
+
 Документация инструментов: [развёртывание Qt](https://doc.qt.io/qt-6.8/windows-deployment.html),
 [Inno Setup для текущего пользователя](https://jrsoftware.org/inno-setup/documentation/topic_setup_privilegesrequired.htm),
 [ключи тихой установки](https://jrsoftware.org/inno-setup/documentation/topic_setupcmdline.htm).
