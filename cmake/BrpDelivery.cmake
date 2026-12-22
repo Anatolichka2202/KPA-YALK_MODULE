@@ -53,3 +53,7 @@ add_custom_command(OUTPUT "${brp_stage}/ready.stamp"
         "${CMAKE_CURRENT_LIST_DIR}/PreparePayload.cmake"
     VERBATIM)
 add_custom_target(brp_prepare_payload DEPENDS "${brp_stage}/ready.stamp")
+add_custom_target(package_portable
+    COMMAND ${CMAKE_COMMAND} "-DSETTINGS=${brp_generated}" "-DDIST=${BRP_DIST_DIR}"
+        -P "${CMAKE_CURRENT_LIST_DIR}/PackagePortable.cmake"
+    DEPENDS brp_prepare_payload VERBATIM)

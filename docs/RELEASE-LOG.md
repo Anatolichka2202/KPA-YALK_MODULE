@@ -28,3 +28,9 @@
 `brp_prepare_payload` запускает `cmake --install` для одной Release-сборки, объединяет зависимости через `windeployqt`, проверяет PE AMD64 у EXE, библиотек и обязательных плагинов, записывает версии и SHA-256 в `.brp/build.json`. При отсутствии FTDI или MSVC runtime упаковка останавливается с именем соответствующей настройки. Заголовки закрытого RTL2 SDK берутся из локальной копии. Для MinGW SDK размещён в `build/dependencies/rtl2-sdk`: апостроф в имени исходной папки дробил пути заголовков в зависимостях GCC/Ninja и вызывал пересборку.
 
 `cmake --build --preset brp-release --target brp_prepare_payload` собрал `build/release/delivery/Release/Full/BRP`. Повторный вызов не компилировал и не запускал `windeployqt` (`build/qa/prepare-repeat.log`). Оба EXE запущены из копии в каталоге с кириллицей и пробелами через `tests/ReleaseLaunch.ps1`. PATH ограничен системными каталогами, использован поставляемый `qwindows.dll`. Чистая отдельная Windows и оборудование ещё не проверены. [Правила развёртывания Qt](https://doc.qt.io/qt-6.8/windows-deployment.html).
+
+## BRP-04 · единый Portable
+
+`cmake --build --preset brp-release --target package_portable` берет общий payload. Выдача — `dist/portable/BRP` и `dist/portable/BRP-Portable-x64.zip`. Для `BRP_TU_ONLY=ON` — `BRP-Portable-TU-only-x64.zip`. Перед архивированием сверяются хеши всех шести пар данных Full и трёх пар TU-only. Служебные сведения находятся в `.brp`.
+
+Запустили ТУ и Debug Full и единственный ТУ из TU-only после распаковки и переноса в каталог с кириллицей и пробелами. Отметка в пользовательском YAML дошла из корневого профиля до рабочего, хеши совпали. В TU-only отсутствовал `brp_debug.exe`. `build/qa/portable-OFF.log` и `portable-ON.log` содержат результаты упаковки. Окончательные хеши первой вехи снимаются после сборки установщика.
