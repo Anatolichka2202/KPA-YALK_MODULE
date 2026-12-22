@@ -105,6 +105,7 @@ add_custom_target(brp_build_revision
 )
 
 qt_add_library(brp_ui STATIC
+    app/portable_state.cpp
     app/tu_report_writer.cpp
     model/run_types.cpp
     ui/brp_tu_window.cpp
@@ -150,6 +151,14 @@ if(WIN32)
     configure_file(app/windows/brp_app_icon.rc.in "${brp_icon_resource}" @ONLY)
     set_source_files_properties("${brp_icon_resource}" PROPERTIES OBJECT_DEPENDS "${BRP_APP_ICON}")
     target_sources(tu_app PRIVATE "${brp_icon_resource}")
+    add_executable(brp_portable_launcher WIN32 app/windows/portable_launcher.cpp "${brp_icon_resource}")
+    target_compile_definitions(brp_portable_launcher PRIVATE UNICODE _UNICODE BRP_PORTABLE_EXE=L"${brp_icon_name}.exe")
+    if(MSVC)
+        set_property(TARGET brp_portable_launcher PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
+        target_compile_options(brp_portable_launcher PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>")
+    elseif(MINGW)
+        target_link_options(brp_portable_launcher PRIVATE -municode -static)
+    endif()
 endif()
 
 option(BRP_BUILD_E2010_STRESS "Собрать отдельную утилиту нагрузки Е20-10" OFF)

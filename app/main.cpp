@@ -2,9 +2,17 @@
 
 #include <QApplication>
 #include <QScreen>
+#include <string_view>
+
+int migratePortableState(const QString& data, const QString& profile);
 
 int main(int argc, char* argv[])
 {
+    if (argc == 4 && std::string_view(argv[1]) == "--migrate-portable-state") {
+        QCoreApplication app(argc, argv);
+        const auto args = app.arguments();
+        return migratePortableState(args.at(2), args.at(3));
+    }
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("БРП · проверка по ТУ"));
     QApplication::setOrganizationName(QStringLiteral("MilTechStation"));
