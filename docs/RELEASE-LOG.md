@@ -34,3 +34,18 @@
 `cmake --build --preset brp-release --target package_portable` берет общий payload. Выдача — `dist/portable/BRP` и `dist/portable/BRP-Portable-x64.zip`. Для `BRP_TU_ONLY=ON` — `BRP-Portable-TU-only-x64.zip`. Перед архивированием сверяются хеши всех шести пар данных Full и трёх пар TU-only. Служебные сведения находятся в `.brp`.
 
 Запустили ТУ и Debug Full и единственный ТУ из TU-only после распаковки и переноса в каталог с кириллицей и пробелами. Отметка в пользовательском YAML дошла из корневого профиля до рабочего, хеши совпали. В TU-only отсутствовал `brp_debug.exe`. `build/qa/portable-OFF.log` и `portable-ON.log` содержат результаты упаковки. Окончательные хеши первой вехи снимаются после сборки установщика.
+
+## BRP-05 · установщик и первая выдача
+
+`cmake --build --preset brp-release --target package_installer package_portable` сформировала Full и TU-only с единым payload для каждого состава. Inno Setup 6.7.4 получен из [официального выпуска](https://github.com/jrsoftware/issrc/releases/tag/is-6_7_4), SHA-256 инструмента `a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c`. Подпись загрузки проверена через Authenticode, издатель Pyrsys B.V.
+
+В `build/qa/setup-full-9824d6` и `build/qa/setup-tu-6ee05d` сохранены логи тихой установки и удаления. `tests/InstallerSmoke.ps1` проверил оба состава, отказ при удерживаемой блокировке, повторную установку, запуск из ярлыков с системным PATH, побайтовое совпадение общих EXE/DLL с Portable и сохранение профиля и протокола после удаления. Inno записал `Administrative install mode: No`. Более ранней установленной версии и отдельной чистой машины в этом тесте не было.
+
+| Выдача | SHA-256 |
+|---|---|
+| `dist/installer/BRP-Setup-x64.exe` | `4eb96c84acf5b6506d688e4da9fb02186b6a2dc902c2b44128451531bfa40428` |
+| `dist/portable/BRP-Portable-x64.zip` | `ca493a88a638ab40102b647753be9f3ad7b4fe97f81f4c9a92c3ba68226f192c` |
+| `dist/installer/BRP-Setup-TU-only-x64.exe` | `877dd273b4d5c8ee53bbf4f52bf9dbb5e700b3d2e7f57797b7cdca239966c8a6` |
+| `dist/portable/BRP-Portable-TU-only-x64.zip` | `cafec65dae260b33106ba480be3735fa8e0501dcddb3856aeba43f82cfe09cb8` |
+
+Поставки выпущены локально как контрольные артефакты вехи A. Инструкция в `docs/RELEASE.md`.

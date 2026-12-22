@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.20)
+include("${SETTINGS}")
+if(NOT ISCC OR NOT EXISTS "${ISCC}")
+    message(FATAL_ERROR "ISCC.exe отсутствует. Укажите BRP_ISCC или BRP_INNO_ROOT.")
+endif()
+set(full 0)
+set(name BRP-Setup-TU-only-x64)
+if(flavor STREQUAL "Full")
+    set(full 1)
+    set(name BRP-Setup-x64)
+endif()
+set(output "${DIST}/installer")
+file(MAKE_DIRECTORY "${output}")
+execute_process(COMMAND "${ISCC}" "/O${output}" "/F${name}-next"
+    "/DStage=${stage}/BRP" "/DReleaseVersion=${version}" "/DFullEdition=${full}"
+    "/DSetupIcon=${source}/app/windows/brp_tu.ico" "${source}/installer/BRP.iss"
+    COMMAND_ERROR_IS_FATAL ANY)
+file(RENAME "${output}/${name}-next.exe" "${output}/${name}.exe")
+file(SHA256 "${output}/${name}.exe" hash)
+file(WRITE "${output}/${name}.exe.sha256" "${hash}  ${name}.exe\n")
+message(STATUS "${output}/${name}.exe SHA-256 ${hash}")

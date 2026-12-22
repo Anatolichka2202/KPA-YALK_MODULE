@@ -57,3 +57,10 @@ add_custom_target(package_portable
     COMMAND ${CMAKE_COMMAND} "-DSETTINGS=${brp_generated}" "-DDIST=${BRP_DIST_DIR}"
         -P "${CMAKE_CURRENT_LIST_DIR}/PackagePortable.cmake"
     DEPENDS brp_prepare_payload VERBATIM)
+find_program(BRP_ISCC NAMES ISCC.exe
+    HINTS "${CMAKE_SOURCE_DIR}/build/qa/tools/InnoSetup" ENV BRP_INNO_ROOT
+    PATHS "$ENV{ProgramFiles}/Inno Setup 6" "$ENV{LOCALAPPDATA}/Programs/Inno Setup 6")
+add_custom_target(package_installer
+    COMMAND ${CMAKE_COMMAND} "-DSETTINGS=${brp_generated}" "-DDIST=${BRP_DIST_DIR}"
+        "-DISCC=${BRP_ISCC}" -P "${CMAKE_CURRENT_LIST_DIR}/PackageInstaller.cmake"
+    DEPENDS brp_prepare_payload VERBATIM)

@@ -73,8 +73,13 @@ int run(const wchar_t* arguments)
     if (!length || length == module.size()) throw std::runtime_error("Cannot locate BRP launcher");
     module.resize(length);
     const auto package = fs::path(module).parent_path();
+    const auto installation = package / L".brp-installed";
+    const bool installed = fs::exists(installation);
+    const auto storageRoot = installed ? fs::u8path(readFile(installation)) : package;
+    if (installed && (!storageRoot.is_absolute() || !fs::is_directory(storageRoot / L"data")))
+        throw std::runtime_error("Cannot locate BRP user data");
     SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-    const Handle lock(CreateFileW((package / L".brp-lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+    const Handle lock(CreateFileW((storageRoot / L".brp-lock").c_str(), GENERIC_READ | GENERIC_WRITE,
                                   0, &inheritable, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (lock.get() == INVALID_HANDLE_VALUE)
         throw std::runtime_error("The BRP package is in use or its folder is read-only.");
@@ -82,15 +87,20 @@ int run(const wchar_t* arguments)
     const auto exe = runtime / BRP_PORTABLE_EXE;
     const auto profile = package / L"data" / L"stand_brp.yaml";
     const auto working = runtime / L"data" / L"stand_brp.yaml";
-    const bool legacy = runtime == package / L"runtime";
+    const bool legacy = !installed && runtime == package / L"runtime";
     std::string initial;
     if (legacy) {
         if (fs::exists(profile)) copyProfile(profile, working);
         initial = readFile(working);
     }
     // Отчёты всех версий остаются в прежнем каталоге поставки.
-    if (!GetEnvironmentVariableW(L"TU_REPORT_DIR", nullptr, 0) && !fs::exists(L"C:/Orbita"))
+    if (installed) {
+        if (!SetEnvironmentVariableW(L"BRP_DATA_ROOT", storageRoot.c_str()) ||
+            !SetEnvironmentVariableW(L"TU_REPORT_DIR", (storageRoot / L"reports").c_str()))
+            throw std::runtime_error("Cannot configure BRP user data");
+    } else if (!GetEnvironmentVariableW(L"TU_REPORT_DIR", nullptr, 0) && !fs::exists(L"C:/Orbita")) {
         SetEnvironmentVariableW(L"TU_REPORT_DIR", (package / L"runtime" / L"reports").c_str());
+    }
     std::wstring command = L"\"" + exe.wstring() + L"\"";
     if (*arguments) command += std::wstring(L" ") + arguments;
     // Приложение удерживает блокировку и при аварийном завершении запускателя.

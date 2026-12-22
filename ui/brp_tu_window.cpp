@@ -1830,7 +1830,8 @@ struct BrpTuWindow::Impl {
 
     Impl(BrpTuWindow& window, bool simulation, SimulatedVoltageSource voltageSource = {}, bool simulateBaremetal = false,
          SimulatedAdcOverrun adcOverrun = {})
-        : window(window), simulation(simulation), root(QCoreApplication::applicationDirPath()),
+        : window(window), simulation(simulation),
+          root(qEnvironmentVariable("BRP_DATA_ROOT", QCoreApplication::applicationDirPath())),
           simulatedVoltageSource(std::move(voltageSource)), simulateBaremetal(simulateBaremetal)
     {
         simulatedAdcOverrun = std::move(adcOverrun);

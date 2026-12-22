@@ -3,18 +3,24 @@ param(
     [Parameter(Mandatory)][string]$Package,
     [ValidateSet('Full','TU-only')][string]$Flavor = 'Full',
     [string]$OffscreenPlugins,
-    [string]$LauncherDirectory
+    [string]$ShortcutDirectory
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath $Package).ProviderPath
-$launchDirectory = if ($LauncherDirectory) { (Resolve-Path -LiteralPath $LauncherDirectory).ProviderPath } else { $root }
 $names = @('brp_tu.exe')
 if ($Flavor -eq 'Full') { $names += 'brp_debug.exe' }
 elseif (Get-ChildItem -LiteralPath $root -Recurse -File -Filter 'brp_debug.exe') { throw 'Unexpected Debug executable in TU-only.' }
 
 foreach ($name in $names) {
     $exe = Join-Path $root "runtime/$name"
-    $start = Join-Path $launchDirectory $name
+    $start = Join-Path $root $name
+    if ($ShortcutDirectory) {
+        $label = if ($name -eq 'brp_tu.exe') { 'БРП · ТУ.lnk' } else { 'БРП · Debug.lnk' }
+        $start = Join-Path $ShortcutDirectory $label
+        if (-not (Test-Path -LiteralPath $start)) { throw "Missing shortcut $start" }
+        $shell = New-Object -ComObject WScript.Shell
+        if ($shell.CreateShortcut($start).TargetPath -ne (Join-Path $root $name)) { throw "Unexpected target for $start" }
+    }
     if (-not (Test-Path -LiteralPath $start)) { throw "Missing launcher $start" }
     $beforePath = $env:PATH
     $beforePlugin = $env:QT_PLUGIN_PATH
