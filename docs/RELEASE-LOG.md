@@ -22,3 +22,9 @@
 `CMakeLists.txt` выделяет общие библиотеки и отдельные цели для двух UI, EXE, значков и данных. `CMakePresets.json` добавляет Release, RelWithDebInfo, MinSizeRel и Debug. Выходы размещаются в `build/<профиль>/editions/<редакция>/<конфигурация>`. Старый явный переключатель `BRP_ENABLE_MANUAL_TESTS` оставлен для CI, Qt Creator и прежнего сборщика.
 
 В `build/release` выполнен цикл `cmake --preset brp-release -DBRP_TU_ONLY=OFF`, `ON`, `OFF`. После каждого шага выполнены `cmake --build --preset brp-release` и `cmake --install build/release --config Release --component brp_payload --prefix <QA>`. Получено 4, 2 и 4 EXE, включая точки входа. Два Full-комплекта и TU-only лежат в `build/qa/install-*`. Изолированный повтор исходного сценария Debug прошёл 1/1. Приёмка готовой поставки и проверка оставшихся конфигураций ведутся отдельно.
+
+## BRP-03 · общий каталог поставки
+
+`brp_prepare_payload` запускает `cmake --install` для одной Release-сборки, объединяет зависимости через `windeployqt`, проверяет PE AMD64 у EXE, библиотек и обязательных плагинов, записывает версии и SHA-256 в `.brp/build.json`. При отсутствии FTDI или MSVC runtime упаковка останавливается с именем соответствующей настройки. Заголовки закрытого RTL2 SDK берутся из локальной копии. Для MinGW SDK размещён в `build/dependencies/rtl2-sdk`: апостроф в имени исходной папки дробил пути заголовков в зависимостях GCC/Ninja и вызывал пересборку.
+
+`cmake --build --preset brp-release --target brp_prepare_payload` собрал `build/release/delivery/Release/Full/BRP`. Повторный вызов не компилировал и не запускал `windeployqt` (`build/qa/prepare-repeat.log`). Оба EXE запущены из копии в каталоге с кириллицей и пробелами через `tests/ReleaseLaunch.ps1`. PATH ограничен системными каталогами, использован поставляемый `qwindows.dll`. Чистая отдельная Windows и оборудование ещё не проверены. [Правила развёртывания Qt](https://doc.qt.io/qt-6.8/windows-deployment.html).
