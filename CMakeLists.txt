@@ -6,7 +6,16 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(CTest)
-option(BRP_ENABLE_MANUAL_TESTS "Включить инженерный режим, историю и диагностику БРП" ON)
+option(BRP_TU_ONLY "Собрать только редакцию ТУ" OFF)
+set(brp_unified OFF)
+if(BRP_TU_ONLY OR NOT DEFINED BRP_ENABLE_MANUAL_TESTS)
+    set(brp_unified ON)
+    set(BRP_ENABLE_MANUAL_TESTS OFF)
+endif()
+set(brp_build_engineering ${BRP_ENABLE_MANUAL_TESTS})
+if(brp_unified AND NOT BRP_TU_ONLY)
+    set(brp_build_engineering ON)
+endif()
 set(BRP_COUNTER_SOURCE "baremetal" CACHE STRING "Источник счётчика RS-485: baremetal или manual")
 set_property(CACHE BRP_COUNTER_SOURCE PROPERTY STRINGS baremetal manual)
 if(NOT BRP_COUNTER_SOURCE STREQUAL "baremetal" AND NOT BRP_COUNTER_SOURCE STREQUAL "manual")
@@ -17,7 +26,7 @@ set(RTL2_ROOT "" CACHE PATH "Корень распакованного SDK RTL2 
 set(RTL2_BRIDGE_DIR "" CACHE PATH "Каталог с DLL и импортной библиотекой моста RTL2, собранного MSVC")
 set(RTL2_FTD2XX_DLL "" CACHE FILEPATH "64-bit ftd2xx.dll из FTDI D2XX runtime (не входит в архив RTL2)")
 find_package(Qt6 6.8 REQUIRED COMPONENTS Core Widgets SerialPort Network Concurrent)
-if(BRP_ENABLE_MANUAL_TESTS)
+if(brp_build_engineering)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Sql)
 endif()
 qt_standard_project_setup()
@@ -104,61 +113,156 @@ add_custom_target(brp_build_revision
     VERBATIM
 )
 
-qt_add_library(brp_ui STATIC
-    app/portable_state.cpp
-    app/tu_report_writer.cpp
-    model/run_types.cpp
-    ui/brp_tu_window.cpp
-    ui/mb2620_panel.cpp
-    ui/address_set_model.cpp
-    ui/test_page.cpp
-    ui/tu_flow_widget.cpp
-    ui/run_journal_overlay.cpp
-    ui/encoding_utils.cpp
-)
-add_dependencies(brp_ui brp_build_revision)
-target_compile_definitions(brp_ui PUBLIC BRP_ENABLE_MANUAL_TESTS=$<BOOL:${BRP_ENABLE_MANUAL_TESTS}>
-    BRP_COUNTER_BAREMETAL=$<STREQUAL:${BRP_COUNTER_SOURCE},baremetal>)
-target_include_directories(brp_ui
-    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ui"
-    PRIVATE "${CMAKE_CURRENT_BINARY_DIR}"
-)
-target_link_libraries(brp_ui
-    PUBLIC Qt6::Widgets
-    PRIVATE brp_frames tu_hardware yafk_data yaml-cpp Qt6::SerialPort Qt6::Concurrent
-)
-
-if(MINGW)
-    target_compile_options(brp_ui PRIVATE -Wa,-mbig-obj)
-endif()
-
-if(BRP_ENABLE_MANUAL_TESTS)
-    target_sources(brp_ui PRIVATE ui/metadata_service.cpp ui/metadata_service.h)
-    target_link_libraries(brp_ui PRIVATE Qt6::Sql)
-endif()
-
-qt_add_executable(tu_app WIN32 app/main.cpp)
-target_link_libraries(tu_app PRIVATE brp_ui)
-
 if(WIN32)
     enable_language(RC)
-    set(brp_icon_name brp_tu)
-    if(BRP_ENABLE_MANUAL_TESTS)
-        set(brp_icon_name brp_debug)
+endif()
+
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/seed_brp_stand.cmake" CONTENT [=[
+if(NOT EXISTS "${destination}/stand_brp.yaml")
+    file(COPY "${source}" DESTINATION "${destination}")
+endif()
+]=] @ONLY)
+
+function(brp_add_edition ui app launcher runtime_data manual variant)
+    qt_add_library(${ui} STATIC
+        app/portable_state.cpp
+        app/tu_report_writer.cpp
+        model/run_types.cpp
+        ui/brp_tu_window.cpp
+        ui/mb2620_panel.cpp
+        ui/address_set_model.cpp
+        ui/test_page.cpp
+        ui/tu_flow_widget.cpp
+        ui/run_journal_overlay.cpp
+        ui/encoding_utils.cpp
+    )
+    add_dependencies(${ui} brp_build_revision)
+    target_compile_definitions(${ui} PUBLIC BRP_ENABLE_MANUAL_TESTS=$<BOOL:${manual}>
+        BRP_COUNTER_BAREMETAL=$<STREQUAL:${BRP_COUNTER_SOURCE},baremetal>)
+    target_include_directories(${ui}
+        PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ui"
+        PRIVATE "${CMAKE_CURRENT_BINARY_DIR}"
+    )
+    target_link_libraries(${ui}
+        PUBLIC Qt6::Widgets
+        PRIVATE brp_frames tu_hardware yafk_data yaml-cpp Qt6::SerialPort Qt6::Concurrent
+    )
+
+    if(MINGW)
+        target_compile_options(${ui} PRIVATE -Wa,-mbig-obj)
     endif()
-    set(BRP_APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/app/windows/${brp_icon_name}.ico")
-    set(brp_icon_resource "${CMAKE_CURRENT_BINARY_DIR}/brp_app_icon.rc")
-    configure_file(app/windows/brp_app_icon.rc.in "${brp_icon_resource}" @ONLY)
-    set_source_files_properties("${brp_icon_resource}" PROPERTIES OBJECT_DEPENDS "${BRP_APP_ICON}")
-    target_sources(tu_app PRIVATE "${brp_icon_resource}")
-    add_executable(brp_portable_launcher WIN32 app/windows/portable_launcher.cpp "${brp_icon_resource}")
-    target_compile_definitions(brp_portable_launcher PRIVATE UNICODE _UNICODE BRP_PORTABLE_EXE=L"${brp_icon_name}.exe")
-    if(MSVC)
-        set_property(TARGET brp_portable_launcher PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
-        target_compile_options(brp_portable_launcher PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>")
-    elseif(MINGW)
-        target_link_options(brp_portable_launcher PRIVATE -municode -static)
+
+    if(manual)
+        target_sources(${ui} PRIVATE ui/metadata_service.cpp ui/metadata_service.h)
+        target_link_libraries(${ui} PRIVATE Qt6::Sql)
     endif()
+
+    qt_add_executable(${app} WIN32 app/main.cpp)
+    target_link_libraries(${app} PRIVATE ${ui})
+    set(edition_dir "${CMAKE_CURRENT_BINARY_DIR}/editions/${variant}/$<CONFIG>")
+    if(brp_unified)
+        set_target_properties(${app} PROPERTIES OUTPUT_NAME "${variant}" RUNTIME_OUTPUT_DIRECTORY "${edition_dir}/runtime")
+    endif()
+
+    if(WIN32)
+        set(brp_icon_name "${variant}")
+        set(BRP_APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/app/windows/${brp_icon_name}.ico")
+        set(brp_icon_resource "${CMAKE_CURRENT_BINARY_DIR}/${variant}_icon.rc")
+        configure_file(app/windows/brp_app_icon.rc.in "${brp_icon_resource}" @ONLY)
+        set_source_files_properties("${brp_icon_resource}" PROPERTIES OBJECT_DEPENDS "${BRP_APP_ICON}")
+        target_sources(${app} PRIVATE "${brp_icon_resource}")
+        add_executable(${launcher} WIN32 app/windows/portable_launcher.cpp "${brp_icon_resource}")
+        if(brp_unified)
+            set_target_properties(${launcher} PROPERTIES OUTPUT_NAME "${variant}" RUNTIME_OUTPUT_DIRECTORY "${edition_dir}")
+        endif()
+        target_compile_definitions(${launcher} PRIVATE UNICODE _UNICODE BRP_PORTABLE_EXE=L"${brp_icon_name}.exe")
+        if(MSVC)
+            set_property(TARGET ${launcher} PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
+            target_compile_options(${launcher} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>")
+        elseif(MINGW)
+            target_link_options(${launcher} PRIVATE -municode -static)
+        endif()
+    endif()
+
+    # Явный состав данных позволяет выпускать ТУ без инженерной базы и профилей.
+    set(brp_runtime_files
+        data/stand_brp.yaml
+        data/frame_checks.yaml
+        data/brp_addresses.json
+    )
+    if(manual)
+        list(APPEND brp_runtime_files
+            data/e2010_monitor.json
+            data/parameters.db
+            data/yagr_wiring.yaml
+        )
+    endif()
+    list(TRANSFORM brp_runtime_files PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+    # The stand profile is mutable runtime configuration, not a generated resource.
+    # Seed it only when absent. Rebuilding must not erase discovered connections.
+    set(brp_refresh_files ${brp_runtime_files})
+    list(REMOVE_ITEM brp_refresh_files "${CMAKE_CURRENT_SOURCE_DIR}/data/stand_brp.yaml")
+    add_custom_target(${runtime_data} ALL
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${app}>/data"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${brp_refresh_files} "$<TARGET_FILE_DIR:${app}>/data"
+        COMMAND ${CMAKE_COMMAND}
+            "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/data/stand_brp.yaml"
+            "-Ddestination=$<TARGET_FILE_DIR:${app}>/data"
+            -P "${CMAKE_CURRENT_BINARY_DIR}/seed_brp_stand.cmake"
+        DEPENDS ${app}
+        VERBATIM
+    )
+    if(NOT manual AND NOT brp_unified)
+        # При переключении конфигурации убираем только известные инженерные файлы из каталога сборки.
+        add_custom_command(TARGET ${runtime_data} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E rm -f
+                "$<TARGET_FILE_DIR:${app}>/data/e2010_monitor.json"
+                "$<TARGET_FILE_DIR:${app}>/data/parameters.db"
+                "$<TARGET_FILE_DIR:${app}>/data/yagr_wiring.yaml"
+            VERBATIM
+        )
+    endif()
+    if(brp_unified)
+        install(TARGETS ${app} RUNTIME DESTINATION runtime COMPONENT brp_payload)
+        if(WIN32)
+            install(TARGETS ${launcher} RUNTIME DESTINATION . COMPONENT brp_payload)
+        endif()
+        install(FILES ${brp_runtime_files} DESTINATION runtime/data COMPONENT brp_payload)
+        install(FILES ${brp_runtime_files} DESTINATION data COMPONENT brp_payload)
+    else()
+        install(TARGETS ${app} RUNTIME DESTINATION .)
+    endif()
+    if(BRP_ENABLE_MB2620)
+        list(APPEND runtime_dlls "$<TARGET_FILE:brp_rtl2_bridge>")
+    endif()
+    if(BRP_ENABLE_MB2620 AND RTL2_FTD2XX_DLL)
+        list(APPEND runtime_dlls "${RTL2_FTD2XX_DLL}")
+    endif()
+    if(WIN32)
+        list(APPEND runtime_dlls "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lusbapi/Lusbapi64.dll")
+    endif()
+    if(runtime_dlls)
+        add_custom_command(TARGET ${runtime_data} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${runtime_dlls} "$<TARGET_FILE_DIR:${app}>" VERBATIM)
+        if(NOT brp_unified)
+            install(FILES ${runtime_dlls} DESTINATION .)
+        endif()
+    endif()
+    if(NOT brp_unified)
+        install(FILES ${brp_runtime_files} DESTINATION data)
+    endif()
+endfunction()
+
+set(brp_primary_variant brp_tu)
+if(BRP_ENABLE_MANUAL_TESTS)
+    set(brp_primary_variant brp_debug)
+endif()
+brp_add_edition(brp_ui tu_app brp_portable_launcher brp_runtime_data
+    "${BRP_ENABLE_MANUAL_TESTS}" "${brp_primary_variant}")
+if(brp_unified AND brp_build_engineering)
+    brp_add_edition(brp_ui_engineering brp_app_engineering brp_launcher_engineering brp_runtime_engineering ON brp_debug)
 endif()
 
 option(BRP_BUILD_E2010_STRESS "Собрать отдельную утилиту нагрузки Е20-10" OFF)
@@ -174,77 +278,6 @@ if(BRP_BUILD_E2010_STRESS)
                 "$<TARGET_FILE_DIR:brp_e2010_stress>"
             VERBATIM)
     endif()
-endif()
-
-# Явный состав данных позволяет выпускать ТУ без инженерной базы и профилей.
-set(brp_runtime_files
-    data/stand_brp.yaml
-    data/frame_checks.yaml
-    data/brp_addresses.json
-)
-if(BRP_ENABLE_MANUAL_TESTS)
-    list(APPEND brp_runtime_files
-        data/e2010_monitor.json
-        data/parameters.db
-        data/yagr_wiring.yaml
-    )
-endif()
-list(TRANSFORM brp_runtime_files PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
-# The stand profile is mutable runtime configuration, not a generated resource.
-# Seed it only when absent. Rebuilding must not erase discovered connections.
-set(brp_refresh_files ${brp_runtime_files})
-list(REMOVE_ITEM brp_refresh_files "${CMAKE_CURRENT_SOURCE_DIR}/data/stand_brp.yaml")
-file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/seed_brp_stand.cmake" CONTENT [=[
-if(NOT EXISTS "${destination}/stand_brp.yaml")
-    file(COPY "${source}" DESTINATION "${destination}")
-endif()
-]=] @ONLY)
-add_custom_target(brp_runtime_data ALL
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:tu_app>/data"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${brp_refresh_files} "$<TARGET_FILE_DIR:tu_app>/data"
-    COMMAND ${CMAKE_COMMAND}
-        "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/data/stand_brp.yaml"
-        "-Ddestination=$<TARGET_FILE_DIR:tu_app>/data"
-        -P "${CMAKE_CURRENT_BINARY_DIR}/seed_brp_stand.cmake"
-    DEPENDS tu_app
-    VERBATIM
-)
-if(NOT BRP_ENABLE_MANUAL_TESTS)
-    # При переключении конфигурации убираем только известные инженерные файлы из каталога сборки.
-    add_custom_command(TARGET brp_runtime_data POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E rm -f
-            "$<TARGET_FILE_DIR:tu_app>/data/e2010_monitor.json"
-            "$<TARGET_FILE_DIR:tu_app>/data/parameters.db"
-            "$<TARGET_FILE_DIR:tu_app>/data/yagr_wiring.yaml"
-        VERBATIM
-    )
-endif()
-install(TARGETS tu_app RUNTIME DESTINATION .)
-if(BRP_ENABLE_MB2620)
-    add_custom_command(TARGET brp_runtime_data POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "$<TARGET_FILE:brp_rtl2_bridge>" "$<TARGET_FILE_DIR:tu_app>"
-        VERBATIM)
-    install(FILES "$<TARGET_FILE:brp_rtl2_bridge>" DESTINATION .)
-endif()
-if(BRP_ENABLE_MB2620 AND RTL2_FTD2XX_DLL)
-    add_custom_command(TARGET brp_runtime_data POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${RTL2_FTD2XX_DLL}" "$<TARGET_FILE_DIR:tu_app>"
-        VERBATIM
-    )
-    install(FILES "${RTL2_FTD2XX_DLL}" DESTINATION .)
-endif()
-install(FILES ${brp_runtime_files} DESTINATION data)
-if(WIN32)
-    add_custom_command(TARGET brp_runtime_data POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lusbapi/Lusbapi64.dll"
-            "$<TARGET_FILE_DIR:tu_app>"
-        VERBATIM
-    )
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lusbapi/Lusbapi64.dll" DESTINATION .)
 endif()
 
 if(BUILD_TESTING)
@@ -298,6 +331,29 @@ if(BUILD_TESTING)
     target_link_libraries(brp_scenario_test PRIVATE
         brp_ui orbita tu_hardware Qt6::Network Qt6::Concurrent)
     add_dependencies(brp_scenario_test brp_runtime_data)
+    if(brp_unified)
+        set_target_properties(brp_scenario_test mb2620_request_test PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:tu_app>")
+    endif()
+    if(TARGET brp_app_engineering)
+        qt_add_executable(brp_scenario_engineering tests/brp_scenario_test.cpp)
+        target_link_libraries(brp_scenario_engineering PRIVATE
+            brp_ui_engineering orbita tu_hardware Qt6::Network Qt6::Concurrent)
+        add_dependencies(brp_scenario_engineering brp_runtime_engineering)
+        set_target_properties(brp_scenario_engineering PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:brp_app_engineering>")
+        add_test(NAME brp.engineering.scenario COMMAND brp_scenario_engineering -platform offscreen)
+        add_test(NAME brp.engineering.adc_recovery COMMAND brp_scenario_engineering -platform offscreen --adc-recovery)
+        add_test(NAME brp.engineering.power_limits COMMAND brp_scenario_engineering -platform offscreen --power-limits)
+        add_test(NAME brp.engineering.yasm COMMAND brp_scenario_engineering -platform offscreen --yasm-simulation)
+        set_tests_properties(brp.engineering.scenario brp.engineering.adc_recovery
+            brp.engineering.power_limits brp.engineering.yasm PROPERTIES TIMEOUT 120)
+        if(WIN32)
+            set_tests_properties(brp.engineering.scenario brp.engineering.adc_recovery
+                brp.engineering.power_limits brp.engineering.yasm PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        endif()
+    endif()
     add_test(NAME brp.scenario COMMAND brp_scenario_test -platform offscreen)
     set_tests_properties(brp.scenario PROPERTIES TIMEOUT 120)
     add_test(NAME brp.adc_recovery COMMAND brp_scenario_test -platform offscreen --adc-recovery)

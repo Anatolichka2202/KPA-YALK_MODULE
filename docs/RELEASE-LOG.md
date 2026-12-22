@@ -16,3 +16,9 @@
 Команды исходной проверки: `cmake --build build/native-tu --parallel 5`, `cmake --build build/native-debug --parallel 5` и `ctest --test-dir <каталог> --output-on-failure --parallel 3`. ТУ 10/10, Debug 11/12. Исходный сценарий Debug остановился на «Не удалось открыть сохранённый прогон» при параллельном запуске. Логи `build/qa/baseline-tu.log` и `build/qa/baseline-debug.log`. Изолированный повтор сохранён в `build/qa/baseline-debug-retry.log`.
 
 Проверяемые изменения первого этапа: общие цели CMake, разделённые выходы двух редакций, сборка зависимостей в одном чистом промежуточном каталоге, два формата поверх него. Методики и стендовые данные в этой работе не меняются.
+
+## BRP-02 · единая конфигурация
+
+`CMakeLists.txt` выделяет общие библиотеки и отдельные цели для двух UI, EXE, значков и данных. `CMakePresets.json` добавляет Release, RelWithDebInfo, MinSizeRel и Debug. Выходы размещаются в `build/<профиль>/editions/<редакция>/<конфигурация>`. Старый явный переключатель `BRP_ENABLE_MANUAL_TESTS` оставлен для CI, Qt Creator и прежнего сборщика.
+
+В `build/release` выполнен цикл `cmake --preset brp-release -DBRP_TU_ONLY=OFF`, `ON`, `OFF`. После каждого шага выполнены `cmake --build --preset brp-release` и `cmake --install build/release --config Release --component brp_payload --prefix <QA>`. Получено 4, 2 и 4 EXE, включая точки входа. Два Full-комплекта и TU-only лежат в `build/qa/install-*`. Изолированный повтор исходного сценария Debug прошёл 1/1. Приёмка готовой поставки и проверка оставшихся конфигураций ведутся отдельно.

@@ -1,6 +1,47 @@
 {
-  "version": 2,
+  "version": 3,
   "configurePresets": [
+    {
+      "name": "brp-common",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "BRP_COUNTER_SOURCE": "baremetal",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "brp-release",
+      "inherits": "brp-common",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "brp-relwithdebinfo",
+      "inherits": "brp-common",
+      "binaryDir": "${sourceDir}/build/relwithdebinfo",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "brp-minsizerel",
+      "inherits": "brp-common",
+      "binaryDir": "${sourceDir}/build/minsizerel",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "MinSizeRel"
+      }
+    },
+    {
+      "name": "brp-debug",
+      "inherits": "brp-common",
+      "binaryDir": "${sourceDir}/build/debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
     {
       "name": "tu-release",
       "displayName": "БРП · финальная ТУ",
@@ -36,6 +77,26 @@
     }
   ],
   "buildPresets": [
+    {
+      "name": "brp-release",
+      "configurePreset": "brp-release",
+      "jobs": 8
+    },
+    {
+      "name": "brp-relwithdebinfo",
+      "configurePreset": "brp-relwithdebinfo",
+      "jobs": 8
+    },
+    {
+      "name": "brp-minsizerel",
+      "configurePreset": "brp-minsizerel",
+      "jobs": 8
+    },
+    {
+      "name": "brp-debug",
+      "configurePreset": "brp-debug",
+      "jobs": 8
+    },
     {
       "name": "tu-release",
       "configurePreset": "tu-release",
