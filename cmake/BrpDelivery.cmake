@@ -2,7 +2,7 @@ set(BRP_VC_RUNTIME_DLL "$ENV{BRP_VC_RUNTIME_DLL}" CACHE FILEPATH "Разрешё
 set(BRP_DIST_DIR "${CMAKE_SOURCE_DIR}/dist" CACHE PATH "Каталог результатов упаковки БРП")
 get_filename_component(brp_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
 set(brp_flavor TU-only)
-set(brp_package_targets tu_app brp_portable_launcher)
+set(brp_package_targets tu_app brp_portable_launcher brp_update)
 if(TARGET brp_app_engineering)
     set(brp_flavor Full)
     list(APPEND brp_package_targets brp_app_engineering brp_launcher_engineering)
@@ -63,4 +63,8 @@ find_program(BRP_ISCC NAMES ISCC.exe
 add_custom_target(package_installer
     COMMAND ${CMAKE_COMMAND} "-DSETTINGS=${brp_generated}" "-DDIST=${BRP_DIST_DIR}"
         "-DISCC=${BRP_ISCC}" -P "${CMAKE_CURRENT_LIST_DIR}/PackageInstaller.cmake"
+    DEPENDS brp_prepare_payload VERBATIM)
+add_custom_target(package_update
+    COMMAND ${CMAKE_COMMAND} "-DSETTINGS=${brp_generated}" "-DDIST=${BRP_DIST_DIR}"
+        -P "${CMAKE_CURRENT_LIST_DIR}/PackageUpdate.cmake"
     DEPENDS brp_prepare_payload VERBATIM)

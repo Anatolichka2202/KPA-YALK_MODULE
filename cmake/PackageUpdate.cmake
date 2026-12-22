@@ -1,0 +1,32 @@
+cmake_minimum_required(VERSION 3.20)
+include("${SETTINGS}")
+set(channel "$ENV{BRP_UPDATE_CHANNEL}")
+set(sequence "$ENV{BRP_UPDATE_SEQUENCE}")
+set(thumbprint "$ENV{BRP_SIGNER_THUMBPRINT}")
+if(NOT channel MATCHES "^(stable|experimental)$" OR NOT sequence MATCHES "^[1-9][0-9]*$"
+   OR NOT thumbprint MATCHES "^[0-9A-Fa-f]+$")
+    message(FATAL_ERROR "Задайте BRP_UPDATE_CHANNEL, BRP_UPDATE_SEQUENCE и BRP_SIGNER_THUMBPRINT.")
+endif()
+set(name BRP-Update-x64.zip)
+if(flavor STREQUAL "TU-only")
+    set(name BRP-Update-TU-only-x64.zip)
+endif()
+set(next "${stage}/update-next")
+file(MAKE_DIRECTORY "${next}")
+set(path "${next}/${name}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E tar cf "${path}" --format=zip -- BRP
+    WORKING_DIRECTORY "${stage}" COMMAND_ERROR_IS_FATAL ANY)
+set(base_args)
+if(DEFINED ENV{BRP_BASE_STABLE_REVISION} AND NOT "$ENV{BRP_BASE_STABLE_REVISION}" STREQUAL "")
+    set(base_args -BaseStableRevision "$ENV{BRP_BASE_STABLE_REVISION}")
+endif()
+execute_process(COMMAND powershell.exe -NoProfile -File "${source}/release/Sign-BrpUpdate.ps1"
+    -Archive "${path}" -BuildMetadata "${stage}/BRP/.brp/build.json"
+    -Channel "${channel}" -Sequence "${sequence}" -Thumbprint "${thumbprint}" ${base_args}
+    COMMAND_ERROR_IS_FATAL ANY)
+set(output "${DIST}/updates/${channel}/${flavor}")
+file(MAKE_DIRECTORY "${output}")
+file(RENAME "${path}" "${output}/${name}")
+file(RENAME "${next}/manifest.json.p7s" "${output}/manifest.json.p7s")
+file(RENAME "${next}/manifest.json" "${output}/manifest.json")
+message(STATUS "Подписанный пакет: ${output}")

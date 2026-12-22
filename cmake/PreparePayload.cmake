@@ -61,6 +61,7 @@ execute_process(COMMAND "${CMAKE_COMMAND}" --install "${build}" --config "${conf
     --component brp_payload --prefix "${work}"
     COMMAND_ERROR_IS_FATAL ANY)
 set(runtime "${work}/runtime")
+require_x64("${runtime}/brp_update.exe")
 configure_file("${rtl2_bridge}" "${runtime}/brp_rtl2_bridge.dll" COPYONLY)
 configure_file("${rtl2_ftdi}" "${runtime}/ftd2xx.dll" COPYONLY)
 configure_file("${vc_runtime}" "${runtime}/vcruntime140.dll" COPYONLY)
