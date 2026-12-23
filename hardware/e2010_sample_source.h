@@ -44,7 +44,7 @@ public:
 
 private:
     void notifyError(const std::string& message) noexcept;
-    void readerLoop();
+    void readerLoop(std::optional<bool> usbHighSpeed);
 
 #ifdef _WIN32
     using GetDllVersionFn = DWORD (WINAPI *)(void);
@@ -67,6 +67,7 @@ private:
     // Глубина очереди I/O, не размер батча декодера.
     static constexpr std::size_t requestCount_ = 4;
     std::vector<int16_t> buffers_[requestCount_];
+    std::vector<int16_t> completedBuffer_;
     OVERLAPPED overlap_[requestCount_]{};
     IO_REQUEST_LUSBAPI requests_[requestCount_]{};
     bool pending_[requestCount_]{};

@@ -171,6 +171,7 @@ bool E2010SampleSource::configureHardware()
 
     adcParams_ = parameters;
     for (auto& buffer : buffers_) buffer.resize(bufferWords_);
+    completedBuffer_.resize(bufferWords_);
     module_->STOP_ADC();
     return true;
 }
@@ -270,6 +271,7 @@ bool E2010SampleSource::submitRead(std::size_t index)
     ZeroMemory(&overlap, sizeof(overlap));
     overlap.hEvent = event;
     if (!ResetEvent(event)) return false;
+    requests_[index].Buffer = buffers_[index].data();
     requests_[index].NumberOfWordsToPass = static_cast<DWORD>(bufferWords_);
     requests_[index].NumberOfWordsPassed = 0;
     if (!module_->ReadData(&requests_[index])) return false;
@@ -322,6 +324,10 @@ bool E2010SampleSource::start()
         notifyError(stopError_);
         return false;
     }
+    BYTE usbSpeed = INVALID_USB_SPEED_LUSBAPI;
+    std::optional<bool> usbHighSpeed;
+    if (module_->GetUsbSpeed(&usbSpeed) && (usbSpeed == USB20_LUSBAPI || usbSpeed == USB11_LUSBAPI))
+        usbHighSpeed = usbSpeed == USB20_LUSBAPI;
     stopEvent_ = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     if (!stopEvent_) {
         notifyError("E2010: cannot create stop event");
@@ -339,7 +345,6 @@ bool E2010SampleSource::start()
             closeIoEvents();
             return false;
         }
-        requests_[index].Buffer = buffers_[index].data();
         requests_[index].NumberOfWordsToPass = static_cast<DWORD>(bufferWords_);
         requests_[index].NumberOfWordsPassed = 0;
         requests_[index].Overlapped = &overlap_[index];
@@ -368,7 +373,7 @@ bool E2010SampleSource::start()
     stopRequested_ = false;
     running_ = true;
     try {
-        readerThread_ = std::thread(&E2010SampleSource::readerLoop, this);
+        readerThread_ = std::thread(&E2010SampleSource::readerLoop, this, usbHighSpeed);
     } catch (...) {
         running_ = false;
         stopAndDrainIo();
@@ -399,7 +404,7 @@ void E2010SampleSource::close() noexcept
     open_ = false;
 }
 
-void E2010SampleSource::readerLoop()
+void E2010SampleSource::readerLoop(std::optional<bool> usbHighSpeed)
 {
     std::size_t index = 0;
     using Clock = std::chrono::steady_clock;
@@ -412,6 +417,7 @@ void E2010SampleSource::readerLoop()
     std::chrono::microseconds longestSubmissionGap{};
     bool overrunReported = false;
     SampleSourceDiagnostics stats;
+    stats.usbHighSpeed = usbHighSpeed;
     const auto usSince = [](auto start) {
         return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
     };
@@ -440,6 +446,7 @@ void E2010SampleSource::readerLoop()
                             + std::to_string(GetLastError()));
                 break;
             }
+            const auto completed = Clock::now();
             pending_[index] = false;
             if (recordTiming) {
                 timing.request = static_cast<unsigned>(index);
@@ -457,14 +464,12 @@ void E2010SampleSource::readerLoop()
             }
 
             completedWords_.fetch_add(words);
-            // Существующий контракт: один ReadData -> один vector<int16_t>.
-            // Копируем завершённый батч, прежде чем драйвер снова получит буфер.
-            const auto* begin = buffers_[index].data();
-            const auto copyStarted = recordTiming ? Clock::now() : origin;
-            std::vector<int16_t> samples(begin, begin + words);
-            if (recordTiming) timing.copyUs = usSince(copyStarted);
             if (stopRequested_.load()) break;
+            // Завершённый запрос уже не использует буфер. Подставляем
+            // запасной и снова ставим ReadData до выделения и копирования.
+            buffers_[index].swap(completedBuffer_);
             const auto submitStarted = recordTiming ? Clock::now() : origin;
+            stats.maxRequeueUs = (std::max)(stats.maxRequeueUs, usSince(completed));
             if (!submitRead(index)) {
                 notifyError("E2010: ReadData failed");
                 break;
@@ -481,6 +486,10 @@ void E2010SampleSource::readerLoop()
             lastSubmission = submitted;
             // Порядок доставки совпадает с порядком постановки запросов.
             index = (index + 1) % requestCount_;
+            const auto copyStarted = recordTiming ? Clock::now() : origin;
+            const auto* begin = completedBuffer_.data();
+            std::vector<int16_t> samples(begin, begin + words);
+            if (recordTiming) timing.copyUs = usSince(copyStarted);
             // Не выполняем запрос состояния из второго потока и не задерживаем
             // повторную постановку ReadData. Опционально, для A/B на стенде.
             const auto requestedChecks = fifoChecksRequested_.load();
@@ -495,15 +504,19 @@ void E2010SampleSource::readerLoop()
                     break;
                 }
                 ++stats.fifoPolls;
-                stats.fifoMaxBytes = (std::max)(stats.fifoMaxBytes, static_cast<std::uint64_t>(state.MaxOfBufferFilling));
-                stats.fifoCapacityBytes = state.BufferSize;
+                // Lusbapi сообщает размер FIFO в отсчётах, отчёт БРП ведётся в байтах.
+                const auto fifoBytes = std::uint64_t{state.CurBufferFilling} * sizeof(int16_t);
+                const auto fifoMaxBytes = std::uint64_t{state.MaxOfBufferFilling} * sizeof(int16_t);
+                const auto fifoCapacityBytes = std::uint64_t{state.BufferSize} * sizeof(int16_t);
+                stats.fifoMaxBytes = (std::max)(stats.fifoMaxBytes, fifoMaxBytes);
+                stats.fifoCapacityBytes = fifoCapacityBytes;
                 const bool overrun = state.BufferOverrun & (1u << BUFFER_OVERRUN_E2010);
                 if (recordTiming) {
                     timing.fifoPolled = true;
                     timing.pollUs = pollUs;
-                    timing.fifoBytes = state.CurBufferFilling;
-                    timing.fifoMaxBytes = state.MaxOfBufferFilling;
-                    timing.fifoCapacityBytes = state.BufferSize;
+                    timing.fifoBytes = fifoBytes;
+                    timing.fifoMaxBytes = fifoMaxBytes;
+                    timing.fifoCapacityBytes = fifoCapacityBytes;
                     timing.fifoOverrun = overrun;
                 }
                 if (overrun && !overrunReported) {
@@ -511,9 +524,9 @@ void E2010SampleSource::readerLoop()
                     std::ostringstream detail;
                     detail << "E2010: ADC buffer overrun; completed_words=" << completedWords_.load()
                            << "; max_read_gap_us=" << longestSubmissionGap.count()
-                           << "; fifo_bytes=" << state.CurBufferFilling
-                           << "; fifo_max_bytes=" << state.MaxOfBufferFilling
-                           << "; fifo_capacity_bytes=" << state.BufferSize;
+                           << "; fifo_bytes=" << fifoBytes
+                           << "; fifo_max_bytes=" << fifoMaxBytes
+                           << "; fifo_capacity_bytes=" << fifoCapacityBytes;
                     notifyError(detail.str());
                 }
                 overrunReported = overrun;
@@ -547,8 +560,9 @@ void E2010SampleSource::readerLoop()
         if (!module_->GET_DATA_STATE(&state)) recordStopError("E2010: final GET_DATA_STATE failed");
         else {
             ++stats.fifoPolls;
-            stats.fifoMaxBytes = (std::max)(stats.fifoMaxBytes, static_cast<std::uint64_t>(state.MaxOfBufferFilling));
-            stats.fifoCapacityBytes = state.BufferSize;
+            const auto fifoMaxBytes = std::uint64_t{state.MaxOfBufferFilling} * sizeof(int16_t);
+            stats.fifoMaxBytes = (std::max)(stats.fifoMaxBytes, fifoMaxBytes);
+            stats.fifoCapacityBytes = std::uint64_t{state.BufferSize} * sizeof(int16_t);
             if (!overrunReported && (state.BufferOverrun & (1u << BUFFER_OVERRUN_E2010))) ++stats.overruns;
         }
     }

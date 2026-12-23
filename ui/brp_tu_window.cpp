@@ -7753,9 +7753,12 @@ struct BrpTuWindow::Impl {
                     }
                     if (const auto& stats = result.adcDiagnostics) {
                         const auto detail = QStringLiteral("Е20-10: максимальные интервалы, мкс · ReadData %1 · callback %2 · запрос FIFO %3. "
-                            "Опросов FIFO %4 · максимум %5/%6 байт · переполнений %7.")
+                            "Опросов FIFO %4 · максимум %5/%6 байт · переполнений %7. Пауза до ReadData %8 мкс. USB: %9.")
                             .arg(stats->maxReadGapUs).arg(stats->maxCallbackUs).arg(stats->maxFifoPollUs)
-                            .arg(stats->fifoPolls).arg(stats->fifoMaxBytes).arg(stats->fifoCapacityBytes).arg(stats->overruns);
+                            .arg(stats->fifoPolls).arg(stats->fifoMaxBytes).arg(stats->fifoCapacityBytes).arg(stats->overruns)
+                            .arg(stats->maxRequeueUs).arg(stats->usbHighSpeed.has_value()
+                                ? (*stats->usbHighSpeed ? QStringLiteral("High-Speed") : QStringLiteral("Full-Speed"))
+                                : QStringLiteral("не определён"));
                         appendLog(detail);
                         if (!run.runId.empty() && (finalizeAfterStop || preserveStand)) {
                             run.events.push_back({std::chrono::system_clock::now(), "rs485", "ADC_DIAGNOSTICS",

@@ -426,6 +426,9 @@ bool runSegment(ISampleSource& source, orbita::Orbita* decoder, const Options& o
                       {QStringLiteral("failed"), failed.load()}};
     if (const auto diagnostics = source.stopDiagnostics()) {
         state.insert(QStringLiteral("adc_read_gap_peak_us"), static_cast<qint64>(diagnostics->maxReadGapUs));
+        state.insert(QStringLiteral("adc_requeue_peak_us"), static_cast<qint64>(diagnostics->maxRequeueUs));
+        if (diagnostics->usbHighSpeed.has_value())
+            state.insert(QStringLiteral("usb_high_speed"), *diagnostics->usbHighSpeed);
         state.insert(QStringLiteral("adc_callback_peak_us"), static_cast<qint64>(diagnostics->maxCallbackUs));
         state.insert(QStringLiteral("fifo_poll_peak_us"), static_cast<qint64>(diagnostics->maxFifoPollUs));
         state.insert(QStringLiteral("fifo_max_bytes"), static_cast<qint64>(diagnostics->fifoMaxBytes));

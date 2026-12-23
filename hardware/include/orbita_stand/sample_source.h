@@ -13,6 +13,8 @@ namespace orbita::stand {
 struct SampleSourceDiagnostics {
     std::uint64_t maxReadGapUs = 0, maxCallbackUs = 0, maxFifoPollUs = 0;
     std::uint64_t fifoPolls = 0, fifoMaxBytes = 0, fifoCapacityBytes = 0, overruns = 0;
+    std::uint64_t maxRequeueUs = 0;
+    std::optional<bool> usbHighSpeed;
 };
 
 struct SampleBatchTiming {
