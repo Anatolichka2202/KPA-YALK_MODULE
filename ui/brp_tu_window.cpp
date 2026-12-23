@@ -6012,6 +6012,7 @@ struct BrpTuWindow::Impl {
     void consume(const std::vector<uint16_t>& receivedWords, int group, int cycle, std::optional<uint64_t> origin)
     {
         std::lock_guard<std::mutex> lock(dataMutex);
+        if (!acquisitionFault.isEmpty()) return;
 #if BRP_ENABLE_MANUAL_TESTS
         const auto yafkGroup = yafkSessionProcessor.group(receivedWords, group, cycle, origin);
         const auto& words = yafkGroup.words();
@@ -6434,7 +6435,8 @@ struct BrpTuWindow::Impl {
         QString loss;
         {
             std::lock_guard<std::mutex> lock(dataMutex);
-            if (simulatedAdcOverrun && reading && groupCount && acquisitionFault.isEmpty()
+            if (simulatedAdcOverrun && ((reading && groupCount) || atManchesterStage())
+                && acquisitionFault.isEmpty()
                 && simulatedAdcOverrun(currentStage))
                 acquisitionFault = QStringLiteral("E2010: ADC buffer overrun; имитация.");
             loss = acquisitionFault;
@@ -6445,7 +6447,7 @@ struct BrpTuWindow::Impl {
         }
         if (loss.isEmpty()) return false;
         const auto detail = QStringLiteral("Потеря отсчётов Орбиты: %1").arg(loss);
-        if (currentStage < 0 || streamMode != 0 || lastAdcRecoveryStage == currentStage
+        if (currentStage < 0 || (streamMode != 0 && !atManchesterStage()) || lastAdcRecoveryStage == currentStage
             || adcRecovery != AdcRecovery::Idle) {
             endSession(detail, RunVerdict::Error);
             return true;
@@ -7799,9 +7801,11 @@ struct BrpTuWindow::Impl {
                     watcher->deleteLater();
                     if (preserveStand) {
                         const auto requested = std::exchange(adcRecoveryStop, std::nullopt);
-                        if (!adcStopError.isEmpty()) {
+                        if (!adcStopError.isEmpty() || !result.yasmTxError.isEmpty()) {
                             adcRecovery = AdcRecovery::Idle;
-                            const auto detail = QStringLiteral("Не подтверждено закрытие Е20-10: %1").arg(adcStopError);
+                            const auto detail = !adcStopError.isEmpty()
+                                ? QStringLiteral("Не подтверждено закрытие Е20-10: %1").arg(adcStopError)
+                                : QStringLiteral("М2620 не подтвердил остановку передачи: %1").arg(result.yasmTxError);
                             recordStageEvent("ADC_REOPEN_FAILED", detail);
                             if (currentStage >= 0) endSession(detail, RunVerdict::Error, true);
                         } else if (requested || closeWhenStopped) {

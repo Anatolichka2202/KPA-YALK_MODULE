@@ -1740,7 +1740,10 @@ void testYasmCounterScope()
     const QTemporaryDir reports;
     require(reports.isValid(), "YASM counter report directory could not be created");
     qputenv("TU_REPORT_DIR", reports.path().toLocal8Bit());
-    BrpTuWindow window(true);
+    bool injected = false;
+    BrpTuWindow window([](const std::string&, double) -> std::optional<BrpTuWindow::SimulatedVoltagePoint> {
+        return std::nullopt;
+    }, [&](int stage) { return stage == 1 && !std::exchange(injected, true); });
     window.show();
     auto* mode = window.findChild<QComboBox*>("brpRunMode");
     auto* serial = window.findChild<QLineEdit*>("tuManualSerial");
@@ -1763,6 +1766,12 @@ void testYasmCounterScope()
         && steps.at(0).toObject().value(QStringLiteral("verdict")) == QStringLiteral("OK")
         && steps.at(1).toObject().value(QStringLiteral("verdict")) == QStringLiteral("OK"),
         "standalone YASM report must contain the two counter results");
+    const auto rs485 = steps.at(0).toObject().value(QStringLiteral("attempts")).toArray();
+    const auto manchester = steps.at(1).toObject().value(QStringLiteral("attempts")).toArray();
+    require(injected && rs485.size() == 1 && manchester.size() == 2
+        && manchester.first().toObject().value(QStringLiteral("verdict")) == QStringLiteral("ERROR")
+        && manchester.last().toObject().value(QStringLiteral("verdict")) == QStringLiteral("OK"),
+        "Manchester recovery must preserve RS-485 and repeat only the interrupted counter check");
     qunsetenv("TU_REPORT_DIR");
 }
 
