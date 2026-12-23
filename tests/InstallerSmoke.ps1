@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$Archive,
     [Parameter(Mandatory)][string]$Scratch,
-    [ValidateSet('Full','TU-only')][string]$Flavor = 'Full'
+    [ValidateSet('Full','TU-only')][string]$Flavor = 'Full',
+    [string]$TuOnlySetup
 )
 $ErrorActionPreference = 'Stop'
 $installer = (Resolve-Path -LiteralPath $Setup).ProviderPath
@@ -20,11 +21,11 @@ $links = Join-Path ([Environment]::GetFolderPath('Programs')) $group
 if (Test-Path -LiteralPath $links) { throw 'BRP shortcuts already exist. Use a disposable Windows user.' }
 $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
 
-function Run-Setup([string]$Stage, [switch]$WithData) {
+function Run-Setup([string]$Stage, [switch]$WithData, [string]$Executable = $installer) {
     $log = Join-Path $qa "$Stage.log"
     $parameters = $silent + @(('/DIR="' + $app + '"'), ('/LOG="' + $log + '"'))
     if ($WithData) { $parameters += '/BRPDATA="' + $data + '"' }
-    $process = Start-Process -FilePath $installer -ArgumentList $parameters -WindowStyle Hidden -Wait -PassThru
+    $process = Start-Process -FilePath $Executable -ArgumentList $parameters -WindowStyle Hidden -Wait -PassThru
     return $process.ExitCode
 }
 
@@ -58,6 +59,19 @@ try {
         if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $installed).Hash) {
             throw "Installed binary differs from Portable: $relative"
         }
+    }
+    if ($TuOnlySetup) {
+        if ($Flavor -ne 'Full') { throw 'Edition switching starts with a Full installation.' }
+        $database = Join-Path $data 'data/parameters.db'
+        $expected = (Get-FileHash -LiteralPath $database).Hash
+        $switchSetup = (Resolve-Path -LiteralPath $TuOnlySetup).ProviderPath
+        if ((Run-Setup 'switch-to-tu-only' -Executable $switchSetup) -ne 0) { throw 'Switch to TU-only failed.' }
+        if (Get-ChildItem -LiteralPath $app -Recurse -File -Filter brp_debug.exe) { throw 'TU-only retained an engineering executable.' }
+        if ((Get-FileHash -LiteralPath $database).Hash -ne $expected) { throw 'TU-only changed the engineering database.' }
+        if ((Run-Setup 'switch-back-to-full') -ne 0 -or (Get-FileHash -LiteralPath $database).Hash -ne $expected) {
+            throw 'Full restoration changed the engineering database.'
+        }
+        'Full -> TU-only -> Full preserved the external engineering database.'
     }
 } finally {
     $log = Join-Path $qa 'uninstall.log'

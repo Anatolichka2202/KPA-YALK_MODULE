@@ -42,8 +42,10 @@ Type: files; Name: "{group}\БРП · Debug.lnk"; Check: ReplacePayload
 [UninstallDelete]
 Type: files; Name: "{app}\.brp-installed"
 Type: files; Name: "{app}\.brp-active"
+Type: files; Name: "{app}\.brp-launcher-txn"
 Type: filesandordirs; Name: "{app}\.brp-versions"
 Type: filesandordirs; Name: "{app}\.brp-launchers"
+Type: filesandordirs; Name: "{app}\.brp-launcher-backup"
 
 [Code]
 const

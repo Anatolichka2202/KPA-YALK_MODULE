@@ -5,7 +5,8 @@ param(
     [string]$Setup,
     [string]$ReinstallSetup,
     [switch]$CheckLauncherTransaction,
-    [switch]$CheckDiscovery
+    [switch]$CheckDiscovery,
+    [switch]$CheckFaults
 )
 $ErrorActionPreference = 'Stop'
 $archivePath = (Resolve-Path -LiteralPath $Archive).ProviderPath
@@ -225,6 +226,47 @@ try {
         -not (Test-Path -LiteralPath $report) -or
         -not (Test-Path -LiteralPath (Join-Path (VersionData $second) 'stand_brp.yaml'))) {
         throw 'Stable rollback lost data, protocol history, or Experimental data.'
+    }
+    if ($CheckFaults) {
+        $serverScript = Join-Path $PSScriptRoot 'TruncatedReleaseServer.py'
+        $portFile = Join-Path $qa 'fault-http-port.txt'
+        $started = Join-Path $qa 'transfer-started'
+        $python = (Get-Command python.exe).Source
+        $options = @(('"' + $serverScript + '"'), ('"' + $qa + '"'), ('"' + $portFile + '"'), ('"' + $started + '"'))
+        $server = Start-Process -FilePath $python -ArgumentList $options -PassThru -WindowStyle Hidden
+        $interrupted = $null
+        try {
+            for ($i=0; $i -lt 50 -and -not (Test-Path -LiteralPath $portFile); $i++) { Start-Sleep -Milliseconds 100 }
+            $port = [IO.File]::ReadAllText($portFile)
+            if ($port -notmatch '^\d+$') { throw 'Fault fixture did not report its port.' }
+            Update "http://127.0.0.1:$port/S2/manifest.json" stable 'download failed'
+            if ((Active) -ne $s -or (Get-ChildItem -LiteralPath $root -Directory -Filter '.brp-work-*')) {
+                throw 'Truncated transfer affected active state or left staging files.'
+            }
+            $activeUpdater = Join-Path $root ".brp-versions/$s/brp_update.exe"
+            $options = @('apply','--package',('"' + $root + '"'),'--manifest',"http://127.0.0.1:$port/stall/S2/manifest.json",
+                '--channel','stable','--pin',$pin)
+            $interrupted = Start-Process -FilePath $activeUpdater -ArgumentList $options -PassThru -WindowStyle Hidden
+            for ($i=0; $i -lt 70 -and -not (Test-Path -LiteralPath $started); $i++) { Start-Sleep -Milliseconds 100 }
+            if ($interrupted.HasExited -or -not (Test-Path -LiteralPath $started)) { throw 'No in-flight release transfer to interrupt.' }
+            Stop-Process -Id $interrupted.Id
+            if (-not $interrupted.WaitForExit(5000) -or (Active) -ne $s -or
+                -not (Get-ChildItem -LiteralPath $root -Directory -Filter '.brp-work-*')) {
+                throw 'The forced updater stop did not leave the expected interrupted staging.'
+            }
+        } finally {
+            if ($interrupted -and -not $interrupted.HasExited) { Stop-Process -Id $interrupted.Id -ErrorAction SilentlyContinue }
+            if (-not $server.HasExited) { Stop-Process -Id $server.Id -ErrorAction SilentlyContinue }
+        }
+        $validDb = [IO.File]::ReadAllBytes($db)
+        [IO.File]::WriteAllText($db, 'invalid SQLite fixture')
+        try {
+            Update $s2 stable 'Cannot complete'
+            if ((Active) -ne $s -or (Get-ChildItem -LiteralPath $root -Directory -Filter '.brp-work-*')) {
+                throw 'Retry or partial migration left an inconsistent installation.'
+            }
+        } finally { [IO.File]::WriteAllBytes($db, $validDb) }
+        'Verified truncated transfer, forced updater termination and failed partial migration.'
     }
     $source = Join-Path $root ".brp-versions/$s/brp_tu.exe"
     $launcher = Start-Process -FilePath (Join-Path $root 'brp_tu.exe') -WindowStyle Hidden -PassThru
