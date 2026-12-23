@@ -20,8 +20,8 @@ SolidCompression=yes
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Files]
-Source: "{#Stage}\*"; DestDir: "{app}"; Excludes: "\data\*"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#Stage}\data\*"; DestDir: "{code:DataDir}\data"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "{#Stage}\*"; DestDir: "{app}"; Excludes: "\data\*"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: ReplacePayload
+Source: "{#Stage}\data\*"; DestDir: "{code:DataDir}\data"; Flags: onlyifdoesntexist uninsneveruninstall; Check: ReplacePayload
 
 [Icons]
 Name: "{group}\БРП · ТУ"; Filename: "{app}\brp_tu.exe"; WorkingDir: "{app}"
@@ -29,9 +29,9 @@ Name: "{group}\БРП · ТУ"; Filename: "{app}\brp_tu.exe"; WorkingDir: "{app}
 Name: "{group}\БРП · Debug"; Filename: "{app}\brp_debug.exe"; WorkingDir: "{app}"
 #else
 [InstallDelete]
-Type: files; Name: "{app}\brp_debug.exe"
-Type: files; Name: "{app}\runtime\brp_debug.exe"
-Type: files; Name: "{group}\БРП · Debug.lnk"
+Type: files; Name: "{app}\brp_debug.exe"; Check: ReplacePayload
+Type: files; Name: "{app}\runtime\brp_debug.exe"; Check: ReplacePayload
+Type: files; Name: "{group}\БРП · Debug.lnk"; Check: ReplacePayload
 #endif
 
 [UninstallDelete]
@@ -50,6 +50,7 @@ const
 var
   PackageLock: Integer;
   Locked: Boolean;
+  Maintenance: Boolean;
 
 function OpenFileLock(Name: String; Access, Share, Security, Creation, Flags, Template: Cardinal): Integer;
   external 'CreateFileW@kernel32.dll stdcall';
@@ -82,6 +83,75 @@ begin
   Result := Locked;
 end;
 
+function ReplacePayload(): Boolean;
+begin
+  Result := not Maintenance;
+end;
+
+function ValidVersionId(Id: String): Boolean;
+var
+  Index: Integer;
+begin
+  Result := Id = 'runtime';
+  if Result or (Length(Id) <> 32) then Exit;
+  for Index := 1 to Length(Id) do
+    if Pos(Id[Index], '0123456789abcdef') = 0 then Exit;
+  Result := True;
+end;
+
+function HasVersion(Id: String): Boolean;
+var
+  Runtime, Data: String;
+  Marker: AnsiString;
+begin
+  Result := False;
+  if not ValidVersionId(Id) then Exit;
+  if Id = 'runtime' then begin
+    Runtime := ExpandConstant('{app}\runtime');
+    Data := DataDir('') + '\data';
+  end else begin
+    Runtime := ExpandConstant('{app}\.brp-versions\') + Id;
+    Data := DataDir('') + '\.brp-versions\' + Id + '\data';
+    if not FileExists(Runtime + '\.brp-manifest.json') then Exit;
+    if not LoadStringFromFile(Data + '\.brp-data-v1', Marker) then Exit;
+    if Trim(Utf8Decode(Marker)) <> '1' then Exit;
+  end;
+  Result := FileExists(Runtime + '\brp_tu.exe') and
+    FileExists(Data + '\stand_brp.yaml') and FileExists(Data + '\brp_addresses.json');
+#if FullEdition == "1"
+  Result := Result and FileExists(Runtime + '\brp_debug.exe') and FileExists(Data + '\parameters.db');
+#endif
+end;
+
+function CompatibleUpdatedInstall(): Boolean;
+var
+  State: TArrayOfString;
+  Raw: AnsiString;
+  Metadata, Flavor: String;
+begin
+  Result := False;
+  if not FileExists(ExpandConstant('{app}\.brp-installed')) then Exit;
+  if not LoadStringFromFile(ExpandConstant('{app}\.brp\build.json'), Raw) then Exit;
+  Metadata := Utf8Decode(Raw);
+  StringChangeEx(Metadata, ' ', '', True);
+  StringChangeEx(Metadata, #9, '', True);
+#if FullEdition == "1"
+  Flavor := 'Full';
+#else
+  Flavor := 'TU-only';
+#endif
+  if Pos('"flavor":"' + Flavor + '"', Metadata) = 0 then Exit;
+  if not LoadStringsFromFile(ExpandConstant('{app}\.brp-active'), State) then Exit;
+  if GetArrayLength(State) <> 5 then Exit;
+  if (StrToInt64Def(State[3], -1) < 0) or (StrToInt64Def(State[4], -1) < 0) then Exit;
+  if not HasVersion(State[0]) or not HasVersion(State[2]) then Exit;
+  if (State[1] <> '-') and not HasVersion(State[1]) then Exit;
+  Result := FileExists(ExpandConstant('{app}\brp_tu.exe'));
+#if FullEdition == "1"
+  Result := Result and FileExists(ExpandConstant('{app}\brp_debug.exe'));
+#endif
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Destination: String;
@@ -94,19 +164,23 @@ begin
     Result := 'Каталог данных должен находиться вне папки программы.';
     Exit;
   end;
-  if FileExists(ExpandConstant('{app}\.brp-active')) then begin
-    Result := 'Сначала вернитесь к базовой версии штатным откатом БРП.';
-    Exit;
-  end;
   if not ForceDirectories(Destination) then
     Result := 'Не удалось создать каталог пользовательских данных БРП.'
   else if not HoldPackageLock() then
-    Result := 'БРП запущен. Завершите испытание и закройте приложение перед установкой.';
+    Result := 'БРП запущен. Завершите испытание и закройте приложение перед установкой.'
+  else if FileExists(ExpandConstant('{app}\.brp-active')) then begin
+    if not CompatibleUpdatedInstall() then
+      Result := 'Состав или данные обновлённой установки несовместимы. Сохраните данные и используйте подходящий установщик БРП.'
+    else begin
+      Maintenance := True;
+      Log('BRP maintenance reinstall: preserve payloads, active version, recovery state and user data.');
+    end;
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and
+  if (CurStep = ssPostInstall) and not Maintenance and
     not SaveStringToFile(ExpandConstant('{app}\.brp-installed'), Utf8Encode(DataDir('')), False) then
     RaiseException('Не удалось записать путь пользовательских данных БРП.');
 end;

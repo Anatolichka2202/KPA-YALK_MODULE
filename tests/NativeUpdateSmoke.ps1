@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Archive,
     [Parameter(Mandatory)][string]$Scratch,
-    [string]$Setup
+    [string]$Setup,
+    [string]$ReinstallSetup
 )
 $ErrorActionPreference = 'Stop'
 $archivePath = (Resolve-Path -LiteralPath $Archive).ProviderPath
@@ -80,7 +81,24 @@ function Switch-To([string]$Command, [string]$Expected) {
     if ($LASTEXITCODE -or (Active) -ne $Expected) { throw "Unexpected rollback target for $Command." }
 }
 
+function Verify-Maintenance([string]$Label, [string[]]$Files) {
+    if (-not $ReinstallSetup) { return }
+    $expected = foreach ($file in $Files) { (Get-FileHash -LiteralPath $file).Hash }
+    $installer = (Resolve-Path -LiteralPath $ReinstallSetup).ProviderPath
+    $log = Join-Path $qa "maintenance-$Label.log"
+    $options = $silent + @(('/DIR="' + $root + '"'), ('/LOG="' + $log + '"'))
+    $process = Start-Process -FilePath $installer -ArgumentList $options -Wait -PassThru -WindowStyle Hidden
+    if ($process.ExitCode) { throw "Maintenance installer failed: $($process.ExitCode). See $log" }
+    $actual = foreach ($file in $Files) { (Get-FileHash -LiteralPath $file).Hash }
+    if (($actual -join ',') -ne ($expected -join ',')) { throw "Maintenance changed preserved state: $Label" }
+    "Maintenance checked: $Label"
+}
+
 try {
+    if ($ReinstallSetup -and -not $Setup) { throw 'Maintenance regression requires an initial Setup.' }
+    if ($ReinstallSetup) {
+        Verify-Maintenance baseline @((Join-Path $data 'data/stand_brp.yaml'), (Join-Path $data 'data/parameters.db'))
+    }
     $stable = Make-Feed 'S' $stableRevision stable 1
     $e1 = Make-Feed 'E1' ('2' * 40) experimental 1
     $e2 = Make-Feed 'E2' ('3' * 40) experimental 2
@@ -98,6 +116,8 @@ try {
     python -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('create table qa_stable(value text)'); c.execute('insert into qa_stable values(?)',('stable data',)); c.commit()" $db
     if ($LASTEXITCODE) { throw 'Cannot create database fixture.' }
     $dbHash = (Get-FileHash -LiteralPath $db).Hash
+    Verify-Maintenance stable-active @($marker, $stableProfile, $db,
+        (Join-Path $root ".brp-versions/$s/brp_tu.exe"), (Join-Path $root 'runtime/brp_tu.exe'))
     Update $e1 experimental
     $first = Active
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -132,6 +152,8 @@ try {
     if ((Active) -ne $second) { throw 'Failed activation changed the working version.' }
     Update $url stable 'download failed'
     Switch-To stable $s
+    Verify-Maintenance stable-restored @($marker, $stableProfile, $db, $report,
+        (Join-Path (VersionData $second) 'stand_brp.yaml'))
     if ((Get-FileHash -LiteralPath $stableProfile).Hash -ne $sHash -or
         (Get-FileHash -LiteralPath $db).Hash -ne $dbHash -or
         -not (Test-Path -LiteralPath $report) -or
