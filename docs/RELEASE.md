@@ -156,7 +156,7 @@ Stable сеть не требуется.
 
 ```powershell
 docker build -t brp-qt-ci:6.8.3 release/docker
-docker run --rm --mount "type=bind,source=$($PWD.Path),target=/src,readonly" brp-qt-ci:6.8.3 sh -ec 'cmake -S /src -B /tmp/brp -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON && cmake --build /tmp/brp --parallel 2 && ctest --test-dir /tmp/brp --output-on-failure'
+docker run --rm --mount "type=bind,source=$($PWD.Path),target=/src,readonly" brp-qt-ci:6.8.3 sh -ec 'cmake -S /src -B /tmp/brp -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON && cmake --build /tmp/brp --parallel 3 && ctest --test-dir /tmp/brp --output-on-failure --parallel 2'
 ```
 
 Этот прогон предназначен для переносимой части C++/Qt. Windows Setup,
