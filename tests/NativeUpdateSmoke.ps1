@@ -151,7 +151,10 @@ try {
     Update $broken experimental 'Process did not finish'
     if ((Active) -ne $second) { throw 'Failed activation changed the working version.' }
     Update $url stable 'download failed'
+    $experimentalUpdater = Join-Path $root ".brp-versions/$second/brp_update.exe"
+    [IO.File]::WriteAllBytes($experimentalUpdater, [byte[]](0,1,2))
     Switch-To stable $s
+    'Stable restored with a damaged Experimental updater and no release server.'
     Verify-Maintenance stable-restored @($marker, $stableProfile, $db, $report,
         (Join-Path (VersionData $second) 'stand_brp.yaml'))
     if ((Get-FileHash -LiteralPath $stableProfile).Hash -ne $sHash -or

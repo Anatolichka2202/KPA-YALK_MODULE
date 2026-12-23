@@ -39,7 +39,8 @@ int main(int argc, char** argv)
             if (folder.dirName() == QStringLiteral(".brp-versions")) folder.cdUp();
             package = folder.absolutePath();
         }
-        if (command != QStringLiteral("verify") && qEnvironmentVariableIsEmpty("BRP_UPDATE_FORWARD")) {
+        // The bootstrap updater remains the recovery path even if the active updater is broken.
+        if (command == QStringLiteral("apply") && qEnvironmentVariableIsEmpty("BRP_UPDATE_FORWARD")) {
             const QDir root(package);
             QFile marker(root.filePath(QStringLiteral(".brp-active")));
             if (marker.open(QIODevice::ReadOnly)) {
