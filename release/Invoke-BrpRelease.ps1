@@ -7,7 +7,8 @@ param(
     [string]$Branch = 'tu_brp_minimal',
     [string]$BaseStableRevision,
     [string]$Output,
-    [switch]$IfChanged
+    [switch]$IfChanged,
+    [ValidateRange(0,3600)][int]$WatchInterval = 0
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
@@ -15,6 +16,57 @@ $ci = Join-Path $root 'build/ci'
 [void][IO.Directory]::CreateDirectory($ci)
 if (-not $Output) { $Output = Join-Path $ci 'artifacts' }
 $dist = [IO.Path]::GetFullPath($Output)
+$Channel = $Channel.ToLowerInvariant()
+$candidate = Join-Path $dist "updates/$Channel/$Flavor"
+$record = Join-Path $candidate 'candidate.json'
+
+function Test-CachedCandidate([string]$Revision, [long]$Number) {
+    if (-not (Test-Path -LiteralPath $record -PathType Leaf)) { return $false }
+    try {
+        $last = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+        if ($last.revision -ne $Revision -or $last.sequence -ne $Number -or
+            $last.channel -ne $Channel -or $last.flavor -ne $Flavor -or
+            [string]$last.baseStableRevision -ne [string]$BaseStableRevision) { return $false }
+        $suffix = if ($Flavor -eq 'TU-only') {'-TU-only'} else {''}
+        $expected = @('manifest.json','manifest.json.p7s',"BRP-Update$suffix-x64.zip")
+        if ($Channel -eq 'stable') { $expected += @("BRP-Setup$suffix-x64.exe","BRP-Portable$suffix-x64.zip") }
+        if (@($last.assets).Count -ne $expected.Count) { return $false }
+        foreach ($name in $expected) {
+            $entry = @($last.assets | Where-Object name -CEQ $name)
+            $file = Get-Item -LiteralPath (Join-Path $candidate $name)
+            if ($entry.Count -ne 1 -or $file.PSIsContainer -or $file.Length -ne $entry[0].size -or
+                (Get-FileHash -LiteralPath $file.FullName).Hash -ne $entry[0].sha256) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+
+if ($WatchInterval -gt 0) {
+    while ($true) {
+        $head = git -C $root rev-parse HEAD
+        $current = git -C $root branch --show-current
+        $dirty = @(git -C $root status --porcelain)
+        if ($current -ceq $Branch -and -not $dirty.Count -and $head -cmatch '^[a-f0-9]{40}$') {
+            try {
+                $nextSequence = $Sequence
+                if (Test-Path -LiteralPath $record) {
+                    $last = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+                    $nextSequence = [Math]::Max($Sequence,[long]$last.sequence)
+                    if ($last.revision -ne $head -or [string]$last.baseStableRevision -ne [string]$BaseStableRevision) {
+                        $nextSequence = [Math]::Max($Sequence,[long]$last.sequence + 1)
+                    }
+                }
+                if (-not (Test-CachedCandidate $head $nextSequence)) {
+                    $jobOptions = @{ Channel=$Channel; Flavor=$Flavor; Branch=$Branch; Sequence=$nextSequence
+                        BaseStableRevision=$BaseStableRevision; Output=$dist; IfChanged=$true }
+                    & $PSCommandPath @jobOptions
+                }
+            } catch { Write-Warning $_.Exception.Message }
+        }
+        Start-Sleep -Seconds $WatchInterval
+    }
+}
+
 $lock = [IO.File]::Open((Join-Path $ci 'release.lock'),'OpenOrCreate','ReadWrite','None')
 
 function Invoke-Tool([string]$Exe, [string[]]$Arguments) {
@@ -43,15 +95,9 @@ $prior = @{
 Push-Location -LiteralPath $root
 try {
     $revision = Read-Revision
-    $candidate = Join-Path $dist "updates/$Channel/$Flavor"
-    $record = Join-Path $candidate 'candidate.json'
-    if ($IfChanged -and (Test-Path -LiteralPath $record)) {
-        $last = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
-        if ($last.revision -eq $revision -and $last.sequence -eq $Sequence -and
-            $last.channel -eq $Channel -and $last.flavor -eq $Flavor) {
-            "Unchanged candidate: $record"
-            return
-        }
+    if ($IfChanged -and (Test-CachedCandidate $revision $Sequence)) {
+        "Verified unchanged candidate: $record"
+        return
     }
     if ($env:BRP_SIGNER_THUMBPRINT -notmatch '^[a-fA-F0-9]{40}$' -or
         $env:BRP_PUBLISHER_SHA256 -notmatch '^[a-fA-F0-9]{64}$') {
@@ -96,7 +142,8 @@ try {
         @{ name = $name; size = $file.Length; sha256 = (Get-FileHash -LiteralPath $file.FullName).Hash }
     }
     $document = @{ format = 1; revision = $revision; version = $meta.version; channel = $Channel
-        flavor = $Flavor; sequence = $Sequence; assets = $assets } | ConvertTo-Json -Depth 8
+        flavor = $Flavor; sequence = $Sequence; baseStableRevision = [string]$BaseStableRevision
+        assets = $assets } | ConvertTo-Json -Depth 8
     [IO.File]::WriteAllText("$record.next",$document)
     [IO.File]::Move("$record.next",$record,$true)
     "Candidate: $record"

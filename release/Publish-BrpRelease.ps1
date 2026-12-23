@@ -10,6 +10,7 @@ param(
     [switch]$Publish
 )
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
 $file = Get-Item -LiteralPath $Candidate
 $data = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
 if ($data.format -ne 1 -or $data.channel -cnotmatch '^(stable|experimental)$' -or
@@ -30,7 +31,8 @@ $upload = foreach ($name in $required) {
 }
 $manifestPath = Join-Path $file.DirectoryName 'manifest.json'
 $meta = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-if ($meta.revision -ne $data.revision -or $meta.sequence -ne $data.sequence -or $meta.version -ne $data.version) {
+if ($meta.revision -ne $data.revision -or $meta.sequence -ne $data.sequence -or $meta.version -ne $data.version -or
+    ([string]$meta.baseStableRevision -ne [string]$data.baseStableRevision)) {
     throw 'The signed manifest describes another release.'
 }
 & $Verifier verify --manifest $manifestPath --pin $PublisherSha256 --channel $data.channel --flavor $data.flavor
@@ -66,11 +68,24 @@ function Assert-DownloadedAssets([string]$Directory) {
 if ($data.channel -eq 'experimental') {
     if ($Gitea -or $StableApproval) { throw 'Experimental releases use GitHub only.' }
     $github = "github.com/$Repository"
-    $paths = @($upload | ForEach-Object FullName)
-    gh release create $tag @paths --draft --prerelease --latest=false --target $data.revision --notes "BRP $tag" -R $github
-    if ($LASTEXITCODE) { throw 'GitHub draft creation failed.' }
-    $draft = gh release view $tag --json assets,isDraft,isPrerelease -R $github | ConvertFrom-Json
-    if ($LASTEXITCODE -or -not $draft.isDraft -or -not $draft.isPrerelease) { throw 'Expected an Experimental draft.' }
+    $view = gh release view $tag --json assets,isDraft,isPrerelease,targetCommitish -R $github 2>&1
+    if ($LASTEXITCODE) {
+        if (($view -join ' ') -notmatch 'release not found|HTTP 404') { throw 'Could not inspect the Experimental tag.' }
+        gh release create $tag --draft --prerelease --latest=false --target $data.revision --notes "BRP $tag" -R $github
+        if ($LASTEXITCODE) { throw 'GitHub draft creation failed.' }
+        $view = gh release view $tag --json assets,isDraft,isPrerelease,targetCommitish -R $github
+        if ($LASTEXITCODE) { throw 'Could not inspect the new Experimental draft.' }
+    }
+    $draft = $view | ConvertFrom-Json
+    if (-not $draft.isPrerelease -or $draft.targetCommitish -ne $data.revision) { throw 'Unexpected Experimental release revision.' }
+    $missing = @($upload | Where-Object Name -CNotIn @($draft.assets.name) | ForEach-Object FullName)
+    if ($missing.Count) {
+        if (-not $draft.isDraft) { throw 'The published Experimental release is incomplete.' }
+        gh release upload $tag @missing -R $github
+        if ($LASTEXITCODE) { throw 'GitHub draft upload failed. Retry after resolving the connection.' }
+        $draft = gh release view $tag --json assets,isDraft,isPrerelease,targetCommitish -R $github | ConvertFrom-Json
+        if ($LASTEXITCODE) { throw 'Could not check the uploaded Experimental draft.' }
+    }
     Assert-RemoteAssets $draft.assets
     $scratch = [IO.Directory]::CreateTempSubdirectory('brp-github-draft-')
     try {
@@ -78,8 +93,10 @@ if ($data.channel -eq 'experimental') {
         if ($LASTEXITCODE) { throw 'Could not read the uploaded GitHub draft assets.' }
         Assert-DownloadedAssets $scratch.FullName
     } finally { $scratch.Delete($true) }
-    gh release edit $tag --draft=false --prerelease --latest=false -R $github
-    if ($LASTEXITCODE) { throw 'GitHub activation failed. Check the draft and its assets.' }
+    if ($draft.isDraft) {
+        gh release edit $tag --draft=false --prerelease --latest=false -R $github
+        if ($LASTEXITCODE) { throw 'GitHub activation failed. Check the draft and its assets.' }
+    }
     gh release view $tag --json url,isDraft,isPrerelease -R $github
     if ($LASTEXITCODE) { throw 'Cannot verify the GitHub release.' }
     return
@@ -91,6 +108,9 @@ if ($approval.accepted -isnot [bool] -or -not $approval.accepted -or
     $approval.revision -ne $data.revision -or $approval.candidateSha256 -ne $digest) {
     throw 'Stable approval does not identify this exact revision and candidate.'
 }
+if ($approval.innoLicenseConfirmed -isnot [bool] -or -not $approval.innoLicenseConfirmed) {
+    throw 'Confirm the Inno Setup license for commercial distribution of this candidate.'
+}
 if (-not $Gitea -or $Gitea.Scheme -ne 'https' -or $Gitea.UserInfo -or $Gitea.Query -or $Gitea.Fragment -or
     $Gitea.Host -match '(^|\.)github\.com$' -or -not $env:GITEA_TOKEN) {
     throw 'Stable requires an authorized HTTPS Gitea base URL and GITEA_TOKEN.'
@@ -98,9 +118,18 @@ if (-not $Gitea -or $Gitea.Scheme -ne 'https' -or $Gitea.UserInfo -or $Gitea.Que
 $headers = @{Authorization = "token $env:GITEA_TOKEN"}
 $api = $Gitea.AbsoluteUri.TrimEnd('/') + "/api/v1/repos/$Repository/releases"
 $request = @{tag_name = $tag; target_commitish = $data.revision; name = "BRP $tag"; draft = $true; prerelease = $false}
-$draft = Invoke-RestMethod -Uri $api -Headers $headers -Method Post -ContentType 'application/json' -Body ($request | ConvertTo-Json)
+$byTag = Invoke-WebRequest -Uri "$api/tags/$tag" -Headers $headers -SkipHttpErrorCheck
+if ($byTag.StatusCode -eq 404) {
+    $draft = Invoke-RestMethod -Uri $api -Headers $headers -Method Post -ContentType 'application/json' -Body ($request | ConvertTo-Json)
+} elseif ($byTag.StatusCode -eq 200) {
+    $draft = $byTag.Content | ConvertFrom-Json
+} else { throw "Could not inspect the Stable tag (HTTP $($byTag.StatusCode))." }
+if ($draft.prerelease -or $draft.target_commitish -ne $data.revision) { throw 'Unexpected Stable release revision.' }
 $release = "$api/$($draft.id)"
+$remote = Invoke-RestMethod -Uri "$release/assets" -Headers $headers
 foreach ($asset in $upload) {
+    if ($asset.Name -CIn @($remote.name)) { continue }
+    if (-not $draft.draft) { throw 'The published Stable release is incomplete.' }
     $name = [uri]::EscapeDataString($asset.Name)
     $null = Invoke-RestMethod -Uri "$release/assets?name=$name" -Headers $headers -Method Post -Form @{attachment=$asset}
 }
@@ -118,6 +147,8 @@ try {
     }
     Assert-DownloadedAssets $scratch.FullName
 } finally { $scratch.Delete($true) }
-$activated = Invoke-RestMethod -Uri $release -Headers $headers -Method Patch -ContentType 'application/json' -Body '{"draft":false}'
+$activated = if ($draft.draft) {
+    Invoke-RestMethod -Uri $release -Headers $headers -Method Patch -ContentType 'application/json' -Body '{"draft":false}'
+} else { $draft }
 if ($activated.draft -or $activated.prerelease -or $activated.tag_name -ne $tag) { throw 'Stable activation is unconfirmed.' }
 $activated.html_url
