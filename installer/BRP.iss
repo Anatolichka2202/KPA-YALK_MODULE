@@ -31,6 +31,11 @@ Name: "{group}\БРП · Debug"; Filename: "{app}\brp_debug.exe"; WorkingDir: "{
 [InstallDelete]
 Type: files; Name: "{app}\brp_debug.exe"; Check: ReplacePayload
 Type: files; Name: "{app}\runtime\brp_debug.exe"; Check: ReplacePayload
+Type: files; Name: "{app}\runtime\Qt6Sql.dll"; Check: ReplacePayload
+Type: files; Name: "{app}\runtime\sqldrivers\qsqlite.dll"; Check: ReplacePayload
+Type: files; Name: "{app}\runtime\data\parameters.db"; Check: ReplacePayload
+Type: files; Name: "{app}\runtime\data\e2010_monitor.json"; Check: ReplacePayload
+Type: files; Name: "{app}\runtime\data\yagr_wiring.yaml"; Check: ReplacePayload
 Type: files; Name: "{group}\БРП · Debug.lnk"; Check: ReplacePayload
 #endif
 
