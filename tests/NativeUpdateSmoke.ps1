@@ -243,8 +243,19 @@ try {
             if ((Active) -ne $s -or (Get-ChildItem -LiteralPath $root -Directory -Filter '.brp-work-*')) {
                 throw 'Truncated transfer affected active state or left staging files.'
             }
+            $stallUrl = "http://127.0.0.1:$port/stall/S2/manifest.json"
+            $stallTimer = [Diagnostics.Stopwatch]::StartNew()
+            Update $stallUrl stable 'download failed'
+            $stallTimer.Stop()
+            if (-not (Test-Path -LiteralPath $started) -or $stallTimer.Elapsed.TotalSeconds -lt 10 -or
+                $stallTimer.Elapsed.TotalSeconds -ge 35 -or (Active) -ne $s -or
+                (Get-ChildItem -LiteralPath $root -Directory -Filter '.brp-work-*')) {
+                throw 'The stalled transfer did not time out safely before the server closed it.'
+            }
+            "Stalled transfer timed out after $($stallTimer.Elapsed.TotalSeconds) seconds."
+            Remove-Item -LiteralPath $started
             $activeUpdater = Join-Path $root ".brp-versions/$s/brp_update.exe"
-            $options = @('apply','--package',('"' + $root + '"'),'--manifest',"http://127.0.0.1:$port/stall/S2/manifest.json",
+            $options = @('apply','--package',('"' + $root + '"'),'--manifest',$stallUrl,
                 '--channel','stable','--pin',$pin)
             $interrupted = Start-Process -FilePath $activeUpdater -ArgumentList $options -PassThru -WindowStyle Hidden
             for ($i=0; $i -lt 70 -and -not (Test-Path -LiteralPath $started); $i++) { Start-Sleep -Milliseconds 100 }

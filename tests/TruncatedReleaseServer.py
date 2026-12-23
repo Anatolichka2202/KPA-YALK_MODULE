@@ -22,7 +22,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.wfile.flush()
         if stalled:
             Path(sys.argv[3]).touch()
-            time.sleep(15)
+            time.sleep(40)
         self.close_connection = True
 
 
