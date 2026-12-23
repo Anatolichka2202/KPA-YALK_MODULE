@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Scratch,
     [string]$Setup,
     [string]$ReinstallSetup,
-    [switch]$CheckLauncherTransaction
+    [switch]$CheckLauncherTransaction,
+    [switch]$CheckDiscovery
 )
 $ErrorActionPreference = 'Stop'
 $archivePath = (Resolve-Path -LiteralPath $Archive).ProviderPath
@@ -174,6 +175,24 @@ try {
             catch { Start-Sleep -Milliseconds 100 }
         }
         if (-not $ready) { throw 'Local fixture server did not start.' }
+        if ($CheckDiscovery) {
+            $release = @{draft=$false;prerelease=$true;assets=@(@{name='manifest.json';browser_download_url=$url})}
+            [IO.File]::WriteAllText((Join-Path $qa 'E2/release.json'),($release | ConvertTo-Json -Depth 4))
+            $feeds = Join-Path $qa 'feed-policy.json'
+            $policy = @{
+                experimental=@{releaseApi="http://127.0.0.1:$port/E2/release.json";pin=$pin}
+                stable=@{manifest="http://127.0.0.1:$port/S/manifest.json";pin=$pin}
+            }
+            [IO.File]::WriteAllText($feeds,($policy | ConvertTo-Json -Depth 4))
+            $stableCheck = & $updater check --package $root --feeds $feeds
+            if ($LASTEXITCODE -or ($stableCheck -join ' ') -notmatch 'No newer release') { throw 'Default Stable check failed.' }
+            $experimentalCheck = & $updater check --package $root --feeds $feeds --channel experimental
+            if ($LASTEXITCODE -or ($experimentalCheck -join ' ') -notmatch 'experimental Full .* 2') {
+                throw 'Explicit feed discovery failed.'
+            }
+            if ((Active) -ne $first) { throw 'Discovery changed the active version.' }
+            'Feed checks verified: default Stable, explicit Experimental and no activation during check.'
+        }
         Update $url experimental
     } finally {
         if (-not $server.HasExited) { Stop-Process -Id $server.Id }

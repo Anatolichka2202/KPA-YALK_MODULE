@@ -47,6 +47,14 @@ BrpRuntimeSession::BrpRuntimeSession()
         ready_ = false;
         return;
     }
+    QFile marker(package.filePath(QStringLiteral(".brp-active")));
+    auto active = QStringLiteral("runtime");
+    if (marker.exists()) {
+        if (!marker.open(QIODevice::ReadOnly)) { ready_ = false; return; }
+        active = QString::fromUtf8(marker.readLine(64)).trimmed();
+        marker.close();
+    }
+    if (active != executable.dirName()) { ready_ = false; return; }
 
     QFile installation(package.filePath(QStringLiteral(".brp-installed")));
     const bool installed = installation.exists();

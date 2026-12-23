@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -279,6 +280,21 @@ void fetch(const QUrl& url, const QString& destination, qint64 limit, bool allow
     if (total == 0 || !file.commit()) fail(QStringLiteral("Cannot complete release download."));
 }
 
+QUrl detachedSignatureUrl(QUrl manifest)
+{
+    manifest.setPath(manifest.path() + QStringLiteral(".p7s"));
+    return manifest;
+}
+
+void checkChannelHost(const QUrl& origin, const QString& channel)
+{
+    const auto host = origin.host().toLower();
+    if (channel == QStringLiteral("stable") &&
+        (host == QStringLiteral("github.com") || host.endsWith(QStringLiteral(".github.com")) ||
+         host == QStringLiteral("githubusercontent.com") || host.endsWith(QStringLiteral(".githubusercontent.com"))))
+        fail(QStringLiteral("Stable cannot use the GitHub Experimental service."));
+}
+
 void unpack(const QString& zip, const QString& target)
 {
     const auto tar = QDir(qEnvironmentVariable("SystemRoot")).filePath(QStringLiteral("System32/tar.exe"));
@@ -423,7 +439,57 @@ void retireInactive(const Package& package, const State& state)
 }
 }
 
-void applyBrpUpdate(const QString& path, const QUrl& origin, const QByteArray& pin, const QString& channel)
+QUrl resolveBrpManifest(const QUrl& endpoint, bool api, const QString& channel)
+{
+    checkChannelHost(endpoint, channel);
+    if (!api) return endpoint;
+    QTemporaryDir work;
+    if (!work.isValid()) fail(QStringLiteral("Cannot stage release discovery."));
+    const auto metadata = work.filePath(QStringLiteral("release.json"));
+    const bool experimental = channel == QStringLiteral("experimental");
+    fetch(endpoint, metadata, 1024 * 1024, experimental);
+    const auto json = QJsonDocument::fromJson(readReleaseFile(metadata, 1024 * 1024));
+    const auto release = json.object();
+    if (!json.isObject() || release.value(QStringLiteral("draft")).toBool() ||
+        release.value(QStringLiteral("prerelease")).toBool() != experimental)
+        fail(QStringLiteral("The repository returned a release for another channel."));
+    QUrl result;
+    for (const auto& value : release.value(QStringLiteral("assets")).toArray()) {
+        const auto asset = value.toObject();
+        if (asset.value(QStringLiteral("name")).toString() != QStringLiteral("manifest.json")) continue;
+        if (!result.isEmpty()) fail(QStringLiteral("More than one release manifest was advertised."));
+        result = QUrl(asset.value(QStringLiteral("browser_download_url")).toString());
+    }
+    if (!result.isValid() || (result.scheme() != QStringLiteral("https") && result.scheme() != QStringLiteral("http")) ||
+        (!experimental && (result.scheme() != endpoint.scheme() || result.authority() != endpoint.authority())))
+        fail(QStringLiteral("The configured repository did not advertise a compatible manifest."));
+    return result;
+}
+
+std::optional<ReleaseManifest> queryBrpUpdate(const QString& path, const QUrl& origin, const QByteArray& pin,
+                                             const QString& channel)
+{
+    const Package package(path);
+    const auto state = package.readState();
+    checkChannelHost(origin, channel);
+    const bool experimental = channel == QStringLiteral("experimental");
+    QTemporaryDir work;
+    if (!work.isValid()) fail(QStringLiteral("Cannot stage the update check."));
+    const auto file = work.filePath(QStringLiteral("manifest.json"));
+    fetch(origin, file, 64 * 1024, experimental);
+    fetch(detachedSignatureUrl(origin), file + QStringLiteral(".p7s"), 256 * 1024, experimental);
+    const auto data = QDir(package.dataFolder(state.active)).filePath(QStringLiteral(".brp-data-v1"));
+    const auto release = verifyReleaseManifest(readReleaseFile(file, 64 * 1024),
+        readReleaseFile(file + QStringLiteral(".p7s"), 256 * 1024), pin, channel, package.flavor, 0,
+        QFile::exists(data) ? 1 : 0);
+    if (experimental && (state.stableSequence < 1 || release.baseStableRevision != package.revisionOf(state.stable)))
+        fail(QStringLiteral("Install a verified matching Stable release before Experimental."));
+    if (release.sequence <= (experimental ? state.experimentalSequence : state.stableSequence)) return std::nullopt;
+    return release;
+}
+
+void applyBrpUpdate(const QString& path, const QUrl& origin, const QByteArray& pin, const QString& channel,
+                    qint64 approvedSequence)
 {
     const Package package(path);
     const PackageLock lock(package.storage.absolutePath());
@@ -437,21 +503,18 @@ void applyBrpUpdate(const QString& path, const QUrl& origin, const QByteArray& p
     const int dataSchema = QFile::exists(recovery) ? 1 : 0;
     const auto previousSequence = channel == QStringLiteral("stable") ? state.stableSequence : state.experimentalSequence;
     const bool experimental = channel == QStringLiteral("experimental");
-    const auto host = origin.host().toLower();
-    if (!experimental && (host == QStringLiteral("github.com") || host.endsWith(QStringLiteral(".github.com")) ||
-                         host == QStringLiteral("githubusercontent.com") || host.endsWith(QStringLiteral(".githubusercontent.com"))))
-        fail(QStringLiteral("Stable cannot use the GitHub Experimental service."));
+    checkChannelHost(origin, channel);
     QTemporaryDir work(package.program.filePath(QStringLiteral(".brp-work-XXXXXX")));
     if (!work.isValid()) fail(QStringLiteral("Cannot stage BRP update."));
     const auto manifestPath = work.filePath(QStringLiteral("manifest.json"));
-    auto signatureUrl = origin;
-    signatureUrl.setPath(origin.path() + QStringLiteral(".p7s"));
     fetch(origin, manifestPath, 64 * 1024, experimental);
-    fetch(signatureUrl, manifestPath + QStringLiteral(".p7s"), 256 * 1024, experimental);
+    fetch(detachedSignatureUrl(origin), manifestPath + QStringLiteral(".p7s"), 256 * 1024, experimental);
     const auto manifest = readReleaseFile(manifestPath, 64 * 1024);
     const auto signature = readReleaseFile(manifestPath + QStringLiteral(".p7s"), 256 * 1024);
     const auto release = verifyReleaseManifest(manifest, signature, pin, channel, package.flavor,
                                                previousSequence, dataSchema);
+    if (approvedSequence && approvedSequence != release.sequence)
+        fail(QStringLiteral("The advertised release changed. Confirm the new offer first."));
     if (channel == QStringLiteral("experimental") &&
         (state.stableSequence < 1 || release.baseStableRevision != package.revisionOf(state.stable)))
         fail(QStringLiteral("Install a verified matching Stable release before Experimental."));

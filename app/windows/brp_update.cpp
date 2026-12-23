@@ -12,14 +12,20 @@
 #include <QProcess>
 #include <QTextStream>
 #include <QThread>
+#include <memory>
 #include <stdexcept>
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 int main(int argc, char** argv)
 {
     const QCoreApplication app(argc, argv);
     QCommandLineParser parser;
     parser.addHelpOption();
-    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("verify | apply | status | rollback | stable | repair"));
+    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("verify | check | apply | status | rollback | stable | repair"));
     parser.addOptions({
         {{QStringLiteral("manifest")}, QStringLiteral("Manifest JSON"), QStringLiteral("path")},
         {{QStringLiteral("pin")}, QStringLiteral("Trusted DER certificate SHA-256"), QStringLiteral("hex")},
@@ -28,6 +34,7 @@ int main(int argc, char** argv)
         {{QStringLiteral("package")}, QStringLiteral("BRP installation root"), QStringLiteral("path")},
         {{QStringLiteral("feeds")}, QStringLiteral("Local publisher policy JSON"), QStringLiteral("path")},
         {{QStringLiteral("resume")}, QStringLiteral("Start an edition after launcher recovery"), QStringLiteral("edition")},
+        {{QStringLiteral("after-pid")}, QStringLiteral("Wait for the running BRP before activation"), QStringLiteral("pid")},
         {{QStringLiteral("since")}, QStringLiteral("Last accepted sequence"), QStringLiteral("integer"), QStringLiteral("0")},
     });
     parser.process(app);
@@ -99,24 +106,76 @@ int main(int argc, char** argv)
         auto pin = parser.value(QStringLiteral("pin"));
         auto channel = parser.value(QStringLiteral("channel"));
         const auto feeds = parser.value(QStringLiteral("feeds"));
-        if (command == QStringLiteral("apply") && !feeds.isEmpty()) {
+        const bool feedCommand = command == QStringLiteral("apply") || command == QStringLiteral("check") ||
+                                 command == QStringLiteral("notify");
+        bool api = false;
+        if (feedCommand && !feeds.isEmpty()) {
             if (!manifest.isEmpty() || !pin.isEmpty())
                 throw std::runtime_error("Use the local publisher policy or a manually provided manifest and pin.");
             if (channel.isEmpty()) channel = QStringLiteral("stable");
             const auto policy = QJsonDocument::fromJson(readReleaseFile(feeds, 64 * 1024)).object().value(channel).toObject();
             manifest = policy.value(QStringLiteral("manifest")).toString();
+            const auto releaseApi = policy.value(QStringLiteral("releaseApi")).toString();
+            if (!releaseApi.isEmpty()) {
+                if (!manifest.isEmpty()) throw std::runtime_error("Choose one feed endpoint.");
+                manifest = releaseApi;
+                api = true;
+            }
             pin = policy.value(QStringLiteral("pin")).toString();
         }
         if (!QRegularExpression(QStringLiteral("^[a-fA-F0-9]{64}$")).match(pin).hasMatch())
             throw std::runtime_error("Expected a trusted SHA-256 certificate pin.");
-        if (command == QStringLiteral("apply")) {
+        if (feedCommand) {
             if (channel != QStringLiteral("stable") && channel != QStringLiteral("experimental"))
                 throw std::runtime_error("Select the Stable or Experimental channel explicitly.");
             const auto url = manifest.startsWith(QStringLiteral("https://")) || manifest.startsWith(QStringLiteral("http://"))
                 ? QUrl(manifest) : QUrl::fromLocalFile(QFileInfo(manifest).absoluteFilePath());
             if (manifest.isEmpty() || !url.isValid())
                 throw std::runtime_error("Missing release manifest.");
-            applyBrpUpdate(package, url, QByteArray::fromHex(pin.toLatin1()), channel);
+            const auto key = QByteArray::fromHex(pin.toLatin1());
+            std::unique_ptr<void, decltype(&CloseHandle)> application(nullptr, CloseHandle);
+            if (command == QStringLiteral("notify")) {
+                bool ok = false;
+                const auto pid = parser.value(QStringLiteral("after-pid")).toUInt(&ok);
+                if (!ok || !pid || channel != QStringLiteral("stable")) return 0;
+                application.reset(OpenProcess(SYNCHRONIZE, FALSE, pid));
+                if (!application) return 0;
+            }
+            const auto resolved = resolveBrpManifest(url, api, channel);
+            if (command == QStringLiteral("apply")) {
+                applyBrpUpdate(package, resolved, key, channel);
+                return 0;
+            }
+            const auto offer = queryBrpUpdate(package, resolved, key, channel);
+            if (!offer) {
+                if (command == QStringLiteral("check")) QTextStream(stdout) << "No newer release.\n";
+                return 0;
+            }
+            if (command == QStringLiteral("check")) {
+                QTextStream(stdout) << offer->channel << ' ' << offer->flavor << ' ' << offer->version
+                                    << ' ' << offer->sequence << '\n';
+                return 0;
+            }
+            const auto text = QStringLiteral("Доступна версия БРП Stable %1. Установить её после закрытия БРП?")
+                .arg(offer->version);
+            if (MessageBoxW(nullptr, reinterpret_cast<LPCWSTR>(text.utf16()), L"БРП · обновление",
+                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION) != IDYES ||
+                WaitForSingleObject(application.get(), INFINITE) != WAIT_OBJECT_0)
+                return 0;
+            for (int attempt = 0;; ++attempt) {
+                try {
+                    applyBrpUpdate(package, resolved, key, channel, offer->sequence);
+                    break;
+                } catch (const std::runtime_error& error) {
+                    if (attempt < 39 && QString::fromUtf8(error.what()).startsWith(QStringLiteral("BRP is running"))) {
+                        QThread::msleep(50);
+                        continue;
+                    }
+                    const auto errorText = QString::fromUtf8(error.what());
+                    MessageBoxW(nullptr, reinterpret_cast<LPCWSTR>(errorText.utf16()), L"БРП · обновление", MB_OK | MB_ICONERROR);
+                    return 1;
+                }
+            }
             return 0;
         }
         if (command != QStringLiteral("verify")) throw std::runtime_error("Unknown update command.");

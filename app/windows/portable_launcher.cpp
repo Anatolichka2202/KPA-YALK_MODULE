@@ -82,6 +82,23 @@ void startRecovery(const fs::path& package)
     const Handle thread(process.hThread);
 }
 
+void checkStableInBackground(const fs::path& package, const fs::path& storage, DWORD application)
+{
+    const auto feeds = storage / L".brp" / L"feeds.json";
+    if (!fs::exists(feeds)) return;
+    const auto updater = package / L"runtime" / L"brp_update.exe";
+    std::wstring command = L"\"" + updater.wstring() + L"\" notify --package \"" + package.wstring()
+        + L"\" --feeds \"" + feeds.wstring() + L"\" --channel stable --after-pid " + std::to_wstring(application);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (CreateProcessW(updater.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                       nullptr, package.c_str(), &startup, &process)) {
+        const Handle helper(process.hProcess);
+        const Handle thread(process.hThread);
+    }
+}
+
 int run(const wchar_t* arguments)
 {
     std::wstring module(32768, L'\0');
@@ -150,6 +167,7 @@ int run(const wchar_t* arguments)
         throw std::runtime_error("Cannot start " + exe.u8string() + " (" + std::to_string(GetLastError()) + ")");
     const Handle application(process.hProcess);
     const Handle thread(process.hThread);
+    checkStableInBackground(package, storageRoot, process.dwProcessId);
     DWORD code = 1;
     if (WaitForSingleObject(application.get(), INFINITE) != WAIT_OBJECT_0 ||
         !GetExitCodeProcess(application.get(), &code))
