@@ -149,6 +149,19 @@ Stable сеть не требуется.
 [GitHub CLI](https://cli.github.com/manual/gh_release_create) ·
 [Gitea Releases](https://docs.gitea.com/api/operations/repo-edit-release/)
 
+## Проверка в Docker
+
+Для Linux-сборки в Docker Desktop включите Linux containers. Из корня
+репозитория в PowerShell выполните:
+
+```powershell
+docker build -t brp-qt-ci:6.8.3 release/docker
+docker run --rm --mount "type=bind,source=$($PWD.Path),target=/src,readonly" brp-qt-ci:6.8.3 sh -ec 'cmake -S /src -B /tmp/brp -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON && cmake --build /tmp/brp --parallel 2 && ctest --test-dir /tmp/brp --output-on-failure'
+```
+
+Этот прогон предназначен для переносимой части C++/Qt. Windows Setup,
+нативный обновлятор, зависимости RTL2 и физический стенд проверяются отдельно.
+
 Документация инструментов: [развёртывание Qt](https://doc.qt.io/qt-6.8/windows-deployment.html),
 [Inno Setup для текущего пользователя](https://jrsoftware.org/inno-setup/documentation/topic_setup_privilegesrequired.htm),
 [ключи тихой установки](https://jrsoftware.org/inno-setup/documentation/topic_setupcmdline.htm).

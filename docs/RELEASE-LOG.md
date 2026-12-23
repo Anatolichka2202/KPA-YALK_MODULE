@@ -93,3 +93,69 @@
 ## Проверка данных после ревью
 
 `checkReleaseData()` проверяет фактический маркер схемы, YAML, правила кадров, инженерные наборы, карту реле и SQLite в режиме чтения. Рабочая БД должна иметь известную схему, обязательные таблицы и успешный `quick_check`. `PortableMigration.py` отверг пять вариантов повреждённых файлов и подтвердил повтор миграции, восстановление из WAL и сохранение источника. Лог `build/qa/review-migration.log`, стендовая копия отсутствует. При переходе базового Setup на TU-only удаляются только известные программные DLL и шаблоны Debug, пользовательская БД остаётся в рабочей папке.
+
+## Приёмка инфраструктуры после ревью
+
+Пакеты собраны из `41e4abc5e86c4014ef07818955a9e1fe3d874b8b`, версия приложения `0.1.0`. Для Full упаковщики Setup, Portable и Signed Update использовали общий Release payload. Метаданные в `dist/portable/BRP/.brp/build.json` фиксируют Ninja, MinGW GCC 13.1.0, Qt 6.8.0 и RTL2 SDK 5.6. Последующие изменения тестов и документации бинарники не меняют.
+
+| Задача | Результат | Доказательство |
+|---|---|---|
+| BRP-01 · аудит | Карта исходников и прежней инфраструктуры сохранена | Начало этого журнала и `docs/RELEASE.md` |
+| BRP-02 · CMake | Release упакован. Debug, RelWithDebInfo и MinSizeRel инкрементально пересобраны | `build/qa/review-watch.log`, `build/qa/final-brp-debug.log`, `build/qa/final-brp-relwithdebinfo.log`, `build/qa/final-brp-minsizerel.log` |
+| BRP-03 · зависимости | EXE обеих редакций запущены с системным PATH. Чистая Windows ожидает отдельной проверки | `build/qa/final-full-smoke.log`, `build/qa/final-tu-smoke.log` |
+| BRP-04 · Portable | Full и TU-only выпущены. Общие EXE и DLL сверены с Setup | Те же smoke-логи и контрольные суммы ниже |
+| BRP-05 · Setup | Тихая установка, повтор, блокировка, ярлыки, удаление и сохранение данных. Переход Full → TU-only → Full сохранил инженерную БД | `build/qa/final-full-0fd9db`, `build/qa/final-tu-fd8d36`, REV-01 |
+| BRP-06 · миграции | YAML, JSON, SQLite WAL, неизвестная схема, отказ при повреждении БД, данные и протоколы при откате | `c695daed`, `build/qa/review-migration.log`, `build/qa/final-update-installed.log` |
+| BRP-07 · подпись | CMS-кандидат проверен временным сертификатом. Повреждённая подпись и ZIP отвергнуты | `build/qa/final-contract.log`, `build/ci/artifacts/updates/stable/Full/candidate.json` |
+| BRP-08 · обновление | S → E1 → E2 → E1 → E2 → S → S2 прошёл для Portable и Setup. Выбор канала проверен на локальном HTTP API | `fb2c3275`, `build/qa/final-update-portable.log`, `build/qa/final-update-installed.log` |
+| BRP-09 · CI/CD | Наблюдатель ветки сам запустил полный CI. Кандидат проверен локально. Изменение одного байта в копии CMS привело к отказу от кэша | `1a9a8c4e`, `build/qa/review-watch.log`, `build/qa/review-cache-tamper.log` |
+| BRP-10 · приёмка | CTest 14 из 14 за 252,93 секунды. Прерваны частичная загрузка и процесс обновлятора. Отказ миграции и очистка после повторного запуска проверены | `41e4abc5`, `build/qa/review-watch.log`, `build/qa/final-update-portable.log`, `build/qa/final-update-installed.log` |
+| REV-01 · обслуживание | Совместимая переустановка сохраняет активную версию, данные и точку восстановления | `d6e79b39`, `build/qa/rev01-test.log` |
+| REV-02 · Stable | Повреждённый клиент E2 и остановленный сервер не мешают возврату S с исходными данными | `3ed4b94f`, `build/qa/rev02-test.log`, оба финальных лога обновления |
+| REV-03 · запускатели | Восстановлены обе точки входа после отказа записи. Откат проверен на разных хешах EXE | `e69e0cf2`, `build/qa/rev03-test.log`, оба финальных лога обновления |
+
+Проверка после зависания измерила 15,12 секунды в Portable и Setup,
+округлено из `15.1175233` и `15.1221913` в `build/qa/final-stall.log`
+и `build/qa/final-stall-installed.log`. Тест добавлен в `f77d8250`.
+Локальный HTTP-сервер удерживает незавершённый ответ 40 секунд.
+Тест требует, чтобы клиент освободил временные файлы и сохранил активную
+версию раньше. Второй лог также подтверждает переустановку базовой,
+активной Stable и восстановленной Stable одним и тем же текущим Setup.
+В сценариях
+Windows использованы копии поставки, временные каталоги и тестовые профили.
+Серверы каналов, повреждения, отключение локальной сети обновления и
+аппаратные сценарии CTest воспроизводились программно.
+
+| Локальный артефакт | SHA-256 по `Get-FileHash` |
+|---|---|
+| `dist/installer/BRP-Setup-x64.exe` | `0bf9e4abe2a3a4bc133356a869e5837fcd9ddb11325b51dd042eee8641de96da` |
+| `dist/portable/BRP-Portable-x64.zip` | `6ad637c4e73fa8fbefffd9f497262f072da51b07ee70a516c825b74460b3b1b1` |
+| `dist/installer/BRP-Setup-TU-only-x64.exe` | `6ba17c8ef6d5026611257557b831f0e3128acba4c6a7ab5b076f4dc4c2cc7cf7` |
+| `dist/portable/BRP-Portable-TU-only-x64.zip` | `7212143b6b42aa87ff332695a1c21d74fab705e32b43729d78ad9668166af0ff` |
+
+Кандидат Stable Full `brp-stable-0.1.0-102` локально прошёл проверку
+`Publish-BrpRelease.ps1` с SHA-256 метаданных
+`0db0a7be3afa59b3d424f832269236df72a0112fc550952ac388e8fb3e15460b`.
+Тестовый сертификат удалён, удалённый выпуск не создан. Код возобновления
+черновика и загрузка размещённых файлов с реальных Gitea и GitHub ожидают
+доступов и авторизованных тестовых целей.
+
+Команды контрольного прогона из корня проекта. Для сборки кандидата требуются
+собственный тестовый сертификат и заданные в `docs/RELEASE.md` параметры.
+
+```powershell
+cmake --build --preset brp-debug
+cmake --build --preset brp-relwithdebinfo
+cmake --build --preset brp-minsizerel
+.\release\Invoke-BrpRelease.ps1 -Channel stable -Sequence 102 -WatchInterval 2
+.\tests\InstallerSmoke.ps1 -Setup dist/installer/BRP-Setup-x64.exe -Archive dist/portable/BRP-Portable-x64.zip -TuOnlySetup dist/installer/BRP-Setup-TU-only-x64.exe -Scratch build/qa/installer-next
+.\tests\NativeUpdateSmoke.ps1 -Archive dist/portable/BRP-Portable-x64.zip -Setup dist/installer/BRP-Setup-x64.exe -ReinstallSetup dist/installer/BRP-Setup-x64.exe -CheckFaults -CheckLauncherTransaction -CheckDiscovery -Scratch build/qa/updates-next
+```
+
+### Оставшиеся проверки
+
+- На чистой Windows x64 провести Setup и Portable из отдельного профиля, подтвердить запуск без SDK и нативное подтверждение фонового обновления. Windows Sandbox в текущей сессии недоступен, а `Get-VM` требует прав, которых нет у этой сессии.
+- На отдельном ограниченном томе проверить исчерпание места при распаковке, миграции и резервировании. Испытание с реальным исчерпанием места и отключением питания в этот прогон не входило.
+- На согласованных тестовых Gitea и GitHub проверить продолжение черновика и загрузку из опубликованного релиза. Для рабочего Stable нужны сертификат выпуска, явное подтверждение приёмки и подтверждение лицензий. В `build/qa/review-watch.log` компилятор Inno Setup 6.7.4 вывел `Non-commercial use only`. [Условия Inno Setup](https://jrsoftware.org/inno-setup/purchase/terms).
+- После разрешения подключить макет с MB26.20/RTL2 и оформить актуальный подписанный протокол. Прежний протокол ЯСМ от 21.12.2026 хранится в агентском архиве `reports/2026-12-22/yasm/TU_BRP_20261221_124646_705_7d42d249.txt`.
+- Старый сборщик, его зависимости MB26.20 и архивные протоколы сохранены до отдельной проверки полного функционального соответствия. Карта агентского репозитория обновлена коммитом `563d29c`.
