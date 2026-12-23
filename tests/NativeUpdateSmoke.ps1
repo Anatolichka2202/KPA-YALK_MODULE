@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Archive,
     [Parameter(Mandatory)][string]$Scratch,
     [string]$Setup,
-    [string]$ReinstallSetup
+    [string]$ReinstallSetup,
+    [switch]$CheckLauncherTransaction
 )
 $ErrorActionPreference = 'Stop'
 $archivePath = (Resolve-Path -LiteralPath $Archive).ProviderPath
@@ -48,6 +49,15 @@ function Make-Feed([string]$Name, [string]$Revision, [string]$Channel, [int]$Seq
     $build = Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json
     $build.revision = $Revision
     [IO.File]::WriteAllText($metadata, ($build | ConvertTo-Json))
+    if ($CheckLauncherTransaction) {
+        foreach ($exe in @('brp_tu.exe','brp_debug.exe')) {
+            $entry = [IO.File]::Open((Join-Path $feed "BRP/$exe"), 'Append')
+            try {
+                $bytes = [Text.Encoding]::ASCII.GetBytes($Revision)
+                $entry.Write($bytes, 0, $bytes.Length)
+            } finally { $entry.Dispose() }
+        }
+    }
     if ($Broken) {
         $brokenFile = Join-Path $feed 'BRP/runtime/brp_tu.exe'
         [IO.File]::WriteAllBytes($brokenFile, [byte[]](0,1,2))
@@ -79,6 +89,10 @@ function VersionData([string]$Id) {
 function Switch-To([string]$Command, [string]$Expected) {
     & $updater $Command --package $root
     if ($LASTEXITCODE -or (Active) -ne $Expected) { throw "Unexpected rollback target for $Command." }
+}
+
+function LauncherHashes() {
+    return ((Get-FileHash -LiteralPath (Join-Path $root 'brp_tu.exe'),(Join-Path $root 'brp_debug.exe')).Hash -join ',')
 }
 
 function Verify-Maintenance([string]$Label, [string[]]$Files) {
@@ -118,8 +132,34 @@ try {
     $dbHash = (Get-FileHash -LiteralPath $db).Hash
     Verify-Maintenance stable-active @($marker, $stableProfile, $db,
         (Join-Path $root ".brp-versions/$s/brp_tu.exe"), (Join-Path $root 'runtime/brp_tu.exe'))
+    $sLaunchers = LauncherHashes
+    if ($CheckLauncherTransaction) {
+        foreach ($path in @((Join-Path $root 'brp_debug.exe'), $marker)) {
+            $lockedFile = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+            try { Update $e1 experimental 'Cannot write' }
+            finally { $lockedFile.Dispose() }
+            if ((Active) -ne $s -or (LauncherHashes) -ne $sLaunchers -or
+                (Test-Path -LiteralPath (Join-Path $root '.brp-launcher-txn'))) {
+                throw 'Failed activation left mixed launchers or changed the selected runtime.'
+            }
+        }
+        $backup = Join-Path $root '.brp-launcher-backup'
+        [void][IO.Directory]::CreateDirectory($backup)
+        foreach ($exe in @('brp_tu.exe','brp_debug.exe')) {
+            Copy-Item -LiteralPath (Join-Path $root $exe) -Destination $backup
+        }
+        [IO.File]::WriteAllText((Join-Path $root '.brp-launcher-txn'), ('f' * 32))
+        $replaced = Join-Path (Split-Path -LiteralPath $e1) 'BRP/brp_tu.exe'
+        Copy-Item -LiteralPath $replaced -Destination (Join-Path $root 'brp_tu.exe') -Force
+        & $updater repair --package $root
+        if ($LASTEXITCODE -or (Active) -ne $s -or (LauncherHashes) -ne $sLaunchers) {
+            throw 'Interrupted launcher replacement was not repaired.'
+        }
+        'Launcher transaction passed: second EXE lock, marker lock and simulated interrupted replacement.'
+    }
     Update $e1 experimental
     $first = Active
+    $e1Launchers = LauncherHashes
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $listener.Start()
     $port = $listener.LocalEndpoint.Port
@@ -141,9 +181,12 @@ try {
         $server.Dispose()
     }
     $second = Active
+    $e2Launchers = LauncherHashes
     if ($s -eq $first -or $s -eq $second -or $first -eq $second) { throw 'Version IDs were reused.' }
     Switch-To rollback $first
+    if ($CheckLauncherTransaction -and (LauncherHashes) -ne $e1Launchers) { throw 'E1 launchers were not restored.' }
     Switch-To rollback $second
+    if ($CheckLauncherTransaction -and (LauncherHashes) -ne $e2Launchers) { throw 'E2 launchers were not restored.' }
     $reports = if ($Setup) { Join-Path $data 'reports' } else { Join-Path $root 'runtime/reports' }
     [void][IO.Directory]::CreateDirectory($reports)
     $report = Join-Path $reports 'fixture-experimental.txt'
@@ -154,6 +197,7 @@ try {
     $experimentalUpdater = Join-Path $root ".brp-versions/$second/brp_update.exe"
     [IO.File]::WriteAllBytes($experimentalUpdater, [byte[]](0,1,2))
     Switch-To stable $s
+    if ($CheckLauncherTransaction -and (LauncherHashes) -ne $sLaunchers) { throw 'Stable launchers were not restored.' }
     'Stable restored with a damaged Experimental updater and no release server.'
     Verify-Maintenance stable-restored @($marker, $stableProfile, $db, $report,
         (Join-Path (VersionData $second) 'stand_brp.yaml'))

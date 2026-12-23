@@ -168,6 +168,8 @@ begin
     Result := 'Не удалось создать каталог пользовательских данных БРП.'
   else if not HoldPackageLock() then
     Result := 'БРП запущен. Завершите испытание и закройте приложение перед установкой.'
+  else if FileExists(ExpandConstant('{app}\.brp-launcher-txn')) then
+    Result := 'Восстановите запускатели командой runtime\brp_update.exe repair, затем повторите установку.'
   else if FileExists(ExpandConstant('{app}\.brp-active')) then begin
     if not CompatibleUpdatedInstall() then
       Result := 'Состав или данные обновлённой установки несовместимы. Сохраните данные и используйте подходящий установщик БРП.'

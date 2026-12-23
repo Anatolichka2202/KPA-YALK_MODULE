@@ -43,6 +43,10 @@ BrpRuntimeSession::BrpRuntimeSession()
     if (versioned && !package.cdUp()) return;
     if (!package.exists(QStringLiteral(".brp/build.json"))) return;
     if (!versioned && executable.dirName() != QStringLiteral("runtime")) return;
+    if (package.exists(QStringLiteral(".brp-launcher-txn"))) {
+        ready_ = false;
+        return;
+    }
 
     QFile installation(package.filePath(QStringLiteral(".brp-installed")));
     const bool installed = installation.exists();

@@ -67,6 +67,21 @@ void copyProfile(const fs::path& from, const fs::path& to)
     }
 }
 
+void startRecovery(const fs::path& package)
+{
+    const auto updater = package / L"runtime" / L"brp_update.exe";
+    std::wstring command = L"\"" + updater.wstring() + L"\" repair --package \"" + package.wstring()
+        + L"\" --resume " + BRP_PORTABLE_EXE;
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(updater.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, package.c_str(), &startup, &process))
+        throw std::runtime_error("Cannot start recovery. Run runtime/brp_update.exe repair.");
+    const Handle helper(process.hProcess);
+    const Handle thread(process.hThread);
+}
+
 int run(const wchar_t* arguments)
 {
     std::wstring module(32768, L'\0');
@@ -84,6 +99,10 @@ int run(const wchar_t* arguments)
                                   0, &inheritable, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (lock.get() == INVALID_HANDLE_VALUE)
         throw std::runtime_error("The BRP package is in use or its folder is read-only.");
+    if (fs::exists(package / L".brp-launcher-txn")) {
+        startRecovery(package);
+        return 0;
+    }
     const auto runtime = selectedRuntime(package);
     const auto exe = runtime / BRP_PORTABLE_EXE;
     const auto profile = package / L"data" / L"stand_brp.yaml";

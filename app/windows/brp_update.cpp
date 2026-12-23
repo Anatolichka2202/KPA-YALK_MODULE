@@ -11,6 +11,7 @@
 #include <QRegularExpression>
 #include <QProcess>
 #include <QTextStream>
+#include <QThread>
 #include <stdexcept>
 
 int main(int argc, char** argv)
@@ -18,7 +19,7 @@ int main(int argc, char** argv)
     const QCoreApplication app(argc, argv);
     QCommandLineParser parser;
     parser.addHelpOption();
-    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("verify | apply | status | rollback | stable"));
+    parser.addPositionalArgument(QStringLiteral("command"), QStringLiteral("verify | apply | status | rollback | stable | repair"));
     parser.addOptions({
         {{QStringLiteral("manifest")}, QStringLiteral("Manifest JSON"), QStringLiteral("path")},
         {{QStringLiteral("pin")}, QStringLiteral("Trusted DER certificate SHA-256"), QStringLiteral("hex")},
@@ -26,6 +27,7 @@ int main(int argc, char** argv)
         {{QStringLiteral("flavor")}, QStringLiteral("Full or TU-only"), QStringLiteral("flavor")},
         {{QStringLiteral("package")}, QStringLiteral("BRP installation root"), QStringLiteral("path")},
         {{QStringLiteral("feeds")}, QStringLiteral("Local publisher policy JSON"), QStringLiteral("path")},
+        {{QStringLiteral("resume")}, QStringLiteral("Start an edition after launcher recovery"), QStringLiteral("edition")},
         {{QStringLiteral("since")}, QStringLiteral("Last accepted sequence"), QStringLiteral("integer"), QStringLiteral("0")},
     });
     parser.process(app);
@@ -68,6 +70,25 @@ int main(int argc, char** argv)
         }
         if (command == QStringLiteral("status")) {
             QTextStream(stdout) << brpUpdateStatus(package) << '\n';
+            return 0;
+        }
+        if (command == QStringLiteral("repair")) {
+            const auto resume = parser.value(QStringLiteral("resume"));
+            if (!resume.isEmpty() && resume != QStringLiteral("brp_tu.exe") && resume != QStringLiteral("brp_debug.exe"))
+                throw std::runtime_error("Unknown edition to resume.");
+            for (int attempt = 0;; ++attempt) {
+                try {
+                    repairBrpLaunchers(package);
+                    break;
+                } catch (const std::runtime_error& error) {
+                    if (resume.isEmpty() || attempt == 39 ||
+                        !QString::fromUtf8(error.what()).startsWith(QStringLiteral("BRP is running")))
+                        throw;
+                    QThread::msleep(50);
+                }
+            }
+            if (!resume.isEmpty() && !QProcess::startDetached(QDir(package).filePath(resume), {}, package))
+                throw std::runtime_error("The recovered edition could not start.");
             return 0;
         }
         if (command == QStringLiteral("rollback") || command == QStringLiteral("stable")) {

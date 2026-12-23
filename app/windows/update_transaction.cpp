@@ -36,6 +36,8 @@ const auto tu = QStringLiteral("brp_tu.exe");
 const auto engineering = QStringLiteral("brp_debug.exe");
 const auto versionDir = QStringLiteral(".brp-versions");
 const auto launcherDir = QStringLiteral(".brp-launchers");
+const auto launcherJournal = QStringLiteral(".brp-launcher-txn");
+const auto launcherBackup = QStringLiteral(".brp-launcher-backup");
 
 [[noreturn]] void fail(const QString& message)
 {
@@ -324,6 +326,46 @@ void refreshLaunchers(const Package& package, const QString& id)
         copy(source.filePath(exe), package.program.filePath(exe));
 }
 
+void recoverLauncherTransaction(const Package& package)
+{
+    const auto journal = package.program.filePath(launcherJournal);
+    if (!QFile::exists(journal)) return;
+    const auto target = QString::fromUtf8(readReleaseFile(journal, 64)).trimmed();
+    if (!validId(target)) fail(QStringLiteral("Invalid launcher recovery journal."));
+    const QDir backup(package.program.filePath(launcherBackup));
+    requireDirectory(backup.absolutePath());
+    if (package.readState().active != target) {
+        for (const auto& exe : package.editions()) {
+            const auto old = readReleaseFile(backup.filePath(exe), 32 * 1024 * 1024);
+            const auto current = package.program.filePath(exe);
+            if (!QFile::exists(current) || readReleaseFile(current, 32 * 1024 * 1024) != old)
+                save(current, old);
+        }
+    }
+    if (!QFile::remove(journal)) fail(QStringLiteral("Cannot retire launcher recovery journal."));
+    for (const auto& exe : package.editions()) QFile::remove(backup.filePath(exe));
+    package.program.rmdir(launcherBackup);
+}
+
+void activate(const Package& package, const State& state)
+{
+    const QDir backup(package.program.filePath(launcherBackup));
+    createDirectory(backup.absolutePath());
+    for (const auto& exe : package.editions()) copy(package.program.filePath(exe), backup.filePath(exe));
+    const auto journal = package.program.filePath(launcherJournal);
+    save(journal, state.active.toUtf8());
+    try {
+        refreshLaunchers(package, state.active);
+        package.writeState(state);
+    } catch (...) {
+        recoverLauncherTransaction(package);
+        throw;
+    }
+    // Activation is durable already. A later startup can retire a locked journal.
+    try { recoverLauncherTransaction(package); }
+    catch (const std::exception& error) { QTextStream(stderr) << error.what() << '\n'; }
+}
+
 void ensureUnlinkedTree(const QString& root)
 {
     requireDirectory(root);
@@ -385,6 +427,7 @@ void applyBrpUpdate(const QString& path, const QUrl& origin, const QByteArray& p
 {
     const Package package(path);
     const PackageLock lock(package.storage.absolutePath());
+    recoverLauncherTransaction(package);
     auto state = package.readState();
     package.requireVersion(state.active);
     package.requireVersion(state.stable);
@@ -472,9 +515,7 @@ void applyBrpUpdate(const QString& path, const QUrl& origin, const QByteArray& p
         moveDirectory(candidate.absolutePath(), programVersion);
         programMoved = true;
         package.requireVersion(id);
-        // Current launchers can open the previous runtime if activation is interrupted.
-        refreshLaunchers(package, id);
-        package.writeState(state);
+        activate(package, state);
     } catch (...) {
         if (programMoved) QDir().rename(programVersion, candidate.absolutePath());
         if (dataMoved) QDir().rename(dataVersion, stagedData.path());
@@ -488,15 +529,24 @@ void restoreBrpVersion(const QString& path, bool stable)
 {
     const Package package(path);
     const PackageLock lock(package.storage.absolutePath());
+    recoverLauncherTransaction(package);
     auto state = package.readState();
     const auto target = stable ? state.stable : state.previous;
     if (target == none || target == state.active) fail(QStringLiteral("No alternate release to restore."));
     package.requireVersion(target);
     state.previous = state.active;
     state.active = target;
-    package.writeState(state);
+    activate(package, state);
     QTextStream(stdout) << "Restored " << target << '\n';
     retireInactive(package, state);
+}
+
+void repairBrpLaunchers(const QString& path)
+{
+    const Package package(path);
+    const PackageLock lock(package.storage.absolutePath());
+    recoverLauncherTransaction(package);
+    retireInactive(package, package.readState());
 }
 
 QString brpUpdateStatus(const QString& path)
